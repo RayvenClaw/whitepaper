@@ -550,3 +550,160 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
     println!("exported {n} documents to {}", dir.display());
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn imports_a_paperless_3_export() {
+        let root = std::env::temp_dir().join(format!("wp-import-{}", uuid::Uuid::new_v4()));
+        let (src, data) = (root.join("export"), root.join("data"));
+        std::fs::create_dir_all(src.join("documents")).unwrap();
+        let (v1, v2) = (
+            b"first version text".to_vec(),
+            b"second version text, newer".to_vec(),
+        );
+        std::fs::write(src.join("documents/1.txt"), &v1).unwrap();
+        std::fs::write(src.join("documents/2.txt"), &v2).unwrap();
+        let md5 = |b: &[u8]| hex::encode(Md5::digest(b));
+        let mut django_hash = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(b"secret", b"salt", 1000, &mut django_hash);
+        let django_hash = format!(
+            "pbkdf2_sha256$1000$salt${}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, django_hash)
+        );
+        let manifest = json!([
+            {"model": "contenttypes.contenttype", "pk": 7, "fields": {"app_label": "documents", "model": "document"}},
+            {"model": "auth.permission", "pk": 41, "fields": {"codename": "view_document", "content_type": 7}},
+            {"model": "auth.permission", "pk": 42, "fields": {"codename": "change_document", "content_type": 7}},
+            {"model": "auth.group", "pk": 3, "fields": {"name": "staff", "permissions": [41]}},
+            {"model": "auth.user", "pk": 5, "fields": {"username": "alice", "password": django_hash, "is_superuser": false, "is_staff": true, "is_active": true, "groups": [3], "user_permissions": [42], "date_joined": "2024-01-01T00:00:00Z"}},
+            {"model": "auth.user", "pk": 6, "fields": {"username": "bob", "password": "x", "groups": [], "user_permissions": []}},
+            {"model": "documents.tag", "pk": 11, "fields": {"name": "taxes", "color": "#ff0000", "match": "tax", "matching_algorithm": 1, "is_insensitive": true, "is_inbox_tag": false, "owner": 5}},
+            {"model": "documents.correspondent", "pk": 12, "fields": {"name": "Finanzamt", "match": "", "matching_algorithm": 6, "is_insensitive": true, "owner": null}},
+            {"model": "documents.customfield", "pk": 13, "fields": {"name": "Amount", "data_type": "monetary", "extra_data": null, "created": "2024-01-01T00:00:00Z"}},
+            {"model": "documents.document", "pk": 100, "fields": {"title": "Tax return", "content": "old content", "mime_type": "text/plain", "checksum": md5(&v1), "created": "2023-05-04", "modified": "2024-02-02T00:00:00Z", "added": "2024-01-02T00:00:00Z",
+                "original_filename": "return.txt", "correspondent": 12, "tags": [11], "owner": 5, "archive_serial_number": 77, "root_document": null, "deleted_at": null}, "__exported_file_name__": "documents/1.txt"},
+            {"model": "documents.document", "pk": 101, "fields": {"title": "Tax return", "content": "newer content", "mime_type": "text/plain", "checksum": md5(&v2), "created": "2023-05-04", "original_filename": "return-v2.txt", "root_document": 100, "tags": []}, "__exported_file_name__": "documents/2.txt"},
+            {"model": "documents.document", "pk": 102, "fields": {"title": "Trashed", "content": "", "mime_type": "text/plain", "checksum": md5(&v1), "created": "2023-05-04", "original_filename": "t.txt", "root_document": null, "deleted_at": "2024-03-03T00:00:00Z", "tags": []}, "__exported_file_name__": "documents/1.txt"},
+            {"model": "documents.customfieldinstance", "pk": 1, "fields": {"document": 100, "field": 13, "value_monetary": "EUR12.00"}},
+            {"model": "documents.note", "pk": 1, "fields": {"document": 100, "note": "remember", "created": "2024-01-03T00:00:00Z", "user": 5}},
+            {"model": "guardian.userobjectpermission", "pk": 1, "fields": {"permission": 41, "content_type": 7, "object_pk": "100", "user": 6}},
+            {"model": "documents.uisettings", "pk": 1, "fields": {"user": 5, "settings": {"theme": "dark"}}},
+        ]);
+        std::fs::write(src.join("manifest.json"), manifest.to_string()).unwrap();
+
+        let mut cfg = Config::from_env().unwrap();
+        cfg.data_dir = data.clone();
+        cfg.media_root = root.join("media");
+        for d in [cfg.originals_dir(), cfg.archive_dir(), cfg.thumbs_dir()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let pool = crate::db::connect(&cfg.db_path()).await.unwrap();
+        let st = AppState {
+            pool: pool.clone(),
+            cfg: Arc::new(cfg),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        };
+        import(&st, &src, false).await.unwrap();
+
+        let one = |q: &'static str| {
+            let p = pool.clone();
+            async move { sqlx::query_scalar::<_, i64>(q).fetch_one(&p).await.unwrap() }
+        };
+        // the newer version is folded into its root: two live documents + one trashed, ids preserved
+        assert_eq!(
+            one("SELECT count(*) FROM documents WHERE deleted_at IS NULL").await,
+            1
+        );
+        assert_eq!(
+            one("SELECT count(*) FROM documents WHERE deleted_at IS NOT NULL").await,
+            1
+        );
+        let (content, title, asn, file): (String, String, Option<i64>, String) = sqlx::query_as(
+            "SELECT content, title, archive_serial_number, filename FROM documents WHERE id = 100",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (content.as_str(), title.as_str(), asn),
+            ("newer content", "Tax return", Some(77))
+        );
+        assert_eq!(
+            std::fs::read(st.cfg.originals_dir().join(file)).unwrap(),
+            v2
+        );
+        // permissions are resolved from pks to codenames, for groups and users
+        let (gp,): (String,) = sqlx::query_as("SELECT permissions FROM groups WHERE id = 3")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let (up,): (String,) = sqlx::query_as("SELECT permissions FROM users WHERE id = 5")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            (gp.as_str(), up.as_str()),
+            (r#"["view_document"]"#, r#"["change_document"]"#)
+        );
+        // guardian object permission -> view grant for bob on document 100
+        assert_eq!(one("SELECT count(*) FROM object_perms WHERE object_type='document' AND object_id=100 AND subject_id=6 AND perm='view'").await, 1);
+        assert_eq!(
+            one("SELECT count(*) FROM document_tags WHERE document_id=100 AND tag_id=11").await,
+            1
+        );
+        assert_eq!(one("SELECT count(*) FROM notes").await, 1);
+        assert_eq!(one("SELECT count(*) FROM custom_field_instances").await, 1);
+        assert_eq!(
+            one("SELECT count(*) FROM ui_settings WHERE user_id = 5").await,
+            1
+        );
+        // Django password hashes work and are upgraded to argon2id on first login
+        assert_eq!(
+            crate::auth::authenticate_password(&pool, "alice", "secret")
+                .await
+                .unwrap(),
+            Some(5)
+        );
+        let (h,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = 5")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(h.starts_with("$argon2id$"));
+        assert_eq!(
+            crate::auth::authenticate_password(&pool, "alice", "wrong")
+                .await
+                .unwrap(),
+            None
+        );
+        // imported documents are searchable
+        assert_eq!(
+            one("SELECT count(*) FROM documents_fts WHERE documents_fts MATCH 'newer'").await,
+            1
+        );
+
+        // a corrupted file aborts the import unless forced
+        std::fs::write(src.join("documents/1.txt"), b"tampered").unwrap();
+        let pool2 = crate::db::connect(&root.join("data2/whitepaper.db"))
+            .await
+            .unwrap();
+        let mut cfg2 = (*st.cfg).clone();
+        cfg2.data_dir = root.join("data2");
+        cfg2.media_root = root.join("media2");
+        for d in [cfg2.originals_dir(), cfg2.archive_dir(), cfg2.thumbs_dir()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let st2 = AppState {
+            pool: pool2,
+            cfg: Arc::new(cfg2),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        };
+        let err = import(&st2, &src, false).await.unwrap_err().to_string();
+        assert!(err.contains("checksum mismatch"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

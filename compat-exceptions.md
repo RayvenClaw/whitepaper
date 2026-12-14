@@ -17,6 +17,6 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | `X-Version` / `pngx_version` | Reports `3.6.0` (override with `PAPERLESS_COMPAT_VERSION`); real version in `X-Whitepaper-Version` | Clients gate features on the paperless-ngx version |
 | Search (`query`) | SQLite FTS5 syntax subset (phrases, AND/OR/NOT, `prefix*`, `field:`), not Tantivy syntax; `text`/`title_search` supported | Different engine |
 | API tokens in exporter bundles | Not exported by paperless-ngx, so migrated clients sign in again | Upstream limitation |
-| Storage path / filename templates | `{var}` and `{{ var }}` placeholders only; no `{% if %}` conditionals | Subset implemented |
+| Storage path / filename templates | `{var}`, `{{ var }}` and un-nested `{% if var %}…{% else %}…{% endif %}`; no filters, loops or `elif` | Subset implemented |
 | `bulk_edit` `edit_pdf`, `remove_password`, `reprocess` of merged docs | Not implemented | Out of v1 scope |
 | Barcodes, ASN separator pages, mail fetching, OIDC, MFA | Not implemented | Deliberately dropped |

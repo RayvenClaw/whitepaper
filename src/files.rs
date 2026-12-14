@@ -46,6 +46,51 @@ const MONTHS: [&str; 12] = [
 
 /// Render a `{var}` / `{{ var }}` template. Returns None if the template yields nothing usable.
 pub fn render_template(tpl: &str, vars: &std::collections::HashMap<&str, String>) -> String {
+    render_vars(&resolve_conditionals(tpl, vars), vars)
+}
+
+/// `{% if var %}a{% else %}b{% endif %}` (no nesting): keeps the branch selected by whether `var` has a value.
+fn resolve_conditionals(tpl: &str, vars: &std::collections::HashMap<&str, String>) -> String {
+    let truthy = |name: &str| {
+        let (neg, name) = name
+            .trim()
+            .strip_prefix("not ")
+            .map(|n| (true, n.trim()))
+            .unwrap_or((false, name.trim()));
+        let name = name.strip_prefix("document.").unwrap_or(name);
+        let v = vars
+            .get(name)
+            .map(|v| !v.is_empty() && v != "-none-")
+            .unwrap_or(false);
+        v != neg
+    };
+    let mut out = String::new();
+    let mut rest = tpl;
+    while let Some(start) = rest.find("{%") {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find("%}") else {
+            break;
+        };
+        let tag = rest[start + 2..start + end].trim();
+        let after = &rest[start + end + 2..];
+        if let Some(cond) = tag.strip_prefix("if ") {
+            let Some(close) = after.find("{% endif %}") else {
+                rest = after;
+                continue;
+            };
+            let body = &after[..close];
+            let (yes, no) = body.split_once("{% else %}").unwrap_or((body, ""));
+            out.push_str(if truthy(cond) { yes } else { no });
+            rest = &after[close + "{% endif %}".len()..];
+        } else {
+            rest = after; // unknown tag: dropped
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn render_vars(tpl: &str, vars: &std::collections::HashMap<&str, String>) -> String {
     let mut out = String::new();
     let b: Vec<char> = tpl.chars().collect();
     let mut i = 0;
@@ -341,5 +386,17 @@ mod tests {
             "2024/ACME_GmbH/Rechnung_ 1"
         );
         assert_eq!(render_template("{unknown}x", &v), "x");
+        v.insert("document_type", "-none-".to_string());
+        assert_eq!(
+            render_template(
+                "{% if correspondent %}{{ correspondent }}{% else %}nobody{% endif %}/{% if document_type %}T{% else %}untyped{% endif %}",
+                &v
+            ),
+            "ACME_GmbH/untyped"
+        );
+        assert_eq!(
+            render_template("{% if not document_type %}x{% endif %}", &v),
+            "x"
+        );
     }
 }
