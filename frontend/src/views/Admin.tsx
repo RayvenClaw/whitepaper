@@ -4,15 +4,24 @@ import { Modal, errMsg, toast } from "../ui";
 
 interface Group { id: number; name: string }
 
+// permission presets for new users (the SPA itself needs view/add_uisettings to work)
+const MODELS = ["document", "tag", "correspondent", "documenttype", "storagepath", "savedview", "sharelink", "note"];
+const PRESETS: Record<string, { label: string; perms: string[] }> = {
+  standard: { label: "Standard user (manage own documents)", perms: [...MODELS.flatMap((m) => ["view", "add", "change", "delete"].map((a) => `${a}_${m}`)), "view_customfield", "view_uisettings", "add_uisettings", "change_uisettings", "view_paperlesstask", "change_paperlesstask"] },
+  readonly: { label: "Read only", perms: [...MODELS.map((m) => `view_${m}`), "view_customfield", "view_uisettings", "add_uisettings", "change_uisettings"] },
+  none: { label: "No permissions (set later)", perms: [] },
+};
+
 export default function Admin() {
   const [users, setUsers] = useState<User[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
-  const [edit, setEdit] = useState<(Partial<User> & { password?: string }) | null>(null);
+  const [edit, setEdit] = useState<(Partial<User> & { password?: string; preset?: string }) | null>(null);
   const load = () => { api<Page<User>>("/api/users/").then((r) => setUsers(r.results)).catch((e) => toast(errMsg(e), true)); api<Page<Group>>("/api/groups/").then((r) => setGroups(r.results)).catch(() => {}); };
   useEffect(load, []);
   const save = async () => {
     if (!edit) return;
-    try { await api(edit.id ? `/api/users/${edit.id}/` : "/api/users/", { method: edit.id ? "PATCH" : "POST", json: edit }); setEdit(null); load(); } catch (e) { toast(errMsg(e), true); }
+    try { const { preset, ...body } = edit;
+      await api(edit.id ? `/api/users/${edit.id}/` : "/api/users/", { method: edit.id ? "PATCH" : "POST", json: edit.id || !preset ? body : { ...body, user_permissions: PRESETS[preset].perms } }); setEdit(null); load(); } catch (e) { toast(errMsg(e), true); }
   };
   const resetMfa = async (u: User) => { if (confirm(`Turn off two-factor authentication for ${u.username}? They can set it up again after signing in.`)) { await api(`/api/users/${u.id}/deactivate_totp/`, { method: "POST" }); load(); } };
   const del = async (u: User) => { if (confirm(`Delete user ${u.username}?`)) { await api(`/api/users/${u.id}/`, { method: "DELETE" }); load(); } };
@@ -20,7 +29,7 @@ export default function Admin() {
   return (
     <>
       <h1>Users &amp; groups</h1>
-      <div class="row"><button class="primary" onClick={() => setEdit({ username: "", password: "", is_active: true })}>New user</button><button onClick={addGroup}>New group</button></div>
+      <div class="row"><button class="primary" onClick={() => setEdit({ username: "", password: "", is_active: true, preset: "standard" })}>New user</button><button onClick={addGroup}>New group</button></div>
       <table><thead><tr><th>User</th><th>Name</th><th>Role</th><th></th></tr></thead>
         <tbody>{users.map((u) => <tr key={u.id}><td>{u.username}</td><td>{u.first_name} {u.last_name}</td><td>{u.is_superuser ? "Superuser" : u.is_staff ? "Staff" : "User"}{!u.is_active && " (disabled)"}{u.is_mfa_enabled && <span class="badge ok">2FA</span>}</td>
           <td class="right"><button onClick={() => setEdit({ ...u, password: "" })}>Edit</button> {u.is_mfa_enabled && <button onClick={() => resetMfa(u)}>Reset 2FA</button>} <button class="danger" onClick={() => del(u)}>Delete</button></td></tr>)}</tbody></table>
@@ -31,6 +40,7 @@ export default function Admin() {
           <form onSubmit={(e) => { e.preventDefault(); void save(); }}>
             <label>Username<input value={edit.username ?? ""} required onInput={(e) => setEdit({ ...edit, username: (e.target as HTMLInputElement).value })} /></label>
             <label>Password{edit.id && " (leave empty to keep)"}<input type="password" autocomplete="new-password" value={edit.password ?? ""} required={!edit.id} onInput={(e) => setEdit({ ...edit, password: (e.target as HTMLInputElement).value })} /></label>
+            {!edit.id && <label>Permissions<select value={edit.preset} onChange={(e) => setEdit({ ...edit, preset: (e.target as HTMLSelectElement).value })}>{Object.entries(PRESETS).map(([k, v]) => <option value={k}>{v.label}</option>)}</select></label>}
             <label class="inline"><input type="checkbox" checked={!!edit.is_superuser} onChange={(e) => setEdit({ ...edit, is_superuser: (e.target as HTMLInputElement).checked })} />Superuser</label>
             <label class="inline"><input type="checkbox" checked={!!edit.is_active} onChange={(e) => setEdit({ ...edit, is_active: (e.target as HTMLInputElement).checked })} />Active</label>
             <div class="row"><button class="primary">Save</button><button type="button" onClick={() => setEdit(null)}>Cancel</button></div>

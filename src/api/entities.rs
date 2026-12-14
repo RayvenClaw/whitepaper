@@ -268,7 +268,11 @@ impl Entity {
         for r in &rows {
             out.push(self.to_json(st, u, r, full).await?);
         }
-        envelope(headers, uri, &pg, count, all, out)
+        let mut env = envelope(headers, uri, &pg, count, all, out)?;
+        if self.kind == "tag" {
+            env["display_count"] = count.into();
+        }
+        Ok(env)
     }
 
     pub async fn get(&self, st: &AppState, u: &AuthUser, id: i64, full: bool) -> ApiResult<Value> {
@@ -286,8 +290,67 @@ impl Entity {
         self.to_json(st, u, &r, full).await
     }
 
+    /// All field errors at once, keyed by field, like DRF serializers report them.
+    fn field_errors(&self, o: &Map<String, Value>, partial: bool) -> Map<String, Value> {
+        let mut e = Map::new();
+        let mut add = |f: &str, m: String| {
+            e.entry(f.to_string())
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(Value::String(m));
+        };
+        match o.get("name") {
+            Some(n) if n.as_str().is_none_or(|s| s.trim().is_empty()) => add(
+                "name",
+                if n.is_null() {
+                    "This field may not be null.".into()
+                } else {
+                    "This field may not be blank.".into()
+                },
+            ),
+            None if !partial => add("name", "This field is required.".into()),
+            _ => {}
+        }
+        if self.kind == "tag" {
+            if let Some(c) = o.get("color") {
+                let ok = c.as_str().is_some_and(|c| {
+                    c.len() == 7
+                        && c.starts_with('#')
+                        && c[1..].chars().all(|x| x.is_ascii_hexdigit())
+                });
+                if !ok {
+                    add("color", "Invalid color.".into());
+                }
+            } else if !partial {
+                // paperless-ngx requires a colour on create only when it cannot default one; the model defaults it
+            }
+        }
+        if let Some(a) = o.get("matching_algorithm") {
+            match a.as_i64() {
+                Some(i) if (0..=6).contains(&i) => {}
+                Some(i) => add(
+                    "matching_algorithm",
+                    format!("\"{i}\" is not a valid choice."),
+                ),
+                None => add("matching_algorithm", "A valid integer is required.".into()),
+            }
+        }
+        if o.get("matching_algorithm").and_then(|x| x.as_i64()) == Some(4)
+            && let Some(re) = o.get("match").and_then(|m| m.as_str())
+            && regex_lite_invalid(re)
+        {
+            add("match", "Invalid regular expression.".into());
+        }
+        e
+    }
+
     fn parse_body(&self, body: &Value, partial: bool) -> ApiResult<Vec<(&'static str, Bind)>> {
         let o = obj(body)?;
+        let errs = self.field_errors(o, partial);
+        if !errs.is_empty() {
+            return Err(ApiError::Fields(Value::Object(errs)));
+        }
         let mut out = vec![];
         if let Some(n) = o.get("name") {
             let n = n
@@ -347,7 +410,7 @@ impl Entity {
         owner: Option<i64>,
         except: Option<i64>,
     ) -> ApiResult<()> {
-        let n: i64 = crate::sql::scalar(format!("SELECT count(*) FROM {} WHERE name = ? COLLATE NOCASE AND owner_id IS ? AND id IS NOT ?", self.table))
+        let n: i64 = crate::sql::scalar(format!("SELECT count(*) FROM {} WHERE name = ? COLLATE BINARY AND owner_id IS ? AND id IS NOT ?", self.table))
             .bind(name).bind(owner).bind(except).fetch_one(&st.pool).await?;
         if n > 0 {
             return Err(ApiError::Fields(

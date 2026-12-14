@@ -102,6 +102,7 @@ async fn finish(
     u: &AuthUser,
     mut result: Value,
     task_type: &str,
+    operation: &str,
     from_webui: bool,
 ) -> ApiResult<Json<Value>> {
     let affected: Vec<i64> = result["affected_documents"]
@@ -113,7 +114,7 @@ async fn finish(
         task_type,
         Some(u.id),
         if from_webui { "web_ui" } else { "api_upload" },
-        json!({"affected_documents": affected}),
+        json!({"operation": operation, "document_count": affected.len()}),
         affected.first().copied(),
     )
     .await?;
@@ -137,6 +138,7 @@ pub async fn bulk_edit(
         &u,
         r,
         "bulk_update",
+        method,
         b["from_webui"].as_bool().unwrap_or(false),
     )
     .await
@@ -174,6 +176,7 @@ pub async fn operation(
         } else {
             "bulk_update"
         },
+        method,
         b["from_webui"].as_bool().unwrap_or(false),
     )
     .await
@@ -366,7 +369,7 @@ pub async fn execute(
         }
         _ => {
             return Err(ApiError::Fields(
-                json!({"non_field_errors": [format!("Unsupported method {method}")]}),
+                json!({"method": [format!("\"{method}\" is not a valid choice.")]}),
             ));
         }
     }

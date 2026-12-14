@@ -1,0 +1,131 @@
+#!/usr/bin/env node
+// Browser end-to-end test of the web UI (Playwright + headless Chromium).
+// usage: node scripts/e2e_ui.cjs http://localhost:8203 admin 'admin-pass-1' /path/to/fixtures
+const { chromium } = require("playwright");
+const crypto = require("crypto");
+const [base, user, pass, fx = "/tmp/fx"] = process.argv.slice(2);
+const shots = process.env.SHOTS || "/tmp/ui-e2e";
+require("fs").mkdirSync(shots, { recursive: true });
+
+const b32 = (s) => { const a = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"; let bits = ""; for (const c of s.toUpperCase()) bits += a.indexOf(c).toString(2).padStart(5, "0"); const o = []; for (let i = 0; i + 8 <= bits.length; i += 8) o.push(parseInt(bits.slice(i, i + 8), 2)); return Buffer.from(o); };
+const totp = (secret, off = 0) => { const step = Math.floor(Date.now() / 30000) + off; const buf = Buffer.alloc(8); buf.writeBigUInt64BE(BigInt(step)); const h = crypto.createHmac("sha1", b32(secret)).update(buf).digest(); const o = h[19] & 15; return String((h.readUInt32BE(o) & 0x7fffffff) % 1000000).padStart(6, "0"); };
+
+let passed = 0, failed = 0;
+const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : "  " + extra}`); };
+
+(async () => {
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const p = await ctx.newPage();
+  const errors = [];
+  p.on("pageerror", (e) => errors.push("pageerror: " + e.message));
+  p.on("dialog", (d) => d.accept(d.type() === "prompt" ? "Meine Ansicht" : undefined));
+  const login = async (u, pw, code) => {
+    await p.goto(base + "/"); await p.waitForSelector("input[name=u]");
+    await p.fill("input[name=u]", u); await p.fill("input[name=p]", pw); await p.click("button.primary");
+    if (code) { await p.waitForSelector("input[name=c]"); await p.fill("input[name=c]", code); await p.click("button.primary"); }
+  };
+  const toastText = async () => (await p.locator(".toast").allTextContents()).join(" | ");
+
+  // ---- sign in
+  await login(user, "wrong-password-x");
+  await p.waitForSelector(".toast.err");
+  check("bad password is refused with a message", /Unable to log in/.test(await toastText()));
+  await login(user, pass);
+  await p.waitForSelector("text=Dashboard");
+  check("sign in works, cookie is HttpOnly", (await ctx.cookies()).some((c) => c.name === "wp_session" && c.httpOnly) && !(await p.evaluate(() => document.cookie.includes("wp_session"))));
+
+  // ---- taxonomy
+  await p.goto(base + "/manage"); await p.waitForSelector("text=Manage");
+  await p.click("button:has-text('New')"); await p.fill(".modal input[type=text]", "Rechnung");
+  await p.selectOption(".modal select", { label: "Any word" }); await p.locator(".modal input[type=text]").nth(1).fill("rechnung"); await p.click(".modal button.primary");
+  await p.waitForSelector("td:has-text('Rechnung')");
+  await p.click("button[role=tab]:has-text('Correspondents')"); await p.click("button:has-text('New')"); await p.fill(".modal input[type=text]", "Stadtwerke München");
+  await p.selectOption(".modal select", { label: "Exact" }); await p.locator(".modal input[type=text]").nth(1).fill("Stadtwerke"); await p.click(".modal button.primary");
+  await p.waitForSelector("td:has-text('Stadtwerke München')");
+  check("tag and correspondent created with matching rules", true);
+
+  // ---- upload (German scan + English text PDF) and OCR
+  await p.goto(base + "/upload"); await p.waitForSelector(".drop");
+  await p.setInputFiles("input[type=file]", [`${fx}/rechnung_stadtwerke.png`, `${fx}/quartalsbericht.pdf`, `${fx}/rechnung_gedreht.png`]);
+  await p.waitForFunction(() => document.querySelectorAll(".uploads .st.success").length >= 3, null, { timeout: 120000 }).catch(() => {});
+  const ups = await p.locator(".uploads li").allTextContents();
+  check("three uploads reach SUCCESS", ups.length === 3 && ups.every((t) => /success/i.test(t)), ups.join(" || "));
+  await p.screenshot({ path: `${shots}/upload.png` });
+
+  // ---- list, search (umlauts), auto-matching
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  check("three documents listed", (await p.locator("table.docs tbody tr").count()) === 3);
+  check("auto-matched correspondent and tag shown", /Stadtwerke München/.test(await p.locator("table.docs").innerText()) && /Rechnung/.test(await p.locator("table.docs").innerText()));
+  await p.fill("input[type=search]", "hohe"); await p.keyboard.press("Enter"); await p.waitForTimeout(900);
+  check("search ignores diacritics (\"hohe\" finds \"Höhe\" in the OCR text)", (await p.locator("table.docs tbody tr a").count()) >= 1);
+  await p.fill("input[type=search]", "Stadtwerke"); await p.keyboard.press("Enter"); await p.waitForTimeout(900);
+  const hits = await p.locator("table.docs tbody tr a").count();
+  check("full-text search with highlights", hits >= 2 && (await p.locator(".hl .match").count()) >= 1, `hits=${hits}`);
+  await p.screenshot({ path: `${shots}/search.png` });
+
+  // ---- document detail: edit, note, custom field, share link
+  await p.click("table.docs tbody tr a >> nth=0"); await p.waitForSelector(".detail");
+  await p.fill("input[maxlength='128']", "Stadtwerke Januar 2025"); await p.fill("input[type=number]", "4711");
+  await p.click("button:has-text('Save')"); await p.waitForSelector("text=Saved");
+  await p.locator("details:has-text('Notes') summary").click(); await p.fill("textarea", "Notiz zum Beleg"); await p.click("button:has-text('Add')"); await p.waitForSelector(".note");
+  await p.click("button:has-text('Share link')"); await p.waitForSelector("input[aria-label='Share link']");
+  const link = await p.inputValue("input[aria-label='Share link']");
+  const shared = await ctx.request.get(link);
+  check("document edited, note added, share link serves the file", /^application\/pdf/.test(shared.headers()["content-type"] || "") && shared.status() === 200, `${shared.status()}`);
+  await p.screenshot({ path: `${shots}/detail.png` });
+
+  // ---- bulk edit, trash, restore
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  await p.check("thead input[type=checkbox]"); await p.waitForSelector(".bulk");
+  await p.click(".bulk button:has-text('Delete')"); await p.waitForTimeout(800);
+  await p.goto(base + "/trash"); await p.waitForSelector("table tbody tr");
+  check("bulk delete moves documents to the trash", (await p.locator("table tbody tr").count()) === 3);
+  await p.locator("tbody input[type=checkbox]").first().check(); await p.click("button:has-text('Restore selected')"); await p.waitForTimeout(800);
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  check("restore brings a document back", (await p.locator("table.docs tbody tr").count()) === 1);
+
+  // ---- saved view appears in the sidebar
+  await p.fill("input[type=search]", "Stadtwerke"); await p.keyboard.press("Enter"); await p.waitForTimeout(600);
+  await p.click("button:has-text('Save view')"); await p.waitForSelector("aside .views a:has-text('Meine Ansicht')");
+  check("saved view listed in the sidebar", true);
+
+  // ---- theme
+  await p.click("button.themebtn"); await p.click("button.themebtn");
+  check("dark theme applied and persisted", (await p.evaluate(() => document.documentElement.dataset.theme)) === "dark");
+  await p.reload(); await p.waitForSelector("aside");
+  check("theme survives reload without flash", (await p.evaluate(() => document.documentElement.dataset.theme)) === "dark");
+  await p.screenshot({ path: `${shots}/dark.png` });
+
+  // ---- security: password change, 2FA, sessions
+  await p.goto(base + "/settings"); await p.click("button[role=tab]:has-text('Security')");
+  const newPass = pass + "-changed";
+  await p.fill("input[autocomplete=current-password]", "wrong"); await p.locator("input[autocomplete=new-password]").nth(0).fill(newPass); await p.locator("input[autocomplete=new-password]").nth(1).fill(newPass);
+  await p.click("button:has-text('Change password')"); await p.waitForSelector(".toast.err");
+  check("password change needs the current password", /Current password is incorrect/.test(await toastText()));
+  await p.click("button:has-text('Set up two-factor')"); await p.waitForSelector(".qr svg");
+  const secret = await p.textContent("code");
+  await p.fill("input[autocomplete=one-time-code]", totp(secret)); await p.click("button:has-text('Turn on')"); await p.waitForSelector(".codes");
+  const codes = await p.$$eval(".codes li", (l) => l.map((x) => x.textContent));
+  check("2FA enrolled, ten recovery codes shown", codes.length === 10);
+  await p.click("button:has-text('I saved them')"); await p.waitForSelector(".badge.ok:has-text('on')");
+  await p.click("button:has-text('Sign out')"); await p.waitForSelector("input[name=u]");
+  await login(user, pass); await p.waitForSelector("input[name=c]");
+  check("sign-in asks for the authentication code", true);
+  await p.fill("input[name=c]", codes[0]); await p.click("button.primary"); await p.waitForSelector("text=Dashboard");
+  check("recovery code signs in", true);
+
+  // ---- admin: create a limited user and sign in as them
+  await p.goto(base + "/admin"); await p.click("button:has-text('New user')");
+  await p.fill(".modal input:not([type=password]):not([type=checkbox])", "erika"); await p.fill(".modal input[type=password]", "Erika-Passwort-1");
+  await p.selectOption(".modal select", { label: "Read only" }); await p.click(".modal button.primary"); await p.waitForSelector("td:has-text('erika')");
+  await p.click("button:has-text('Sign out')"); await p.waitForSelector("input[name=u]");
+  await login("erika", "Erika-Passwort-1"); await p.waitForSelector("text=Dashboard");
+  await p.goto(base + "/documents"); await p.waitForSelector("h1:has-text('Documents')");
+  check("read-only user sees no upload/admin entries", (await p.locator("aside nav a:has-text('Upload')").count()) === 0 && (await p.locator("aside nav a:has-text('Admin')").count()) === 0);
+
+  check("no uncaught JavaScript errors", errors.length === 0, errors.join("; "));
+  console.log(`\n${passed} passed, ${failed} failed  (screenshots in ${shots})`);
+  await browser.close();
+  process.exit(failed ? 1 : 0);
+})().catch((e) => { console.error("E2E crashed:", e.message.split("\n")[0]); process.exit(2); });

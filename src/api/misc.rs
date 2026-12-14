@@ -128,7 +128,7 @@ pub async fn status(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<V
         "tasks": {"redis_url": "internal://", "redis_status": "OK", "redis_error": null, "celery_status": "OK", "celery_url": "internal://",
             "celery_error": null, "index_status": "OK", "index_last_modified": chrono::Utc::now().to_rfc3339(), "index_error": null,
             "classifier_status": if classifier.is_some() { "OK" } else { "WARNING" }, "classifier_last_trained": classifier,
-            "classifier_error": null, "sanity_check_status": "OK", "sanity_check_last_run": null, "sanity_check_error": null,
+            "classifier_error": if classifier.is_some() { Value::Null } else { json!("No classifier training tasks found") }, "sanity_check_status": "WARNING", "sanity_check_last_run": null, "sanity_check_error": "No sanity check tasks found",
             "llmindex_status": "DISABLED", "llmindex_last_modified": null, "llmindex_error": null,
             "summary": {"days": 30, "total_count": 0, "pending_count": 0, "success_count": 0, "failure_count": 0}},
     })))
@@ -167,9 +167,12 @@ pub async fn statistics(State(st): State<AppState>, u: AuthUser) -> ApiResult<Js
     ))
     .fetch_one(&st.pool)
     .await?;
-    let inbox_tags: Vec<i64> = crate::sql::scalar("SELECT id FROM tags WHERE is_inbox_tag = 1")
-        .fetch_all(&st.pool)
-        .await?;
+    let inbox_tags: Vec<i64> = crate::sql::scalar(format!(
+        "SELECT id FROM tags t WHERE is_inbox_tag = 1 AND {}",
+        u.visible("tag", "t")
+    ))
+    .fetch_all(&st.pool)
+    .await?;
     let inbox: i64 = crate::sql::scalar(format!("SELECT count(*) FROM documents d WHERE d.deleted_at IS NULL AND {vis} AND EXISTS (SELECT 1 FROM document_tags x JOIN tags t ON t.id = x.tag_id WHERE x.document_id = d.id AND t.is_inbox_tag = 1)")).fetch_one(&st.pool).await?;
     static CHARS: std::sync::Mutex<
         Option<std::collections::HashMap<i64, (std::time::Instant, i64)>>,
@@ -215,6 +218,7 @@ pub async fn statistics(State(st): State<AppState>, u: AuthUser) -> ApiResult<Js
 }
 
 pub async fn ui_settings(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
+    u.require("view_uisettings")?;
     let r = crate::sql::query("SELECT username, first_name, last_name FROM users WHERE id = ?")
         .bind(u.id)
         .fetch_one(&st.pool)
@@ -235,13 +239,13 @@ pub async fn ui_settings(State(st): State<AppState>, u: AuthUser) -> ApiResult<J
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
     // server-provided keys that clients read from `settings` (paperless-ngx UiSettingsView)
-    settings["update_checking"]["backend_setting"] = false.into();
+    settings["update_checking"]["backend_setting"] = "default".into();
     settings["trash_delay"] = st.cfg.empty_trash_delay_days.into();
     settings["version"] = st.cfg.compat_version.clone().into();
     settings["app_title"] = settings.get("app_title").cloned().unwrap_or(Value::Null);
     settings["app_logo"] = settings.get("app_logo").cloned().unwrap_or(Value::Null);
-    settings["auditlog_enabled"] = false.into();
-    settings["remote_ocr"] = json!({"configured": false, "mode": "auto"});
+    settings["auditlog_enabled"] = true.into();
+    settings["remote_ocr"] = json!({"configured": false, "mode": "always"});
     settings["email_enabled"] = false.into();
     settings["ai_enabled"] = false.into();
     // API v10 keeps dashboard/sidebar visibility of saved views in the UI settings
@@ -278,6 +282,7 @@ pub async fn ui_settings_post(
     u: AuthUser,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    u.require("add_uisettings")?;
     let s = b.get("settings").cloned().unwrap_or(b);
     crate::sql::query("INSERT INTO ui_settings (user_id, settings) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET settings = excluded.settings")
         .bind(u.id).bind(s.to_string()).execute(&st.pool).await?;
@@ -641,7 +646,7 @@ async fn cf_json(st: &AppState, r: &sqlx::sqlite::SqliteRow) -> ApiResult<Value>
     let extra: Option<String> = r.get("extra_data");
     Ok(
         json!({"id": id, "name": r.get::<String,_>("name"), "data_type": r.get::<String,_>("data_type"),
-        "extra_data": extra.and_then(|e| serde_json::from_str::<Value>(&e).ok()).unwrap_or(json!({"select_options": null, "default_currency": null})), "document_count": n}),
+        "extra_data": extra.and_then(|e| serde_json::from_str::<Value>(&e).ok()).unwrap_or(Value::Null), "document_count": n}),
     )
 }
 pub async fn cf_list(
@@ -783,7 +788,7 @@ pub async fn cf_delete(
 // ---- saved views -------------------------------------------------------------------------------
 fn sv_json(r: &sqlx::sqlite::SqliteRow, u: &AuthUser, ver: u32) -> Value {
     let owner: Option<i64> = r.get("owner_id");
-    let mut v = json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "icon": r.get::<Option<String>,_>("icon"), "sort_field": r.get::<Option<String>,_>("sort_field"), "sort_reverse": r.get::<i64,_>("sort_reverse") != 0,
+    let mut v = json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "icon": r.get::<Option<String>,_>("icon").unwrap_or_else(|| "funnel".into()), "sort_field": r.get::<Option<String>,_>("sort_field"), "sort_reverse": r.get::<i64,_>("sort_reverse") != 0,
         "filter_rules": serde_json::from_str::<Value>(r.get::<&str,_>("filter_rules")).unwrap_or(json!([])), "page_size": r.get::<Option<i64>,_>("page_size"),
         "display_mode": r.get::<Option<String>,_>("display_mode"), "display_fields": r.get::<Option<String>,_>("display_fields").and_then(|s| serde_json::from_str::<Value>(&s).ok()),
         "owner": owner, "user_can_change": u.is_superuser || owner == Some(u.id)});
@@ -1151,7 +1156,7 @@ fn task_json(r: &sqlx::sqlite::SqliteRow, ver: u32) -> Value {
         };
         return json!({"id": r.get::<i64,_>("id"), "task_id": r.get::<String,_>("task_id"), "task_name": task_type, "task_file_name": r.get::<Option<String>,_>("task_file_name"),
             "type": v9_type, "status": v9_status(&status), "date_created": created, "date_done": done, "result": r.get::<Option<String>,_>("result"),
-            "acknowledged": r.get::<i64,_>("acknowledged") != 0, "related_document": related.map(|d| d.to_string()), "duplicate_documents": dup, "owner": r.get::<Option<i64>,_>("owner_id")});
+            "acknowledged": r.get::<i64,_>("acknowledged") != 0, "related_document": related, "duplicate_documents": dup, "owner": r.get::<Option<i64>,_>("owner_id")});
     }
     let title = |s: &str| match s {
         "api_upload" => "API Upload".to_string(),
@@ -1169,10 +1174,51 @@ fn task_json(r: &sqlx::sqlite::SqliteRow, ver: u32) -> Value {
             .join(" "),
     };
     let st_lower = status.to_lowercase();
-    let mut input = json!({});
-    if let Some(f) = r.get::<Option<String>, _>("task_file_name") {
-        input["filename"] = f.into();
-    }
+    // input mirrors what upstream records: file tasks carry filename, mime type and the upload overrides;
+    // operations carry the operation name and document count
+    let input = if r.get::<String, _>("type") == "bulk" {
+        result_data.clone().unwrap_or_else(|| json!({}))
+    } else {
+        let payload: Value =
+            serde_json::from_str(r.get::<&str, _>("payload")).unwrap_or(Value::Null);
+        let mut input = json!({});
+        if let Some(f) = r.get::<Option<String>, _>("task_file_name") {
+            input["filename"] = f.clone().into();
+            let ov = &payload["overrides"];
+            let mut o = json!({"filename": f});
+            if let Some(t) = ov["title"].as_str() {
+                o["title"] = t.into();
+            }
+            if let Some(t) = ov["tags"].as_array() {
+                o["tag_ids"] = t.clone().into();
+            }
+            if let Some(a) = ov["archive_serial_number"].as_i64() {
+                o["asn"] = a.into();
+            }
+            for (k, name) in [
+                ("correspondent", "correspondent_id"),
+                ("document_type", "document_type_id"),
+                ("storage_path", "storage_path_id"),
+            ] {
+                if let Some(v) = ov[k].as_i64() {
+                    o[name] = v.into();
+                }
+            }
+            if let Some(c) = ov["created"].as_str() {
+                o["created"] = c.into();
+            }
+            if let Some(owner) = r.get::<Option<i64>, _>("owner_id") {
+                o["owner_id"] = owner.into();
+            }
+            o["skip_asn_if_exists"] = false.into();
+            o["remote_ocr"] = false.into();
+            input["overrides"] = o;
+        }
+        if let Some(m) = payload["mime_type"].as_str() {
+            input["mime_type"] = m.into();
+        }
+        input
+    };
     json!({"id": r.get::<i64,_>("id"), "task_id": r.get::<String,_>("task_id"), "task_type": task_type, "task_type_display": title(&task_type),
         "trigger_source": trigger, "trigger_source_display": title(&trigger), "status": st_lower, "status_display": title(&st_lower),
         "date_created": created, "date_started": started, "date_done": done,
@@ -1523,9 +1569,14 @@ pub async fn trash_action(
     u: AuthUser,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let action = b["action"]
-        .as_str()
-        .ok_or_else(|| ApiError::bad("action required"))?;
+    let action = b["action"].as_str().unwrap_or("");
+    let mut errors = serde_json::Map::new();
+    if action != "restore" && action != "empty" {
+        errors.insert(
+            "action".into(),
+            json!([format!("\"{action}\" is not a valid choice.")]),
+        );
+    }
     let mut ids: Vec<i64> = b["documents"]
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
@@ -1538,23 +1589,38 @@ pub async fn trash_action(
         .fetch_all(&st.pool)
         .await?;
     }
-    for id in ids {
-        let Ok(_) = documents::load_row(&st, &u, id, true).await else {
-            continue;
-        };
-        match action {
-            "restore" => {
-                crate::sql::query("UPDATE documents SET deleted_at = NULL WHERE id = ?")
-                    .bind(id)
-                    .execute(&st.pool)
-                    .await?;
-                crate::search::reindex_document(&st.pool, id).await?;
-            }
-            "empty" => crate::files::purge_document(&st, id).await?,
-            _ => return Err(ApiError::bad("invalid action")),
+    // every given document must be in the trash
+    for id in &ids {
+        let in_trash: i64 = crate::sql::scalar(format!(
+            "SELECT count(*) FROM documents d WHERE d.id = ? AND d.deleted_at IS NOT NULL AND {}",
+            u.visible("document", "d")
+        ))
+        .bind(id)
+        .fetch_one(&st.pool)
+        .await?;
+        if in_trash == 0 {
+            errors.insert(
+                "documents".into(),
+                json!(["Some documents in the list have not yet been deleted."]),
+            );
+            break;
         }
     }
-    Ok(Json(json!({"result": "OK"})))
+    if !errors.is_empty() {
+        return Err(ApiError::Fields(Value::Object(errors)));
+    }
+    for id in &ids {
+        if action == "restore" {
+            crate::sql::query("UPDATE documents SET deleted_at = NULL WHERE id = ?")
+                .bind(id)
+                .execute(&st.pool)
+                .await?;
+            crate::search::reindex_document(&st.pool, *id).await?;
+        } else {
+            crate::files::purge_document(&st, *id).await?;
+        }
+    }
+    Ok(Json(json!({"result": "OK", "doc_ids": ids})))
 }
 
 // ---- stubs for dropped features ----------------------------------------------------------------------------
@@ -1666,6 +1732,43 @@ stub_routes!(workflow_actions, "workflow_action");
 stub_routes!(share_link_bundles, "share_link_bundle");
 stub_routes!(ocr_templates, "ocr_template");
 
+/// Render a storage-path template against a document (`POST /api/storage_paths/test/`).
+pub async fn storage_path_test(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Json(b): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let path = b["path"]
+        .as_str()
+        .ok_or_else(|| ApiError::field("path", "This field is required."))?;
+    let doc = b["document"]
+        .as_i64()
+        .ok_or_else(|| ApiError::field("document", "This field is required."))?;
+    documents::load_row(&st, &u, doc, false).await?;
+    let vars = crate::files::template_vars(&st, doc)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    Ok(Json(json!(crate::files::render_template(path, &vars))))
+}
+
+pub async fn processed_mail_bulk_delete(_u: AuthUser) -> Json<Value> {
+    Json(json!({"result": "OK", "deleted_mail_ids": []}))
+}
+pub async fn processed_mail_get(_u: AuthUser, Path(_id): Path<i64>) -> ApiError {
+    ApiError::not_found()
+}
+
+/// `DELETE /api/config/{id}/`: back to the default configuration.
+pub async fn config_reset(State(st): State<AppState>, u: AuthUser) -> ApiResult<StatusCode> {
+    if !u.is_superuser {
+        return Err(ApiError::forbidden());
+    }
+    crate::sql::query("DELETE FROM meta WHERE key = 'app_config'")
+        .execute(&st.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn release_notes(_u: AuthUser) -> Json<Value> {
     Json(json!([]))
 }
@@ -1680,16 +1783,65 @@ pub async fn mail_test() -> Json<Value> {
     Json(json!({"success": false}))
 }
 
+/// Every setting is null until an administrator sets it, as in paperless-ngx.
+const CONFIG_KEYS: &[&str] = &[
+    "user_args",
+    "barcode_tag_mapping",
+    "llm_embedding_api_key",
+    "llm_api_key",
+    "remote_ocr_api_key",
+    "output_type",
+    "pages",
+    "language",
+    "mode",
+    "archive_file_generation",
+    "image_dpi",
+    "unpaper_clean",
+    "deskew",
+    "rotate_pages",
+    "rotate_pages_threshold",
+    "max_image_pixels",
+    "color_conversion_strategy",
+    "app_title",
+    "app_logo",
+    "barcodes_enabled",
+    "barcode_enable_tiff_support",
+    "barcode_string",
+    "barcode_retain_split_pages",
+    "barcode_enable_asn",
+    "barcode_asn_prefix",
+    "barcode_upscale",
+    "barcode_dpi",
+    "barcode_max_pages",
+    "barcode_enable_tag",
+    "barcode_tag_split",
+    "barcode_store_values",
+    "remote_ocr_engine",
+    "remote_ocr_endpoint",
+    "remote_ocr_mode",
+    "ai_enabled",
+    "llm_embedding_backend",
+    "llm_embedding_model",
+    "llm_embedding_endpoint",
+    "llm_embedding_chunk_size",
+    "llm_context_size",
+    "llm_backend",
+    "llm_model",
+    "llm_endpoint",
+    "llm_output_language",
+    "llm_request_timeout",
+];
+
 pub async fn config_list(State(st): State<AppState>, _u: AuthUser) -> ApiResult<Json<Value>> {
     let stored: Option<String> =
         crate::sql::scalar("SELECT value FROM meta WHERE key = 'app_config'")
             .fetch_optional(&st.pool)
             .await?;
-    let mut base = json!({"id": 1, "user_args": null, "barcode_tag_mapping": null, "output_type": "pdf", "pages": null, "language": st.cfg.ocr_language,
-        "mode": "skip", "skip_archive_file": null, "image_dpi": null, "unpaper_clean": null, "deskew": true, "rotate_pages": true, "rotate_pages_threshold": null,
-        "max_image_pixels": null, "color_conversion_strategy": null, "app_title": null, "app_logo": null, "barcodes_enabled": false, "barcode_enable_tiff_support": null,
-        "barcode_string": null, "barcode_retain_split_pages": null, "barcode_enable_asn": null, "barcode_asn_prefix": null, "barcode_upscale": null, "barcode_dpi": null,
-        "barcode_max_pages": null, "barcode_enable_tag": null});
+    // every setting is null until an administrator sets it (values then override the environment/defaults), as in paperless-ngx
+    let mut base = json!({"id": 1, "externally_configured_variables": ["PAPERLESS_OCR_LANGUAGE", "PAPERLESS_OCR_MODE", "PAPERLESS_DATA_DIR", "PAPERLESS_MEDIA_ROOT", "PAPERLESS_CONSUMPTION_DIR"]});
+    for k in CONFIG_KEYS {
+        base[*k] = Value::Null;
+    }
     if let (Some(s), Some(o)) = (
         stored.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
         base.as_object_mut(),
@@ -1740,12 +1892,16 @@ pub async fn global_search(
     u: AuthUser,
     Extension(ver): Extension<ApiVersion>,
     Query(p): Query<Params>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let q = p.get1("query").unwrap_or("");
     let like = format!("%{}%", like_escape(q));
     let mut out = json!({"total": 0, "documents": [], "saved_views": [], "correspondents": [], "document_types": [], "storage_paths": [], "tags": [], "users": [], "groups": [], "custom_fields": [], "mail_accounts": [], "mail_rules": [], "workflows": []});
-    if q.is_empty() {
-        return Ok(Json(out));
+    if q.chars().count() < 3 {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            "Query must be at least 3 characters",
+        )
+            .into_response());
     }
     let mut total = 0;
     if let Some(fts) = crate::search::to_fts_query(q) {
@@ -1764,7 +1920,7 @@ pub async fn global_search(
         ("tags", "tags", "tag"),
     ] {
         let rows = crate::sql::query(format!(
-            "SELECT t.id, t.name FROM {table} t WHERE t.name LIKE ? ESCAPE '\\' AND {} LIMIT 5",
+            "SELECT t.id, t.name, t.\"match\" AS m, t.matching_algorithm, t.is_insensitive, t.owner_id FROM {table} t WHERE t.name LIKE ? ESCAPE '\\' AND {} LIMIT 5",
             u.visible(kind, "t")
         ))
         .bind(&like)
@@ -1773,12 +1929,16 @@ pub async fn global_search(
         total += rows.len();
         out[key] = Value::Array(
             rows.iter()
-                .map(|r| json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name")}))
+                .map(|r| {
+                    let (owner, name): (Option<i64>, String) = (r.get("owner_id"), r.get("name"));
+                    json!({"id": r.get::<i64,_>("id"), "slug": slugify(&name), "name": name, "match": r.get::<String,_>("m"), "matching_algorithm": r.get::<i64,_>("matching_algorithm"),
+                           "is_insensitive": r.get::<i64,_>("is_insensitive") != 0, "owner": owner, "user_can_change": u.is_superuser || owner == Some(u.id)})
+                })
                 .collect(),
         );
     }
     out["total"] = total.into();
-    Ok(Json(out))
+    Ok(Json(out).into_response())
 }
 pub async fn autocomplete(
     State(st): State<AppState>,
@@ -1804,7 +1964,12 @@ pub async fn bulk_edit_objects(
         "correspondents" => ("correspondents", "correspondent"),
         "document_types" => ("document_types", "documenttype"),
         "storage_paths" => ("storage_paths", "storagepath"),
-        _ => return Err(ApiError::bad("invalid object_type")),
+        _ => {
+            return Err(ApiError::field(
+                "object_type",
+                &format!("\"{ot}\" is not a valid choice."),
+            ));
+        }
     };
     let ids: Vec<i64> = b["objects"]
         .as_array()

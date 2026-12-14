@@ -18,7 +18,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::Response,
-    routing::{delete, get, post},
+    routing::{any, delete, get, post},
 };
 use serde_json::{Value, json};
 
@@ -129,6 +129,22 @@ async fn post_document(
     }
     let (path, fname) =
         file.ok_or_else(|| ApiError::field("document", "No file was submitted."))?;
+    // unsupported types are refused up front, with upstream's message
+    let head = {
+        let mut buf = [0u8; 4096];
+        let n = std::io::Read::read(&mut std::fs::File::open(&path)?, &mut buf).unwrap_or(0);
+        buf[..n].to_vec()
+    };
+    if crate::ingest::sniff_mime(&head, &fname).is_none() {
+        let _ = tokio::fs::remove_file(&path).await;
+        let guessed = mime_guess::from_path(&fname)
+            .first_raw()
+            .unwrap_or("application/octet-stream");
+        return Err(ApiError::field(
+            "document",
+            &format!("File type {guessed} not supported"),
+        ));
+    }
     if !tags.is_empty() {
         ov["tags"] = json!(tags);
     }
@@ -241,6 +257,45 @@ pub fn router(st: AppState) -> Router {
         )
         .route("/api/remote_version/", get(misc::remote_version))
         .route("/api/release_notes/", get(misc::release_notes))
+        .route("/api/storage_paths/test/", post(misc::storage_path_test))
+        .route(
+            "/api/processed_mail/bulk_delete/",
+            post(misc::processed_mail_bulk_delete),
+        )
+        .route("/api/processed_mail/{id}/", get(misc::processed_mail_get))
+        // routes of features whitepaper does not have answer 400 with an explanation instead of 404
+        .route(
+            "/api/documents/{id}/ai_suggestions/",
+            any(bulk::op_unsupported),
+        )
+        .route(
+            "/api/documents/{id}/run-zone-ocr/",
+            any(bulk::op_unsupported),
+        )
+        .route(
+            "/api/documents/{id}/versions/{version_id}/",
+            any(bulk::op_unsupported),
+        )
+        .route("/api/documents/chat/", any(bulk::op_unsupported))
+        .route("/api/documents/email/", any(bulk::op_unsupported))
+        .route(
+            "/api/mail_accounts/{id}/process/",
+            any(bulk::op_unsupported),
+        )
+        .route("/api/oauth/callback/", any(bulk::op_unsupported))
+        .route(
+            "/api/ocr_templates/document-page-image/{doc_id}/{page}/",
+            any(bulk::op_unsupported),
+        )
+        .route("/api/ocr_templates/test-zone/", any(bulk::op_unsupported))
+        .route(
+            "/api/profile/disconnect_social_account/",
+            any(bulk::op_unsupported),
+        )
+        .route(
+            "/api/share_link_bundles/{id}/rebuild/",
+            any(bulk::op_unsupported),
+        )
         .route(
             "/api/profile/social_account_providers/",
             get(misc::social_providers),
@@ -603,7 +658,7 @@ mod tests {
             "POST",
             "/api/tags/",
             Some(&t),
-            Some(json!({"name": "ALPHA"})),
+            Some(json!({"name": "alpha"})),
             None,
         )
         .await;
@@ -1155,6 +1210,201 @@ mod tests {
                 .await
                 .2["is_mfa_enabled"],
             false
+        );
+    }
+
+    #[tokio::test]
+    async fn behaviours_verified_against_paperless_ngx_3_6() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        // names are unique per owner but case sensitive; invalid colours are reported next to a missing name
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/tags/",
+                Some(&t),
+                Some(json!({"name": "Rechnung"})),
+                None
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/tags/",
+                Some(&t),
+                Some(json!({"name": "rechnung"})),
+                None
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let (s, _, e) = call(
+            &app,
+            "POST",
+            "/api/tags/",
+            Some(&t),
+            Some(json!({"color": "#fff"})),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (s, e["color"][0].as_str(), e["name"][0].as_str()),
+            (
+                StatusCode::BAD_REQUEST,
+                Some("Invalid color."),
+                Some("This field is required.")
+            )
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/tags/", Some(&t), None, None)
+                .await
+                .2["display_count"],
+            2
+        );
+        // custom field without extra data reports null
+        let (_, _, cf) = call(
+            &app,
+            "POST",
+            "/api/custom_fields/",
+            Some(&t),
+            Some(json!({"name": "n", "data_type": "string"})),
+            None,
+        )
+        .await;
+        assert!(cf["extra_data"].is_null());
+        let now = "2026-01-01T00:00:00+00:00";
+        sqlx::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename, owner_id) VALUES (1,'a','','application/pdf','c','2024-01-01',?,?,'0000001.pdf',1)").bind(now).bind(now).execute(&st.pool).await.unwrap();
+        // validation errors keyed by field
+        let (_, _, e) = call(
+            &app,
+            "POST",
+            "/api/documents/bulk_edit/",
+            Some(&t),
+            Some(json!({"documents": [1], "method": "frobnicate", "parameters": {}})),
+            None,
+        )
+        .await;
+        assert!(
+            e["method"][0]
+                .as_str()
+                .unwrap()
+                .contains("not a valid choice")
+        );
+        let (_, _, e) = call(
+            &app,
+            "POST",
+            "/api/bulk_edit_objects/",
+            Some(&t),
+            Some(json!({"objects": [1], "object_type": "nope", "operation": "delete"})),
+            None,
+        )
+        .await;
+        assert!(e["object_type"].is_array());
+        // trash: both problems are reported together, restore answers with the ids
+        let (s, _, e) = call(
+            &app,
+            "POST",
+            "/api/trash/",
+            Some(&t),
+            Some(json!({"documents": [1], "action": "nope"})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(e["action"].is_array() && e["documents"].is_array());
+        assert_eq!(
+            call(&app, "DELETE", "/api/documents/1/", Some(&t), None, None)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (_, _, r) = call(
+            &app,
+            "POST",
+            "/api/trash/",
+            Some(&t),
+            Some(json!({"documents": [1], "action": "restore"})),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (r["result"].as_str(), r["doc_ids"][0].as_i64()),
+            (Some("OK"), Some(1))
+        );
+        // global search needs three characters and answers plain text
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/search/?query=ab")
+                    .header("authorization", format!("Token {t}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        // routes of features we do not have answer 400, never 404
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/documents/chat/",
+                Some(&t),
+                Some(json!({})),
+                None
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/storage_paths/test/",
+                Some(&t),
+                Some(json!({"path": "{{ title }}", "document": 1})),
+                None
+            )
+            .await
+            .2,
+            json!("a")
+        );
+        // unsupported upload types are rejected before a task exists
+        let boundary = "xyz";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"x.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n\u{1}\u{2}garbage\r\n--{boundary}--\r\n"
+        );
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/documents/post_document/")
+                    .header("authorization", format!("Token {t}"))
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let b = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&b)
+                .contains("File type application/octet-stream not supported")
         );
     }
 

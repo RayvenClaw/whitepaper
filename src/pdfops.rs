@@ -223,7 +223,7 @@ pub async fn run(
             let deg = params["degrees"]
                 .as_i64()
                 .filter(|d| d % 90 == 0)
-                .ok_or_else(|| ApiError::bad("degrees must be a multiple of 90"))?;
+                .ok_or_else(|| ApiError::field("degrees", "degrees must be a multiple of 90"))?;
             for id in docs {
                 let f = files(st, *id).await?;
                 if !f.is_pdf {
@@ -291,16 +291,45 @@ pub async fn run(
                 .ok_or_else(|| ApiError::bad("document required"))?;
             let f = files(st, id).await?;
             let src = source_pdf(&f)?;
-            let groups: Vec<Vec<u32>> = params["pages"]
-                .as_array()
-                .ok_or_else(|| ApiError::bad("pages required"))?
-                .iter()
-                .map(|g| match g {
-                    Value::Array(_) => page_list(g),
-                    Value::Number(n) => vec![n.as_u64().unwrap_or(0) as u32],
-                    _ => vec![],
-                })
-                .collect();
+            // upstream's legacy format is a string like "1-2,3"; arrays of page lists are accepted too
+            let groups: Vec<Vec<u32>> = match &params["pages"] {
+                Value::String(spec) => {
+                    let mut out = vec![];
+                    for g in spec.split(',') {
+                        let (a, dash, b) = g.trim().partition_point_dash();
+                        let (first, last) = (
+                            a.parse::<u32>().ok(),
+                            if dash {
+                                b.parse::<u32>().ok()
+                            } else {
+                                a.parse::<u32>().ok()
+                            },
+                        );
+                        match (first, last) {
+                            (Some(f), Some(l)) if f >= 1 && f <= l => out.push((f..=l).collect()),
+                            _ => {
+                                return Err(ApiError::Fields(
+                                    json!({"non_field_errors": ["invalid pages specified"]}),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                }
+                Value::Array(a) => a
+                    .iter()
+                    .map(|g| match g {
+                        Value::Array(_) => page_list(g),
+                        Value::Number(n) => vec![n.as_u64().unwrap_or(0) as u32],
+                        _ => vec![],
+                    })
+                    .collect(),
+                _ => {
+                    return Err(ApiError::Fields(
+                        json!({"non_field_errors": ["pages not specified"]}),
+                    ));
+                }
+            };
             let ov = metadata_overrides(st, id).await?;
             for (i, g) in groups.iter().enumerate() {
                 let (s, g2) = (src.clone(), g.clone());
@@ -534,4 +563,16 @@ fn edit_pdf_output(path: &std::path::Path, pages: &[(u32, i64)]) -> ApiResult<Ve
     let mut out = vec![];
     doc.save_to(&mut out).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(out)
+}
+
+trait SplitDash {
+    fn partition_point_dash(&self) -> (&str, bool, &str);
+}
+impl SplitDash for str {
+    fn partition_point_dash(&self) -> (&str, bool, &str) {
+        match self.split_once('-') {
+            Some((a, b)) => (a.trim(), true, b.trim()),
+            None => (self.trim(), false, ""),
+        }
+    }
 }

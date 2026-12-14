@@ -253,12 +253,14 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
         let bytes = std::fs::read(dir.join(name))?;
         let sum = hex::encode(Sha256::digest(&bytes));
         let mime = os(sf, "mime_type").unwrap_or_else(|| "application/octet-stream".into());
-        let orig_name = os(sf, "original_filename").unwrap_or_else(|| {
-            Path::new(name)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default()
-        });
+        let orig_name = os(f, "original_filename")
+            .or_else(|| os(sf, "original_filename"))
+            .unwrap_or_else(|| {
+                Path::new(name)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            });
         let created: String = os(f, "created")
             .unwrap_or_default()
             .chars()

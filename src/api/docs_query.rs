@@ -135,7 +135,7 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
             "archive_serial_number__gte" => qb.push("d.archive_serial_number >= ?", vec![Bind::Int(v.parse().unwrap_or(0))]),
             "archive_serial_number__lt" => qb.push("d.archive_serial_number < ?", vec![Bind::Int(v.parse().unwrap_or(0))]),
             "archive_serial_number__lte" => qb.push("d.archive_serial_number <= ?", vec![Bind::Int(v.parse().unwrap_or(0))]),
-            "archive_serial_number__isnull" => qb.push(format!("d.archive_serial_number IS {}NULL", if v == "true" { "" } else { "NOT " }), vec![]),
+            "archive_serial_number__isnull" => qb.push(format!("d.archive_serial_number IS {}NULL", if matches!(v.as_str(), "true" | "1" | "True") { "" } else { "NOT " }), vec![]),
             "tags__id__all" => for t in ids() { qb.push("EXISTS (SELECT 1 FROM document_tags x WHERE x.document_id = d.id AND x.tag_id = ?)", vec![Bind::Int(t)]) },
             "tags__id" | "tags__id__in" => {
                 let ids = ids();
@@ -194,7 +194,7 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
                 // plain words: every word must occur (title only for `title_search`)
                 let words: Vec<String> = v.split_whitespace().filter(|w| !w.is_empty()).map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
                 if words.is_empty() { continue; }
-                let col = if k == "title_search" { "title : " } else { "" };
+                let col = if k == "title_search" { "title : " } else { "{title content} : " };
                 let expr = words.iter().map(|w| format!("{col}{w}")).collect::<Vec<_>>().join(" AND ");
                 fts = Some(match fts { Some(prev) => format!("({prev}) AND ({expr})"), None => expr });
             }

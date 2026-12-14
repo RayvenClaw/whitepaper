@@ -56,7 +56,16 @@ pub async fn enqueue_file(
     trigger: &str,
 ) -> Result<String> {
     let task_id = uuid::Uuid::new_v4().to_string();
-    let payload = json!({"source": path.display().to_string(), "name": original_name, "overrides": overrides, "delete_source": delete_source});
+    let mime = std::fs::File::open(path)
+        .ok()
+        .and_then(|mut f| {
+            let mut head = [0u8; 4096];
+            std::io::Read::read(&mut f, &mut head)
+                .ok()
+                .map(|n| sniff_mime(&head[..n], original_name))
+        })
+        .flatten();
+    let payload = json!({"source": path.display().to_string(), "name": original_name, "overrides": overrides, "delete_source": delete_source, "mime_type": mime});
     crate::sql::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload, source_path, trigger_source) VALUES (?,?,?,?, 'file', 'PENDING', ?, ?, ?, ?)")
         .bind(&task_id).bind(original_name).bind("consume_file").bind(chrono::Utc::now().to_rfc3339()).bind(owner).bind(payload.to_string()).bind(path.display().to_string()).bind(trigger)
         .execute(&st.pool).await?;
@@ -208,7 +217,7 @@ pub fn sniff_mime(b: &[u8], name: &str) -> Option<&'static str> {
         return Some("text/plain");
     }
     if lower.ends_with(".md") || lower.ends_with(".markdown") {
-        return Some("text/markdown");
+        return Some("text/plain");
     }
     if lower.ends_with(".csv") {
         return Some("text/csv");
@@ -225,7 +234,6 @@ fn ext_for(mime: &str, name: &str) -> String {
         "image/tiff" => ".tiff".into(),
         "image/webp" => ".webp".into(),
         "image/bmp" => ".bmp".into(),
-        "text/markdown" => ".md".into(),
         "text/csv" => ".csv".into(),
         _ => Path::new(name)
             .extension()
@@ -778,9 +786,6 @@ async fn consume(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)
         bail!("{name}: file is empty");
     }
     let checksum = hex::encode(Sha256::digest(&bytes));
-    if let Some(r) = crate::sql::query("SELECT id, title FROM documents WHERE (checksum = ? OR archive_checksum = ?) AND deleted_at IS NULL").bind(&checksum).bind(&checksum).fetch_optional(&st.pool).await? {
-        return Err(Duplicate { of: r.get("id"), message: format!("{name}: Not consuming {name}: It is a duplicate of {} (#{})", r.get::<String, _>("title"), r.get::<i64, _>("id")) }.into());
-    }
     let mime = sniff_mime(&bytes, &name).ok_or_else(|| {
         anyhow!("{name}: Unsupported mime type for this file (no converter installed)")
     })?;
@@ -849,7 +854,14 @@ async fn store_document(
         }
     }
     if let Some(t) = ov["tags"].as_array() {
-        a.tags = t.iter().filter_map(|x| x.as_i64()).collect();
+        // explicit tags replace the matched ones; inbox tags are still added (as paperless-ngx does)
+        let inbox: Vec<i64> =
+            crate::sql::scalar::<i64>("SELECT id FROM tags WHERE is_inbox_tag = 1")
+                .fetch_all(&st.pool)
+                .await?;
+        a.tags = t.iter().filter_map(|x| x.as_i64()).chain(inbox).collect();
+        a.tags.sort_unstable();
+        a.tags.dedup();
     }
     if let Some(src) = source
         && st.cfg.consumer_subdirs_as_tags
@@ -1133,7 +1145,7 @@ mod tests {
     #[test]
     fn sniff() {
         assert_eq!(sniff_mime(b"%PDF-1.7", "x"), Some("application/pdf"));
-        assert_eq!(sniff_mime(b"hello", "notes.md"), Some("text/markdown"));
+        assert_eq!(sniff_mime(b"hello", "notes.md"), Some("text/plain"));
         assert_eq!(sniff_mime(b"\x00\x01", "x.bin"), None);
     }
     #[test]

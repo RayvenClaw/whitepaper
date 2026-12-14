@@ -551,7 +551,7 @@ async fn update(
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        for e in arr {
+        for (idx, e) in arr.iter().enumerate() {
             let fid = e
                 .get("field")
                 .and_then(|x| x.as_i64())
@@ -568,7 +568,11 @@ async fn update(
                 )
             })?;
             let val = e.get("value").cloned().unwrap_or(Value::Null);
-            validate_cf(&ft, &val)?;
+            if let Err(msg) = cf_error(&ft, &val) {
+                return Err(ApiError::Fields(
+                    json!({"custom_fields": {idx.to_string(): {"non_field_errors": [msg]}}}),
+                ));
+            }
             crate::sql::query(
                 "INSERT INTO custom_field_instances (document_id, field_id, value) VALUES (?,?,?)",
             )
@@ -599,13 +603,19 @@ async fn update(
     crate::files::refresh_filename(&st, id).await.ok();
     let r = load_row(&st, &u, id, false).await?;
     Ok(Json(
-        docs_to_json(&st, &u, &[r], ver.0, false, &HashMap::new(), true)
+        docs_to_json(&st, &u, &[r], ver.0, true, &HashMap::new(), true)
             .await?
             .remove(0),
     ))
 }
 
 pub fn validate_cf(data_type: &str, v: &Value) -> ApiResult<()> {
+    cf_error(data_type, v)
+        .map_err(|msg| ApiError::Fields(json!({"custom_fields": [{"non_field_errors": [msg]}]})))
+}
+
+/// Why `v` is not a valid value for a custom field of `data_type`, if it is not.
+pub fn cf_error(data_type: &str, v: &Value) -> Result<(), String> {
     if v.is_null() {
         return Ok(());
     }
@@ -636,9 +646,7 @@ pub fn validate_cf(data_type: &str, v: &Value) -> ApiResult<()> {
     if ok {
         Ok(())
     } else {
-        Err(ApiError::Fields(
-            json!({"custom_fields": [{"non_field_errors": [format!("Value is not valid for a {data_type} field.")]}]}),
-        ))
+        Err(format!("Value is not valid for a {data_type} field."))
     }
 }
 
@@ -656,13 +664,11 @@ pub async fn delete(
 pub async fn soft_delete(st: &AppState, ids: &[i64]) -> ApiResult<()> {
     let now = chrono::Utc::now().to_rfc3339();
     for id in ids {
-        crate::sql::query(
-            "UPDATE documents SET deleted_at = ?, archive_serial_number = NULL WHERE id = ?",
-        )
-        .bind(&now)
-        .bind(id)
-        .execute(&st.pool)
-        .await?;
+        crate::sql::query("UPDATE documents SET deleted_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(id)
+            .execute(&st.pool)
+            .await?;
         crate::sql::query("DELETE FROM documents_fts WHERE rowid = ?")
             .bind(id)
             .execute(&st.pool)
@@ -857,6 +863,7 @@ pub async fn metadata(
         "lang": st.cfg.ocr_language,
         "archive_size": arch.as_ref().and_then(|a| size(&st.cfg.archive_dir().join(a))),
         "archive_metadata": [],
+        "barcodes": [],
     })))
 }
 
