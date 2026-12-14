@@ -156,11 +156,10 @@ pub async fn authenticate_password(
             .fetch_optional(pool)
             .await?
     else {
-        // burn comparable time for unknown users
-        let _ = verify_password(
-            password,
-            "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        );
+        // spend the same time as a real verification so unknown users cannot be told apart by latency
+        static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let dummy = DUMMY.get_or_init(|| hash_password("whitepaper-dummy").unwrap_or_default());
+        let _ = verify_password(password, dummy);
         return Ok(None);
     };
     let stored: &str = row.get("password_hash");

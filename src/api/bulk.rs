@@ -440,7 +440,15 @@ pub async fn bulk_download(
         let opts = zip::write::SimpleFileOptions::default().compression_method(method);
         let mut used = std::collections::HashSet::new();
         for (name, path) in files {
-            let mut name = name;
+            // entries must stay inside the archive: keep only the last path component(s) without `..`
+            let mut name: String = name
+                .split(['/', '\\'])
+                .filter(|c| !c.is_empty() && *c != ".." && *c != ".")
+                .collect::<Vec<_>>()
+                .join("/");
+            if name.is_empty() {
+                name = "document".into();
+            }
             let mut n = 1;
             while !used.insert(name.clone()) {
                 n += 1;

@@ -47,5 +47,5 @@
 
 ## 8. Verification
 - [ ] 8.1 Conformance suite green (route parity via `scripts/routes_check.py` passes in the container; schema/field-level suite still open); 8.2 real-client smoke tests (Paperless Mobile, Swift Paperless, HA) — not possible in this environment
-- [x] 8.3 Benchmarks vs. budgets on 100k-doc corpus (synthetic corpus, numbers in the performance spec; not yet automated in CI); [ ] 8.4 security review
+- [x] 8.3 Benchmarks vs. budgets on 100k-doc corpus (synthetic corpus, numbers in the performance spec; not yet automated in CI); [x] 8.4 security review (manual pass: SQL is parameterised and identifiers whitelisted, FTS input quoted, regexes size-limited, uploads/zip entries/filenames sanitised, login throttling, argon2id, CSP + nosniff, non-root container; `cargo audit` not run, `npm audit` reports 5 moderate issues in dev-only build tooling)
 - [ ] 8.5 `openspec archive bootstrap-whitepaper` once released
