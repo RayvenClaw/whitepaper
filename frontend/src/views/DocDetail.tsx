@@ -77,7 +77,7 @@ export default function DocDetail({ id }: { id: number }) {
           {sel("Document type", form.document_type, docTypes.value, (v) => set("document_type", v), () => newEntity("document_types"))}
           {sel("Storage path", form.storage_path, storagePaths.value, (v) => set("storage_path", v))}
           <fieldset><legend>Tags <button type="button" title="New tag" disabled={!edit} onClick={() => newEntity("tags")}>+</button></legend>
-            <div class="chips">{tags.value.map((t) => { const on = form.tags?.includes(t.id); return <button type="button" key={t.id} class={"chip" + (on ? " on" : "")} aria-pressed={!!on} disabled={!edit} style={on ? { background: t.color } : {}} onClick={() => set("tags", on ? form.tags!.filter((x) => x !== t.id) : [...(form.tags ?? []), t.id])}>{t.name}</button>; })}</div>
+            <div class="chips">{tags.value.map((t) => { const on = form.tags?.includes(t.id); return <button type="button" key={t.id} class={"chip" + (on ? " on" : "")} aria-pressed={!!on} disabled={!edit} style={on ? { background: t.color, color: t.text_color } : {}} onClick={() => set("tags", on ? form.tags!.filter((x) => x !== t.id) : [...(form.tags ?? []), t.id])}>{t.name}</button>; })}</div>
           </fieldset>
           {(cfs.length > 0 || (edit && customFields.value.length > 0)) && (
             <fieldset><legend>Custom fields</legend>

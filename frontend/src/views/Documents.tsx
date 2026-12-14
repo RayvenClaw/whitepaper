@@ -1,5 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, qs, token, type Doc, type Page } from "../api";
+import { api, apiFetch, qs, type Doc, type Page } from "../api";
 import { Link, Pager, Thumb, errMsg, fmtDate, toast } from "../ui";
 import { can, correspondents, docTypes, loadViews, nameOf, savedViews, tags } from "../session";
 import { fromRules, toRules } from "../rules";
@@ -42,7 +42,7 @@ export default function Documents({ path }: { path: string }) {
   };
   const zip = async () => {
     try {
-      const res = await fetch("/api/documents/bulk_download/", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Token ${token.value}` }, body: JSON.stringify({ documents: [...sel], content: "archive", compression: "deflated" }) });
+      const res = await apiFetch("/api/documents/bulk_download/", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ documents: [...sel], content: "archive", compression: "deflated" }) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const a = document.createElement("a"); a.href = URL.createObjectURL(await res.blob()); a.download = "documents.zip"; a.click();
     } catch (e) { toast(errMsg(e), true); }
@@ -83,7 +83,7 @@ export default function Documents({ path }: { path: string }) {
                 <td><Link href={`/documents/${d.id}`}>{d.title}</Link>{d.__search_hit__ && <div class="hl" dangerouslySetInnerHTML={{ __html: sanitizeHl(d.__search_hit__.highlights) }} />}</td>
                 <td>{nameOf(correspondents.value, d.correspondent)}</td>
                 <td>{nameOf(docTypes.value, d.document_type)}</td>
-                <td>{d.tags.map((t) => { const tg = tags.value.find((x) => x.id === t); return <span class="tag" style={{ background: tg?.color }}>{tg?.name}</span>; })}</td>
+                <td>{d.tags.map((t) => { const tg = tags.value.find((x) => x.id === t); return <span class="tag" style={{ background: tg?.color, "--tc": tg?.text_color }}>{tg?.name}</span>; })}</td>
                 <td>{fmtDate(d.created_date)}</td>
               </tr>
             ))}

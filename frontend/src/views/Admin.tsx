@@ -14,6 +14,7 @@ export default function Admin() {
     if (!edit) return;
     try { await api(edit.id ? `/api/users/${edit.id}/` : "/api/users/", { method: edit.id ? "PATCH" : "POST", json: edit }); setEdit(null); load(); } catch (e) { toast(errMsg(e), true); }
   };
+  const resetMfa = async (u: User) => { if (confirm(`Turn off two-factor authentication for ${u.username}? They can set it up again after signing in.`)) { await api(`/api/users/${u.id}/deactivate_totp/`, { method: "POST" }); load(); } };
   const del = async (u: User) => { if (confirm(`Delete user ${u.username}?`)) { await api(`/api/users/${u.id}/`, { method: "DELETE" }); load(); } };
   const addGroup = async () => { const name = prompt("Group name"); if (name) { try { await api("/api/groups/", { method: "POST", json: { name } }); load(); } catch (e) { toast(errMsg(e), true); } } };
   return (
@@ -21,8 +22,8 @@ export default function Admin() {
       <h1>Users &amp; groups</h1>
       <div class="row"><button class="primary" onClick={() => setEdit({ username: "", password: "", is_active: true })}>New user</button><button onClick={addGroup}>New group</button></div>
       <table><thead><tr><th>User</th><th>Name</th><th>Role</th><th></th></tr></thead>
-        <tbody>{users.map((u) => <tr key={u.id}><td>{u.username}</td><td>{u.first_name} {u.last_name}</td><td>{u.is_superuser ? "Superuser" : u.is_staff ? "Staff" : "User"}{!u.is_active && " (disabled)"}</td>
-          <td class="right"><button onClick={() => setEdit({ ...u, password: "" })}>Edit</button> <button class="danger" onClick={() => del(u)}>Delete</button></td></tr>)}</tbody></table>
+        <tbody>{users.map((u) => <tr key={u.id}><td>{u.username}</td><td>{u.first_name} {u.last_name}</td><td>{u.is_superuser ? "Superuser" : u.is_staff ? "Staff" : "User"}{!u.is_active && " (disabled)"}{u.is_mfa_enabled && <span class="badge ok">2FA</span>}</td>
+          <td class="right"><button onClick={() => setEdit({ ...u, password: "" })}>Edit</button> {u.is_mfa_enabled && <button onClick={() => resetMfa(u)}>Reset 2FA</button>} <button class="danger" onClick={() => del(u)}>Delete</button></td></tr>)}</tbody></table>
       <h2>Groups</h2>
       <ul>{groups.map((g) => <li key={g.id}>{g.name}</li>)}{!groups.length && <li class="muted">No groups.</li>}</ul>
       {edit && (

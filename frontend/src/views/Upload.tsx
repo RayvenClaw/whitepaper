@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, token, type Page, type Task } from "../api";
+import { api, apiFetch, type Page, type Task } from "../api";
 import { Link, toast } from "../ui";
 
 interface Item { name: string; status: "uploading" | "queued" | "success" | "failure" | "pending" | "started" | "revoked"; taskId?: string; docId?: number | null; msg?: string }
@@ -18,7 +18,7 @@ export default function Upload() {
       fd.append("document", f);
       fd.append("from_webui", "true");
       try {
-        const res = await fetch("/api/documents/post_document/", { method: "POST", body: fd, headers: { Authorization: `Token ${token.value}` } });
+        const res = await apiFetch("/api/documents/post_document/", { method: "POST", body: fd });
         if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
         patch(start + k, { status: "queued", taskId: await res.json() });
       } catch (e) { patch(start + k, { status: "failure", msg: String(e instanceof Error ? e.message : e) }); }

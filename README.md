@@ -12,6 +12,7 @@ docker compose up -d        # http://localhost:8000  (admin / the password from 
   `post_document`, bulk edit, share links, trash, tasks, custom fields, permissions). Deviations: [compat-exceptions.md](compat-exceptions.md).
 * **OCR**: every image and scanned PDF page is recognised by local neural models (ocrs on the pure-Rust `rten` runtime,
   running in an on-demand worker process) and turned into a searchable PDF; the original is kept. Fully offline.
+* **Accounts**: HttpOnly cookie sessions with CSRF protection, TOTP two-factor authentication with recovery codes, session management, login throttling, light/dark/system theme.
 * **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this.
 * **Matching**: `any/all/literal/regex/fuzzy` plus a pure-Rust `auto` classifier (TF-IDF + naive Bayes).
 * **Migration**: `whitepaper import <paperless-ngx export dir>` keeps IDs, notes, custom fields, saved views, share links,

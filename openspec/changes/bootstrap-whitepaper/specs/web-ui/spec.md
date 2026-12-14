@@ -21,6 +21,17 @@ Initial JS SHALL be ≤ 150 KB gzipped, routes code-split, UI keyboard-navigable
 - **WHEN** CI builds the frontend
 - **THEN** the build fails if the initial bundle exceeds the budget
 
+### Requirement: Theme and sign-in experience
+The UI SHALL offer System, Light and Dark themes (applied before first paint, remembered per browser and per account via the `dark_mode` UI setting), a sign-in flow with an authentication-code step for accounts with 2FA, and settings screens for profile, password, two-factor setup (QR code, manual key, one-time recovery codes), active sessions, appearance and API token.
+
+#### Scenario: Theme persists
+- **WHEN** a user picks Dark and reloads the page
+- **THEN** the page renders dark without a flash of the light theme
+
+#### Scenario: Two-factor sign-in
+- **WHEN** a user with 2FA enters a correct password
+- **THEN** the form asks for an authentication code or recovery code before signing in
+
 ### Requirement: API-only data access
 The SPA SHALL use only the public compat API.
 

@@ -14,7 +14,7 @@
 ## 2. Core
 - [x] 2.1 SQLite schema + migrations (ID-preserving), WAL, pool
 - [x] 2.2 Config (`PAPERLESS_*`), logging, graceful shutdown, CLI (`serve`, `import`, `export`, `reindex`, `user`), pre-migration snapshot — SIGTERM/Ctrl-C graceful shutdown; CLI is serve/import/export/reindex/user
-- [x] 2.3 Auth: users/groups/tokens/sessions/permissions, query-level permission filtering — cookie sessions not issued yet; token + basic implemented
+- [x] 2.3 Auth: users/groups/tokens/sessions/permissions, query-level permission filtering — token, basic, HttpOnly cookie sessions with CSRF protection, TOTP 2FA with recovery codes, password rules, login throttling
 
 ## 3. API (drive by conformance suite)
 - [x] 3.1 Envelope, pagination, ordering, filter engine, versioning, error shapes

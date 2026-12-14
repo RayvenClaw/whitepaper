@@ -1,6 +1,7 @@
 import { render } from "preact";
-import { useEffect } from "preact/hooks";
-import { api, login, setToken, token } from "./api";
+import { useEffect, useState } from "preact/hooks";
+import { api, authed, login, logout, ApiError } from "./api";
+import { adoptServerTheme, setTheme, theme, type Theme } from "./theme";
 import { can, loadEntities, me, savedViews, type Me } from "./session";
 import { match, navigate, path } from "./router";
 import { Async, Link, Toasts, errMsg, toast } from "./ui";
@@ -8,18 +9,29 @@ import "./style.css";
 
 
 function Login() {
+  const [needCode, setNeedCode] = useState(false);
+  const [busy, setBusy] = useState(false);
   const onSubmit = async (e: Event) => {
     e.preventDefault();
     const f = new FormData(e.target as HTMLFormElement);
-    try { await login(String(f.get("u")), String(f.get("p"))); } catch (err) { toast(errMsg(err), true); }
+    setBusy(true);
+    try { await login(String(f.get("u")), String(f.get("p")), f.get("c") ? String(f.get("c")) : undefined); }
+    catch (err) {
+      const msg = errMsg(err);
+      // the server asks for the second factor after a correct password
+      if (err instanceof ApiError && /MFA code is required/i.test(msg)) setNeedCode(true);
+      else toast(msg.replace(/^non_field_errors: /, ""), true);
+    } finally { setBusy(false); }
   };
   return (
     <main class="login">
       <form onSubmit={onSubmit} aria-label="Sign in">
         <h1>whitepaper</h1>
-        <label>Username<input name="u" autocomplete="username" autofocus required /></label>
-        <label>Password<input name="p" type="password" autocomplete="current-password" required /></label>
-        <button class="primary">Sign in</button>
+        <label>Username<input name="u" autocomplete="username" autofocus={!needCode} required readOnly={needCode} /></label>
+        <label>Password<input name="p" type="password" autocomplete="current-password" required readOnly={needCode} /></label>
+        {needCode && <label>Authentication code<input name="c" inputMode="numeric" autocomplete="one-time-code" autofocus required placeholder="123456 or a recovery code" /></label>}
+        <button class="primary" disabled={busy}>{needCode ? "Verify" : "Sign in"}</button>
+        {needCode && <button type="button" onClick={() => setNeedCode(false)}>Back</button>}
       </form>
     </main>
   );
@@ -54,6 +66,9 @@ function View() {
   return A(loaders.dashboard);
 }
 
+const NEXT: Record<Theme, Theme> = { system: "light", light: "dark", dark: "system" };
+const ICON: Record<Theme, string> = { system: "◐", light: "☀", dark: "☾" };
+
 function Shell() {
   useEffect(() => { if (path.value === "/") navigate("/dashboard", true); }, []);
   const active = path.value.split("?")[0];
@@ -74,7 +89,8 @@ function Shell() {
         )}
         <div class="who">
           <span>{me.value?.user.username}</span>
-          <button onClick={() => { setToken(null); me.value = null; }}>Sign out</button>
+          <button class="themebtn" onClick={() => setTheme(NEXT[theme.value], me.value?.settings)} title={`Theme: ${theme.value} (click to change)`} aria-label={`Theme: ${theme.value}. Switch theme`}>{ICON[theme.value]}</button>
+          <button onClick={() => { void logout().then(() => (me.value = null)); }}>Sign out</button>
         </div>
       </aside>
       <main><View /></main>
@@ -83,11 +99,16 @@ function Shell() {
 }
 
 function App() {
+  // who am I? (the session cookie is HttpOnly, so ask the server)
   useEffect(() => {
-    if (!token.value) { me.value = null; return; }
-    api<Me>("/api/ui_settings/").then((m) => { me.value = m; void loadEntities(); }).catch(() => {});
-  }, [token.value]);
-  return (<>{!token.value ? <Login /> : me.value ? <Shell /> : <p class="muted pad">Loading…</p>}<Toasts /></>);
+    api<Me>("/api/ui_settings/").then((m) => { me.value = m; authed.value = true; adoptServerTheme(m.settings); void loadEntities(); }).catch(() => { authed.value = false; });
+  }, []);
+  useEffect(() => {
+    if (authed.value && !me.value) api<Me>("/api/ui_settings/").then((m) => { me.value = m; adoptServerTheme(m.settings); void loadEntities(); }).catch(() => {});
+    if (authed.value === false) me.value = null;
+  }, [authed.value]);
+  if (authed.value === null) return <p class="muted pad">Loading…</p>;
+  return (<>{!authed.value ? <Login /> : me.value ? <Shell /> : <p class="muted pad">Loading…</p>}<Toasts /></>);
 }
 
 render(<App />, document.getElementById("app")!);
