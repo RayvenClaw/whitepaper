@@ -8,7 +8,6 @@ use axum::{
     http::{header, request::Parts},
 };
 use sha2::{Digest, Sha256};
-use sqlx::{Row, SqlitePool};
 use std::collections::HashSet;
 
 #[derive(Clone, Debug)]
@@ -122,7 +121,7 @@ impl AuthUser {
     }
 }
 
-async fn load_user(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<AuthUser>> {
+async fn load_user(pool: &crate::sql::Pool, id: i64) -> anyhow::Result<Option<AuthUser>> {
     let Some(row) = crate::sql::query("SELECT id, username, is_superuser, is_staff, is_active, permissions FROM users WHERE id = ?")
         .bind(id).fetch_optional(pool).await? else { return Ok(None) };
     if row.get::<i64, _>("is_active") == 0 {
@@ -151,7 +150,7 @@ async fn load_user(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<AuthUser
 }
 
 pub async fn authenticate_password(
-    pool: &SqlitePool,
+    pool: &crate::sql::Pool,
     username: &str,
     password: &str,
 ) -> anyhow::Result<Option<i64>> {
@@ -173,7 +172,7 @@ pub async fn authenticate_password(
         if !stored.starts_with("$argon2id$")
             && let Ok(h) = hash_password(password)
         {
-            sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            crate::sql::query("UPDATE users SET password_hash = ? WHERE id = ?")
                 .bind(h)
                 .bind(row.get::<i64, _>("id"))
                 .execute(pool)
@@ -231,11 +230,12 @@ impl FromRequestParts<AppState> for AuthUser {
         } else if let Some(key) = cookie(parts, "wp_session") {
             let h = token_hash(&key);
             let now = chrono::Utc::now();
-            let row =
-                sqlx::query("SELECT user_id, last_used, expires FROM sessions WHERE key_hash = ?")
-                    .bind(&h)
-                    .fetch_optional(&state.pool)
-                    .await?;
+            let row = crate::sql::query(
+                "SELECT user_id, last_used, expires FROM sessions WHERE key_hash = ?",
+            )
+            .bind(&h)
+            .fetch_optional(&state.pool)
+            .await?;
             match row {
                 Some(r)
                     if chrono::DateTime::parse_from_rfc3339(r.get::<&str, _>("expires"))
@@ -259,7 +259,7 @@ impl FromRequestParts<AppState> for AuthUser {
                         .map(|t| now - t.to_utc() > chrono::Duration::minutes(5))
                         .unwrap_or(true);
                     if stale {
-                        sqlx::query(
+                        crate::sql::query(
                             "UPDATE sessions SET last_used = ?, expires = ? WHERE key_hash = ?",
                         )
                         .bind(now.to_rfc3339())
@@ -317,19 +317,19 @@ fn same_origin_request(parts: &Parts) -> bool {
 }
 
 pub async fn create_session(
-    pool: &SqlitePool,
+    pool: &crate::sql::Pool,
     user_id: i64,
     user_agent: &str,
     ip: &str,
 ) -> anyhow::Result<String> {
     let key = new_token();
     let now = chrono::Utc::now();
-    sqlx::query("INSERT INTO sessions (key_hash, user_id, created, last_used, expires, user_agent, ip) VALUES (?,?,?,?,?,?,?)")
+    crate::sql::query("INSERT INTO sessions (key_hash, user_id, created, last_used, expires, user_agent, ip) VALUES (?,?,?,?,?,?,?)")
         .bind(token_hash(&key)).bind(user_id).bind(now.to_rfc3339()).bind(now.to_rfc3339()).bind((now + chrono::Duration::days(SESSION_DAYS)).to_rfc3339())
         .bind(user_agent.chars().take(200).collect::<String>()).bind(ip)
         .execute(pool).await?;
     // forget expired sessions opportunistically
-    sqlx::query("DELETE FROM sessions WHERE expires < ?")
+    crate::sql::query("DELETE FROM sessions WHERE expires < ?")
         .bind(now.to_rfc3339())
         .execute(pool)
         .await?;
@@ -345,7 +345,10 @@ fn cookie(parts: &Parts, name: &str) -> Option<String> {
 }
 
 /// Create the initial admin when the database has no users.
-pub async fn ensure_admin(pool: &SqlitePool, cfg: &crate::config::Config) -> anyhow::Result<()> {
+pub async fn ensure_admin(
+    pool: &crate::sql::Pool,
+    cfg: &crate::config::Config,
+) -> anyhow::Result<()> {
     let n: i64 = crate::sql::scalar("SELECT count(*) FROM users")
         .fetch_one(pool)
         .await?;
@@ -369,7 +372,7 @@ pub async fn ensure_admin(pool: &SqlitePool, cfg: &crate::config::Config) -> any
 }
 
 pub async fn create_user(
-    pool: &SqlitePool,
+    pool: &crate::sql::Pool,
     username: &str,
     pw: &str,
     superuser: bool,

@@ -9,7 +9,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use image::{DynamicImage, ImageDecoder};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use std::{
     collections::HashSet,
     io::Cursor,
@@ -76,12 +75,12 @@ pub async fn enqueue_file(
 pub async fn enqueue_reprocess(st: &AppState, doc_id: i64, owner: Option<i64>) -> Result<String> {
     let task_id = uuid::Uuid::new_v4().to_string();
     let name: Option<String> =
-        sqlx::query_scalar("SELECT original_filename FROM documents WHERE id = ?")
+        crate::sql::scalar("SELECT original_filename FROM documents WHERE id = ?")
             .bind(doc_id)
             .fetch_optional(&st.pool)
             .await?
             .flatten();
-    sqlx::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload, trigger_source) VALUES (?,?,?,?, 'reprocess', 'PENDING', ?, ?, 'manual')")
+    crate::sql::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload, trigger_source) VALUES (?,?,?,?, 'reprocess', 'PENDING', ?, ?, 'manual')")
         .bind(&task_id).bind(name).bind("reprocess_document").bind(chrono::Utc::now().to_rfc3339()).bind(owner).bind(json!({"reprocess": doc_id}).to_string())
         .execute(&st.pool).await?;
     st.wake.notify_one();
@@ -100,7 +99,7 @@ pub async fn record_done_task(
 ) -> Result<String> {
     let task_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
-    sqlx::query("INSERT INTO tasks (task_id, task_name, date_created, date_started, date_done, type, status, owner_id, trigger_source, result_data, related_document, result, acknowledged) VALUES (?,?,?,?,?, 'bulk', 'SUCCESS', ?, ?, ?, ?, 'Success', 1)")
+    crate::sql::query("INSERT INTO tasks (task_id, task_name, date_created, date_started, date_done, type, status, owner_id, trigger_source, result_data, related_document, result, acknowledged) VALUES (?,?,?,?,?, 'bulk', 'SUCCESS', ?, ?, ?, ?, 'Success', 1)")
         .bind(&task_id).bind(task_type).bind(&now).bind(&now).bind(&now).bind(owner).bind(trigger).bind(result_data.to_string()).bind(related)
         .execute(&st.pool).await?;
     Ok(task_id)
@@ -110,12 +109,12 @@ pub fn spawn_background(st: AppState) {
     let pool = st.pool.clone();
     tokio::spawn(async move {
         // crash recovery: tasks interrupted mid-flight are retried, up to 3 attempts
-        let _ = sqlx::query(
+        let _ = crate::sql::query(
             "UPDATE tasks SET status = 'PENDING' WHERE status = 'STARTED' AND attempts < 3",
         )
         .execute(&pool)
         .await;
-        let _ = sqlx::query("UPDATE tasks SET status = 'FAILURE', result = 'Interrupted too many times', date_done = ? WHERE status = 'STARTED'").bind(chrono::Utc::now().to_rfc3339()).execute(&pool).await;
+        let _ = crate::sql::query("UPDATE tasks SET status = 'FAILURE', result = 'Interrupted too many times', date_done = ? WHERE status = 'STARTED'").bind(chrono::Utc::now().to_rfc3339()).execute(&pool).await;
         let _ = classifier::load(&pool).await;
     });
     for _ in 0..st.cfg.task_workers {
@@ -161,7 +160,7 @@ async fn worker(st: AppState) {
                 {
                     let _ = tokio::fs::remove_file(src).await;
                 }
-                let _ = sqlx::query("UPDATE tasks SET status = ?, result = ?, related_document = ?, date_done = ?, result_data = ? WHERE id = ?")
+                let _ = crate::sql::query("UPDATE tasks SET status = ?, result = ?, related_document = ?, date_done = ?, result_data = ? WHERE id = ?")
                     .bind(status).bind(result).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(data.map(|d| d.to_string())).bind(id).execute(&st.pool).await;
             }
             Ok(None) => {
@@ -176,7 +175,7 @@ async fn worker(st: AppState) {
 }
 
 async fn claim(st: &AppState) -> Result<Option<(i64, Value, String)>> {
-    let r = sqlx::query("UPDATE tasks SET status = 'STARTED', date_started = ?, attempts = attempts + 1 WHERE id = (SELECT id FROM tasks WHERE status = 'PENDING' ORDER BY id LIMIT 1) RETURNING id, payload, task_name, owner_id")
+    let r = crate::sql::query("UPDATE tasks SET status = 'STARTED', date_started = ?, attempts = attempts + 1 WHERE id = (SELECT id FROM tasks WHERE status = 'PENDING' ORDER BY id LIMIT 1) RETURNING id, payload, task_name, owner_id")
         .bind(chrono::Utc::now().to_rfc3339()).fetch_optional(&st.pool).await?;
     Ok(r.map(|r| {
         let mut p: Value = serde_json::from_str(r.get::<&str, _>("payload")).unwrap_or(Value::Null);

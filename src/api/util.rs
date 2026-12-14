@@ -1,8 +1,8 @@
 //! Shared helpers: query parsing, SQL builder, pagination envelope, JSON conversions.
 use crate::error::{ApiError, ApiResult};
+use crate::sql::{FromValue, Query, Row, Scalar};
 use axum::http::{HeaderMap, Uri};
 use serde_json::{Map, Value, json};
-use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 
 pub type Params = Vec<(String, String)>;
 
@@ -57,10 +57,7 @@ impl Qb {
     }
 }
 
-pub fn bind_all<'q>(
-    mut q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
-    binds: &'q [Bind],
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
+fn bind_values(mut q: Query, binds: &[Bind]) -> Query {
     for b in binds {
         q = match b {
             Bind::Text(s) => q.bind(s.as_str()),
@@ -71,10 +68,11 @@ pub fn bind_all<'q>(
     q
 }
 
-pub fn bind_scalar<'q, O>(
-    mut q: sqlx::query::QueryScalar<'q, sqlx::Sqlite, O, sqlx::sqlite::SqliteArguments>,
-    binds: &'q [Bind],
-) -> sqlx::query::QueryScalar<'q, sqlx::Sqlite, O, sqlx::sqlite::SqliteArguments> {
+pub fn bind_all(q: Query, binds: &[Bind]) -> Query {
+    bind_values(q, binds)
+}
+
+pub fn bind_scalar<O: FromValue>(mut q: Scalar<O>, binds: &[Bind]) -> Scalar<O> {
     for b in binds {
         q = match b {
             Bind::Text(s) => q.bind(s.as_str()),
@@ -261,26 +259,26 @@ pub fn slugify(s: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-pub fn row_str(r: &SqliteRow, c: &str) -> Value {
+pub fn row_str(r: &Row, c: &str) -> Value {
     r.try_get::<Option<String>, _>(c)
         .ok()
         .flatten()
         .map(Value::String)
         .unwrap_or(Value::Null)
 }
-pub fn row_i(r: &SqliteRow, c: &str) -> Value {
+pub fn row_i(r: &Row, c: &str) -> Value {
     r.try_get::<Option<i64>, _>(c)
         .ok()
         .flatten()
         .map(Value::from)
         .unwrap_or(Value::Null)
 }
-pub fn row_b(r: &SqliteRow, c: &str) -> Value {
+pub fn row_b(r: &Row, c: &str) -> Value {
     Value::Bool(r.try_get::<i64, _>(c).unwrap_or(0) != 0)
 }
 
 /// permissions object for an owned object: {view:{users,groups}, change:{users,groups}}
-pub async fn perms_json(pool: &SqlitePool, kind: &str, id: i64) -> ApiResult<Value> {
+pub async fn perms_json(pool: &crate::sql::Pool, kind: &str, id: i64) -> ApiResult<Value> {
     let mut v = json!({"view": {"users": [], "groups": []}, "change": {"users": [], "groups": []}});
     for r in crate::sql::query("SELECT subject_type, subject_id, perm FROM object_perms WHERE object_type = ? AND object_id = ?")
         .bind(kind).bind(id).fetch_all(pool).await? {
@@ -293,7 +291,7 @@ pub async fn perms_json(pool: &SqlitePool, kind: &str, id: i64) -> ApiResult<Val
 }
 
 /// Replace object permissions from `set_permissions` body.
-pub async fn set_perms(pool: &SqlitePool, kind: &str, id: i64, sp: &Value) -> ApiResult<()> {
+pub async fn set_perms(pool: &crate::sql::Pool, kind: &str, id: i64, sp: &Value) -> ApiResult<()> {
     crate::sql::query("DELETE FROM object_perms WHERE object_type = ? AND object_id = ?")
         .bind(kind)
         .bind(id)

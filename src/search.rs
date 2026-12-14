@@ -1,15 +1,14 @@
 //! Full-text index on SQLite FTS5. The index row shares the document id as rowid and is
 //! updated by the same code paths that change the document.
-use sqlx::{Row, SqlitePool};
 
-pub async fn reindex_document(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
+pub async fn reindex_document(pool: &crate::sql::Pool, id: i64) -> anyhow::Result<()> {
     let mut tx = pool.begin().await?;
     reindex_tx(&mut tx, id).await?;
     tx.commit().await?;
     Ok(())
 }
 
-pub async fn reindex_tx(tx: &mut sqlx::SqliteConnection, id: i64) -> anyhow::Result<()> {
+pub async fn reindex_tx(tx: &mut crate::sql::Conn, id: i64) -> anyhow::Result<()> {
     crate::sql::query("DELETE FROM documents_fts WHERE rowid = ?")
         .bind(id)
         .execute(&mut *tx)
@@ -52,7 +51,11 @@ pub async fn reindex_tx(tx: &mut sqlx::SqliteConnection, id: i64) -> anyhow::Res
 }
 
 /// After an entity (tag/correspondent/type) was renamed, refresh dependent documents.
-pub async fn reindex_all_for_entity(pool: &SqlitePool, table: &str, id: i64) -> anyhow::Result<()> {
+pub async fn reindex_all_for_entity(
+    pool: &crate::sql::Pool,
+    table: &str,
+    id: i64,
+) -> anyhow::Result<()> {
     let ids: Vec<i64> = match table {
         "tags" => {
             crate::sql::scalar("SELECT document_id FROM document_tags WHERE tag_id = ?")
@@ -80,7 +83,7 @@ pub async fn reindex_all_for_entity(pool: &SqlitePool, table: &str, id: i64) -> 
     Ok(())
 }
 
-pub async fn rebuild_all(pool: &SqlitePool) -> anyhow::Result<usize> {
+pub async fn rebuild_all(pool: &crate::sql::Pool) -> anyhow::Result<usize> {
     crate::sql::query("DELETE FROM documents_fts")
         .execute(pool)
         .await?;
@@ -202,7 +205,7 @@ pub fn to_fts_query(q: &str) -> Option<String> {
 }
 
 pub async fn autocomplete(
-    pool: &SqlitePool,
+    pool: &crate::sql::Pool,
     term: &str,
     limit: i64,
 ) -> anyhow::Result<Vec<String>> {
@@ -216,18 +219,18 @@ pub async fn autocomplete(
     }
     // range seek on the (sorted) vocabulary, then rank only that small candidate set by document frequency
     let upper = format!("{t}\u{10FFFF}");
-    Ok(sqlx::query_scalar(
+    crate::sql::scalar(
         "SELECT term FROM (SELECT term, doc FROM documents_vocab WHERE term >= ?1 AND term < ?2 LIMIT 300) WHERE length(term) > 2 ORDER BY doc DESC, term LIMIT ?3",
     )
     .bind(&t)
     .bind(upper)
     .bind(limit.clamp(1, 100))
     .fetch_all(pool)
-    .await?)
+    .await
 }
 
 /// Key terms of a document for "more like this" (most frequent non-trivial words).
-pub async fn more_like_terms(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<String>> {
+pub async fn more_like_terms(pool: &crate::sql::Pool, id: i64) -> anyhow::Result<Option<String>> {
     let Some(content) =
         crate::sql::scalar::<String>("SELECT title || ' ' || content FROM documents WHERE id = ?")
             .bind(id)

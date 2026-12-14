@@ -8,7 +8,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -163,7 +162,7 @@ pub async fn settings(st: &AppState) -> Result<Settings> {
         s.pbs.encrypt = true;
     }
     if let Some(stored) =
-        sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key = 'backup_settings'")
+        crate::sql::scalar::<String>("SELECT value FROM meta WHERE key = 'backup_settings'")
             .fetch_optional(&st.pool)
             .await?
     {
@@ -245,7 +244,7 @@ pub async fn save_settings(st: &AppState, patch: &Value) -> Result<Settings> {
     merge(&mut v, patch);
     let new: Settings = serde_json::from_value(v.clone()).context("invalid backup settings")?;
     validate_settings(&new).map_err(|e| anyhow!(e))?;
-    sqlx::query("INSERT INTO meta (key, value) VALUES ('backup_settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(v.to_string()).execute(&st.pool).await?;
+    crate::sql::query("INSERT INTO meta (key, value) VALUES ('backup_settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(v.to_string()).execute(&st.pool).await?;
     settings(st).await
 }
 
@@ -328,45 +327,27 @@ pub async fn stage_database(st: &AppState) -> Result<Stage> {
     })
 }
 
-/// Integrity check of a database file via a throw-away sqlx connection on a runtime-free thread.
+/// Integrity check of a database file, opened read-only.
 mod rusqlite_lite {
     use anyhow::{Result, bail};
     use std::path::Path;
 
     /// Returns (document count, latest migration version) after `PRAGMA integrity_check`.
     pub fn check(path: &Path) -> Result<(i64, Option<i64>)> {
-        // a private runtime on its own thread, so this works from sync and async callers alike
-        let path = path.to_path_buf();
-        std::thread::spawn(move || check_blocking(&path))
-            .join()
-            .map_err(|_| anyhow::anyhow!("integrity check panicked"))?
-    }
-
-    fn check_blocking(path: &Path) -> Result<(i64, Option<i64>)> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt.block_on(async {
-            use sqlx::{Connection, Row, sqlite::SqliteConnectOptions};
-            let mut c = sqlx::SqliteConnection::connect_with(
-                &SqliteConnectOptions::new().filename(path).read_only(true),
-            )
-            .await?;
-            let r: String = sqlx::query_scalar("PRAGMA integrity_check")
-                .fetch_one(&mut c)
-                .await?;
-            if r != "ok" {
-                bail!("database integrity check failed: {r}");
-            }
-            let docs: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
-                .fetch_one(&mut c)
-                .await?;
-            let schema: Option<i64> = sqlx::query("SELECT max(version) AS v FROM _sqlx_migrations")
-                .fetch_optional(&mut c)
-                .await?
-                .and_then(|r| r.get::<Option<i64>, _>("v"));
-            Ok((docs, schema))
-        })
+        let c = rusqlite::Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let r: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if r != "ok" {
+            bail!("database integrity check failed: {r}");
+        }
+        let docs: i64 = c.query_row("SELECT count(*) FROM documents", [], |r| r.get(0))?;
+        let schema: Option<i64> =
+            c.query_row("SELECT max(version) FROM _sqlx_migrations", [], |r| {
+                r.get(0)
+            })?;
+        Ok((docs, schema))
     }
 }
 
@@ -1082,7 +1063,7 @@ pub async fn run_backup(st: &AppState, trigger: &str, only: Option<&str>) -> Res
     if !want_local && !want_pbs {
         bail!("no backup target is enabled");
     }
-    let id = sqlx::query(
+    let id = crate::sql::query(
         "INSERT INTO backup_runs (started, trigger_source, status) VALUES (?, ?, 'running')",
     )
     .bind(chrono::Utc::now().to_rfc3339())
@@ -1148,7 +1129,7 @@ pub async fn run_backup(st: &AppState, trigger: &str, only: Option<&str>) -> Res
                 .find_map(|r| r["error"].as_str().map(String::from)),
         ),
     };
-    sqlx::query(
+    crate::sql::query(
         "UPDATE backup_runs SET finished = ?, status = ?, targets = ?, error = ? WHERE id = ?",
     )
     .bind(chrono::Utc::now().to_rfc3339())
@@ -1158,7 +1139,7 @@ pub async fn run_backup(st: &AppState, trigger: &str, only: Option<&str>) -> Res
     .bind(id)
     .execute(&st.pool)
     .await?;
-    sqlx::query("DELETE FROM backup_runs WHERE id NOT IN (SELECT id FROM backup_runs ORDER BY id DESC LIMIT 100)").execute(&st.pool).await?;
+    crate::sql::query("DELETE FROM backup_runs WHERE id NOT IN (SELECT id FROM backup_runs ORDER BY id DESC LIMIT 100)").execute(&st.pool).await?;
     // stage directory is removed by the Stage drop of the outcome future; also sweep leftovers
     let _ = std::fs::remove_dir_all(secret_dir(&st.cfg).join("stage"));
     match status {
@@ -1244,7 +1225,7 @@ async fn tick(st: &AppState) -> Result<()> {
         .single()
         .map(|t| t.with_timezone(&chrono::Utc).to_rfc3339())
         .unwrap_or_default();
-    let done: i64 = sqlx::query_scalar(
+    let done: i64 = crate::sql::scalar(
         "SELECT count(*) FROM backup_runs WHERE trigger_source = 'schedule' AND started >= ?",
     )
     .bind(since)
@@ -1259,7 +1240,7 @@ async fn tick(st: &AppState) -> Result<()> {
 }
 
 pub async fn runs(st: &AppState, limit: i64) -> Result<Vec<Value>> {
-    let rows = sqlx::query("SELECT * FROM backup_runs ORDER BY id DESC LIMIT ?")
+    let rows = crate::sql::query("SELECT * FROM backup_runs ORDER BY id DESC LIMIT ?")
         .bind(limit)
         .fetch_all(&st.pool)
         .await?;
@@ -1301,7 +1282,7 @@ mod tests {
         let pool = crate::db::connect(&cfg.db_path()).await.unwrap();
         let now = "2026-01-01T00:00:00+00:00";
         for i in 1..=3 {
-            sqlx::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename) VALUES (?,?,?,?,?,?,?,?,?)")
+            crate::sql::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename) VALUES (?,?,?,?,?,?,?,?,?)")
                 .bind(i).bind(format!("Dokument {i}")).bind("Größe äöü").bind("text/plain").bind(format!("c{i}")).bind("2024-01-01").bind(now).bind(now).bind(format!("{i:07}.txt")).execute(&pool).await.unwrap();
             std::fs::write(
                 cfg.originals_dir().join(format!("{i:07}.txt")),

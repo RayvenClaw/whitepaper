@@ -1,4 +1,5 @@
 use super::{ApiVersion, docs_query, util::*};
+use crate::sql::Row;
 use crate::{
     auth::AuthUser,
     error::{ApiError, ApiResult},
@@ -11,7 +12,6 @@ use axum::{
     response::Response,
 };
 use serde_json::{Map, Value, json};
-use sqlx::{Row, sqlite::SqliteRow};
 use std::collections::HashMap;
 
 pub fn date_out(date: &str, ver: u32) -> Value {
@@ -58,7 +58,7 @@ pub fn parse_cf_value(data_type: &str, raw: &Option<String>) -> Value {
 pub async fn docs_to_json(
     st: &AppState,
     u: &AuthUser,
-    rows: &[SqliteRow],
+    rows: &[Row],
     ver: u32,
     full_perms: bool,
     hits: &HashMap<i64, Value>,
@@ -324,7 +324,7 @@ pub async fn load_row(
     u: &AuthUser,
     id: i64,
     include_deleted: bool,
-) -> ApiResult<SqliteRow> {
+) -> ApiResult<Row> {
     let del = if include_deleted {
         ""
     } else {

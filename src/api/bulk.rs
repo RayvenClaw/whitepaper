@@ -12,7 +12,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use sqlx::Row;
 
 fn ints(v: &Value) -> Vec<i64> {
     match v {

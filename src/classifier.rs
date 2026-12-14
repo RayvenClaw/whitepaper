@@ -2,7 +2,6 @@
 //! No external ML runtime. The trained model is persisted in SQLite and retrained in the background.
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -112,7 +111,7 @@ fn featurize(m: &Model, text: &str) -> Vec<(u32, f32)> {
         .collect()
 }
 
-pub async fn fingerprint(pool: &SqlitePool) -> Result<String> {
+pub async fn fingerprint(pool: &crate::sql::Pool) -> Result<String> {
     let r = crate::sql::query("SELECT count(*) AS n, coalesce(max(modified),'') AS m FROM documents WHERE deleted_at IS NULL").fetch_one(pool).await?;
     let auto: i64 = crate::sql::scalar("SELECT (SELECT count(*) FROM tags WHERE matching_algorithm = 6) + (SELECT count(*) FROM correspondents WHERE matching_algorithm = 6) + (SELECT count(*) FROM document_types WHERE matching_algorithm = 6) + (SELECT count(*) FROM storage_paths WHERE matching_algorithm = 6)").fetch_one(pool).await?;
     Ok(format!(
@@ -123,7 +122,7 @@ pub async fn fingerprint(pool: &SqlitePool) -> Result<String> {
     ))
 }
 
-pub async fn load(pool: &SqlitePool) -> Result<()> {
+pub async fn load(pool: &crate::sql::Pool) -> Result<()> {
     if let Some(blob) =
         crate::sql::scalar::<Vec<u8>>("SELECT model FROM classifier_model WHERE id = 1")
             .fetch_optional(pool)
@@ -136,7 +135,7 @@ pub async fn load(pool: &SqlitePool) -> Result<()> {
 }
 
 /// Train when AUTO entities exist and the data changed since the last training.
-pub async fn maybe_train(pool: &SqlitePool) -> Result<bool> {
+pub async fn maybe_train(pool: &crate::sql::Pool) -> Result<bool> {
     let auto_exists: i64 = crate::sql::scalar("SELECT (SELECT count(*) FROM tags WHERE matching_algorithm = 6) + (SELECT count(*) FROM correspondents WHERE matching_algorithm = 6) + (SELECT count(*) FROM document_types WHERE matching_algorithm = 6) + (SELECT count(*) FROM storage_paths WHERE matching_algorithm = 6)").fetch_one(pool).await?;
     if auto_exists == 0 {
         return Ok(false);

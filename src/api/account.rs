@@ -12,7 +12,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use sqlx::Row;
 
 pub const MIN_PASSWORD_LEN: usize = 8;
 
@@ -128,7 +127,7 @@ pub async fn logout(
     u: Option<AuthUser>,
 ) -> ApiResult<Response> {
     if let Some(h) = u.and_then(|u| u.session_hash) {
-        sqlx::query("DELETE FROM sessions WHERE key_hash = ?")
+        crate::sql::query("DELETE FROM sessions WHERE key_hash = ?")
             .bind(h)
             .execute(&st.pool)
             .await?;
@@ -141,7 +140,7 @@ pub async fn logout(
 
 // ---- sessions -----------------------------------------------------------------------------------
 pub async fn sessions_list(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
-    let rows = sqlx::query("SELECT key_hash, created, last_used, user_agent, ip FROM sessions WHERE user_id = ? ORDER BY last_used DESC").bind(u.id).fetch_all(&st.pool).await?;
+    let rows = crate::sql::query("SELECT key_hash, created, last_used, user_agent, ip FROM sessions WHERE user_id = ? ORDER BY last_used DESC").bind(u.id).fetch_all(&st.pool).await?;
     Ok(Json(Value::Array(
         rows.iter()
             .map(|r| {
@@ -157,7 +156,7 @@ pub async fn session_revoke(
     u: AuthUser,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND substr(key_hash, 1, 16) = ?")
+    crate::sql::query("DELETE FROM sessions WHERE user_id = ? AND substr(key_hash, 1, 16) = ?")
         .bind(u.id)
         .bind(id)
         .execute(&st.pool)
@@ -170,7 +169,7 @@ pub async fn sessions_revoke_others(
     State(st): State<AppState>,
     u: AuthUser,
 ) -> ApiResult<StatusCode> {
-    sqlx::query("DELETE FROM sessions WHERE user_id = ? AND key_hash != ?")
+    crate::sql::query("DELETE FROM sessions WHERE user_id = ? AND key_hash != ?")
         .bind(u.id)
         .bind(u.session_hash.unwrap_or_default())
         .execute(&st.pool)

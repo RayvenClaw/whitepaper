@@ -349,7 +349,7 @@ async fn main() -> Result<()> {
                     println!("created {username}");
                 }
                 UserCmd::ResetMfa { username } => {
-                    let n = sqlx::query("DELETE FROM mfa_totp WHERE user_id = (SELECT id FROM users WHERE username = ?)").bind(&username).execute(&st.pool).await?.rows_affected();
+                    let n = crate::sql::query("DELETE FROM mfa_totp WHERE user_id = (SELECT id FROM users WHERE username = ?)").bind(&username).execute(&st.pool).await?.rows_affected();
                     println!(
                         "{}",
                         if n > 0 {
@@ -369,7 +369,7 @@ async fn main() -> Result<()> {
                             .rows_affected();
                     anyhow::ensure!(n > 0, "no such user");
                     // the old password is gone: end every session of that user
-                    sqlx::query("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)")
+                    crate::sql::query("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)")
                         .bind(&username)
                         .execute(&st.pool)
                         .await?;

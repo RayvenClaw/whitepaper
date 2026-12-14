@@ -1,7 +1,6 @@
 //! Media-file layout, filename templating and safe renames.
 use crate::state::AppState;
 use anyhow::Result;
-use sqlx::Row;
 use std::path::{Path, PathBuf};
 
 fn sanitize(s: &str) -> String {
@@ -283,8 +282,7 @@ pub async fn refresh_filename(st: &AppState, id: i64) -> Result<()> {
         .bind(id)
         .execute(&st.pool)
         .await
-        .map(|_| ())
-        .map_err(anyhow::Error::from),
+        .map(|_| ()),
         Err(e) => Err(e),
     };
     if let Err(e) = db {

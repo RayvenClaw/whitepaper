@@ -12,7 +12,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use sqlx::Row;
 
 // ---- token / profile --------------------------------------------------------------------
 pub async fn token(
@@ -318,7 +317,7 @@ pub fn all_permissions() -> Vec<String> {
 
 // ---- users / groups ------------------------------------------------------------------------
 fn user_row_json(
-    r: &sqlx::sqlite::SqliteRow,
+    r: &crate::sql::Row,
     groups: Vec<i64>,
     inherited: Vec<String>,
     mfa: bool,
@@ -515,7 +514,7 @@ pub async fn users_delete(
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
-fn group_json(r: &sqlx::sqlite::SqliteRow) -> Value {
+fn group_json(r: &crate::sql::Row) -> Value {
     json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "permissions": serde_json::from_str::<Value>(r.get::<&str,_>("permissions")).unwrap_or(json!([]))})
 }
 pub async fn groups_list(
@@ -640,7 +639,7 @@ const CF_TYPES: &[&str] = &[
     "select",
     "longtext",
 ];
-async fn cf_json(st: &AppState, r: &sqlx::sqlite::SqliteRow) -> ApiResult<Value> {
+async fn cf_json(st: &AppState, r: &crate::sql::Row) -> ApiResult<Value> {
     let id: i64 = r.get("id");
     let n: i64 = crate::sql::scalar("SELECT count(*) FROM custom_field_instances i JOIN documents d ON d.id = i.document_id WHERE i.field_id = ? AND d.deleted_at IS NULL").bind(id).fetch_one(&st.pool).await?;
     let extra: Option<String> = r.get("extra_data");
@@ -786,7 +785,7 @@ pub async fn cf_delete(
 }
 
 // ---- saved views -------------------------------------------------------------------------------
-fn sv_json(r: &sqlx::sqlite::SqliteRow, u: &AuthUser, ver: u32) -> Value {
+fn sv_json(r: &crate::sql::Row, u: &AuthUser, ver: u32) -> Value {
     let owner: Option<i64> = r.get("owner_id");
     let mut v = json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "icon": r.get::<Option<String>,_>("icon").unwrap_or_else(|| "funnel".into()), "sort_field": r.get::<Option<String>,_>("sort_field"), "sort_reverse": r.get::<i64,_>("sort_reverse") != 0,
         "filter_rules": serde_json::from_str::<Value>(r.get::<&str,_>("filter_rules")).unwrap_or(json!([])), "page_size": r.get::<Option<i64>,_>("page_size"),
@@ -949,7 +948,7 @@ pub async fn sv_delete(
 }
 
 // ---- share links ----------------------------------------------------------------------------------
-fn sl_json(r: &sqlx::sqlite::SqliteRow) -> Value {
+fn sl_json(r: &crate::sql::Row) -> Value {
     json!({"id": r.get::<i64,_>("id"), "created": r.get::<String,_>("created"), "expiration": r.get::<Option<String>,_>("expiration"),
         "slug": r.get::<String,_>("slug"), "document": r.get::<i64,_>("document_id"), "document_title": r.get::<Option<String>,_>("document_title"), "file_version": r.get::<String,_>("file_version")})
 }
@@ -1129,7 +1128,7 @@ fn secs(a: Option<&str>, b: Option<&str>) -> Value {
     }
 }
 
-fn task_json(r: &sqlx::sqlite::SqliteRow, ver: u32) -> Value {
+fn task_json(r: &crate::sql::Row, ver: u32) -> Value {
     let status: String = r.get("status");
     let trigger: String = r.get("trigger_source");
     let task_type: String = r

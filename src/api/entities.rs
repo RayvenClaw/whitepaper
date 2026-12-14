@@ -11,7 +11,6 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri},
 };
 use serde_json::{Map, Value, json};
-use sqlx::Row;
 
 #[derive(Clone, Copy)]
 pub enum Ty {
@@ -75,7 +74,7 @@ impl Entity {
         &self,
         st: &AppState,
         u: &AuthUser,
-        r: &sqlx::sqlite::SqliteRow,
+        r: &crate::sql::Row,
         full_perms: bool,
     ) -> ApiResult<Value> {
         let id: i64 = r.get("id");

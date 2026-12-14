@@ -3,7 +3,6 @@ use anyhow::Result;
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
 
 const STEP: i64 = 30;
 const DIGITS: u32 = 6;
@@ -86,9 +85,9 @@ pub fn new_recovery_codes() -> (Vec<String>, Vec<String>) {
     (codes, hashes)
 }
 
-pub async fn is_enabled(pool: &SqlitePool, user_id: i64) -> Result<bool> {
+pub async fn is_enabled(pool: &crate::sql::Pool, user_id: i64) -> Result<bool> {
     Ok(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mfa_totp WHERE user_id = ?")
+        crate::sql::scalar::<i64>("SELECT count(*) FROM mfa_totp WHERE user_id = ?")
             .bind(user_id)
             .fetch_one(pool)
             .await?
@@ -97,7 +96,7 @@ pub async fn is_enabled(pool: &SqlitePool, user_id: i64) -> Result<bool> {
 }
 
 pub async fn activate(
-    pool: &SqlitePool,
+    pool: &crate::sql::Pool,
     user_id: i64,
     secret: &str,
     code: &str,
@@ -106,14 +105,14 @@ pub async fn activate(
         return Ok(None);
     };
     let (codes, hashes) = new_recovery_codes();
-    sqlx::query("INSERT INTO mfa_totp (user_id, secret, recovery_codes, last_step, created) VALUES (?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, recovery_codes = excluded.recovery_codes, last_step = excluded.last_step")
+    crate::sql::query("INSERT INTO mfa_totp (user_id, secret, recovery_codes, last_step, created) VALUES (?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, recovery_codes = excluded.recovery_codes, last_step = excluded.last_step")
         .bind(user_id).bind(secret).bind(serde_json::to_string(&hashes)?).bind(step).bind(chrono::Utc::now().to_rfc3339())
         .execute(pool).await?;
     Ok(Some(codes))
 }
 
-pub async fn deactivate(pool: &SqlitePool, user_id: i64) -> Result<bool> {
-    Ok(sqlx::query("DELETE FROM mfa_totp WHERE user_id = ?")
+pub async fn deactivate(pool: &crate::sql::Pool, user_id: i64) -> Result<bool> {
+    Ok(crate::sql::query("DELETE FROM mfa_totp WHERE user_id = ?")
         .bind(user_id)
         .execute(pool)
         .await?
@@ -122,8 +121,8 @@ pub async fn deactivate(pool: &SqlitePool, user_id: i64) -> Result<bool> {
 }
 
 /// Check a login code: a TOTP code (each time step usable once) or an unused recovery code.
-pub async fn verify_login(pool: &SqlitePool, user_id: i64, code: &str) -> Result<bool> {
-    let Some((secret, recovery, last)) = sqlx::query_as::<_, (String, String, i64)>(
+pub async fn verify_login(pool: &crate::sql::Pool, user_id: i64, code: &str) -> Result<bool> {
+    let Some((secret, recovery, last)) = crate::sql::query_as::<(String, String, i64)>(
         "SELECT secret, recovery_codes, last_step FROM mfa_totp WHERE user_id = ?",
     )
     .bind(user_id)
@@ -136,21 +135,22 @@ pub async fn verify_login(pool: &SqlitePool, user_id: i64, code: &str) -> Result
         if step <= last {
             return Ok(false); // replay of an already used code
         }
-        let n =
-            sqlx::query("UPDATE mfa_totp SET last_step = ? WHERE user_id = ? AND last_step < ?")
-                .bind(step)
-                .bind(user_id)
-                .bind(step)
-                .execute(pool)
-                .await?
-                .rows_affected();
+        let n = crate::sql::query(
+            "UPDATE mfa_totp SET last_step = ? WHERE user_id = ? AND last_step < ?",
+        )
+        .bind(step)
+        .bind(user_id)
+        .bind(step)
+        .execute(pool)
+        .await?
+        .rows_affected();
         return Ok(n == 1);
     }
     let mut hashes: Vec<String> = serde_json::from_str(&recovery).unwrap_or_default();
     let h = hash_recovery(code);
     if let Some(pos) = hashes.iter().position(|x| *x == h) {
         hashes.remove(pos);
-        sqlx::query("UPDATE mfa_totp SET recovery_codes = ? WHERE user_id = ?")
+        crate::sql::query("UPDATE mfa_totp SET recovery_codes = ? WHERE user_id = ?")
             .bind(serde_json::to_string(&hashes)?)
             .bind(user_id)
             .execute(pool)

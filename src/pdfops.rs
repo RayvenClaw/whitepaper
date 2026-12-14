@@ -6,7 +6,6 @@ use crate::{
 };
 use lopdf::{Document, Object};
 use serde_json::{Value, json};
-use sqlx::Row;
 use std::collections::BTreeMap;
 
 struct DocFiles {
@@ -402,7 +401,7 @@ pub async fn run(
                     std::fs::write(&f.orig, &bytes)?;
                     if let Some(a) = &f.archive {
                         let _ = std::fs::remove_file(a);
-                        sqlx::query("UPDATE documents SET archive_filename = NULL, archive_checksum = NULL WHERE id = ?").bind(id).execute(&st.pool).await?;
+                        crate::sql::query("UPDATE documents SET archive_filename = NULL, archive_checksum = NULL WHERE id = ?").bind(id).execute(&st.pool).await?;
                     }
                     crate::ingest::enqueue_reprocess(st, id, Some(u.id)).await?;
                 } else {

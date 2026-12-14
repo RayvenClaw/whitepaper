@@ -4,7 +4,6 @@ use anyhow::{Context, Result, bail};
 use md5::Md5;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use std::path::Path;
 
 fn fields(r: &Value) -> &Map<String, Value> {
@@ -86,10 +85,10 @@ fn load_manifests(dir: &Path) -> Result<Vec<Value>> {
 
 pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
     let records = load_manifests(dir)?;
-    let n_users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+    let n_users: i64 = crate::sql::scalar("SELECT count(*) FROM users")
         .fetch_one(&st.pool)
         .await?;
-    let n_docs: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+    let n_docs: i64 = crate::sql::scalar("SELECT count(*) FROM documents")
         .fetch_one(&st.pool)
         .await?;
     if n_docs > 0 && !force {
@@ -140,7 +139,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
         .collect();
     for r in by_model("auth.group") {
         let f = fields(r);
-        sqlx::query("INSERT OR REPLACE INTO groups (id, name, permissions) VALUES (?,?,?)")
+        crate::sql::query("INSERT OR REPLACE INTO groups (id, name, permissions) VALUES (?,?,?)")
             .bind(r["pk"].as_i64())
             .bind(s(f, "name"))
             .bind(perms(f, "permissions", &pnames))
@@ -150,7 +149,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
     for r in by_model("auth.user") {
         let f = fields(r);
         let id = r["pk"].as_i64();
-        sqlx::query("INSERT OR REPLACE INTO users (id, username, password_hash, first_name, last_name, email, is_superuser, is_staff, is_active, date_joined, last_login, permissions) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        crate::sql::query("INSERT OR REPLACE INTO users (id, username, password_hash, first_name, last_name, email, is_superuser, is_staff, is_active, date_joined, last_login, permissions) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(id).bind(s(f, "username")).bind(s(f, "password")).bind(s(f, "first_name")).bind(s(f, "last_name")).bind(s(f, "email")).bind(b(f, "is_superuser", false)).bind(b(f, "is_staff", false)).bind(b(f, "is_active", true))
             .bind(os(f, "date_joined").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(os(f, "last_login")).bind(perms(f, "user_permissions", &pnames)).execute(&mut *tx).await?;
         for g in f
@@ -160,7 +159,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
             .flatten()
             .filter_map(|g| g.as_i64())
         {
-            sqlx::query("INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?,?)")
+            crate::sql::query("INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?,?)")
                 .bind(id)
                 .bind(g)
                 .execute(&mut *tx)
@@ -170,12 +169,14 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
     for r in by_model("authtoken.token") {
         let f = fields(r);
         if let (Some(key), Some(uid)) = (r["pk"].as_str(), i(f, "user")) {
-            sqlx::query("INSERT OR IGNORE INTO tokens (key_hash, user_id, created) VALUES (?,?,?)")
-                .bind(auth::token_hash(key))
-                .bind(uid)
-                .bind(os(f, "created").unwrap_or_else(|| chrono::Utc::now().to_rfc3339()))
-                .execute(&mut *tx)
-                .await?;
+            crate::sql::query(
+                "INSERT OR IGNORE INTO tokens (key_hash, user_id, created) VALUES (?,?,?)",
+            )
+            .bind(auth::token_hash(key))
+            .bind(uid)
+            .bind(os(f, "created").unwrap_or_else(|| chrono::Utc::now().to_rfc3339()))
+            .execute(&mut *tx)
+            .await?;
         }
     }
     for (model, table) in [
@@ -219,7 +220,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
     }
     for r in by_model("documents.customfield") {
         let f = fields(r);
-        sqlx::query("INSERT OR REPLACE INTO custom_fields (id, name, data_type, extra_data, created) VALUES (?,?,?,?,?)").bind(r["pk"].as_i64()).bind(s(f, "name")).bind(s(f, "data_type"))
+        crate::sql::query("INSERT OR REPLACE INTO custom_fields (id, name, data_type, extra_data, created) VALUES (?,?,?,?,?)").bind(r["pk"].as_i64()).bind(s(f, "name")).bind(s(f, "data_type"))
             .bind(f.get("extra_data").filter(|v| !v.is_null()).map(|v| v.to_string())).bind(os(f, "created").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).execute(&mut *tx).await?;
     }
     let mut imported = 0;
@@ -289,7 +290,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
         {
             std::fs::write(st.cfg.thumbs_dir().join(format!("{id:07}.webp")), data)?;
         }
-        sqlx::query("INSERT OR REPLACE INTO documents (id, title, content, mime_type, checksum, archive_checksum, created, modified, added, filename, archive_filename, original_filename, archive_serial_number, correspondent_id, document_type_id, storage_path_id, owner_id, page_count, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        crate::sql::query("INSERT OR REPLACE INTO documents (id, title, content, mime_type, checksum, archive_checksum, created, modified, added, filename, archive_filename, original_filename, archive_serial_number, correspondent_id, document_type_id, storage_path_id, owner_id, page_count, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(id).bind(s(f, "title")).bind(s(sf, "content")).bind(mime).bind(sum).bind(arch_sum).bind(if created.is_empty() { chrono::Utc::now().date_naive().to_string() } else { created })
             .bind(os(f, "modified").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(os(f, "added").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(rel).bind(arch_rel).bind(orig_name)
             .bind(i(f, "archive_serial_number")).bind(i(f, "correspondent")).bind(i(f, "document_type")).bind(i(f, "storage_path")).bind(i(f, "owner")).bind(i(sf, "page_count")).bind(os(f, "deleted_at")).execute(&mut *tx).await?;
@@ -300,17 +301,19 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
             .flatten()
             .filter_map(|t| t.as_i64())
         {
-            sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?,?)")
-                .bind(id)
-                .bind(t)
-                .execute(&mut *tx)
-                .await?;
+            crate::sql::query(
+                "INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?,?)",
+            )
+            .bind(id)
+            .bind(t)
+            .execute(&mut *tx)
+            .await?;
         }
         imported += 1;
     }
     for r in by_model("documents.note") {
         let f = fields(r);
-        sqlx::query("INSERT OR REPLACE INTO notes (id, document_id, note, created, user_id) VALUES (?,?,?,?,?)").bind(r["pk"].as_i64()).bind(i(f, "document")).bind(s(f, "note")).bind(os(f, "created").unwrap_or_default()).bind(i(f, "user")).execute(&mut *tx).await?;
+        crate::sql::query("INSERT OR REPLACE INTO notes (id, document_id, note, created, user_id) VALUES (?,?,?,?,?)").bind(r["pk"].as_i64()).bind(i(f, "document")).bind(s(f, "note")).bind(os(f, "created").unwrap_or_default()).bind(i(f, "user")).execute(&mut *tx).await?;
     }
     for r in by_model("documents.customfieldinstance") {
         let f = fields(r);
@@ -334,23 +337,25 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
         .find(|v| !v.is_null())
         .cloned()
         .unwrap_or(Value::Null);
-        sqlx::query("INSERT OR REPLACE INTO custom_field_instances (document_id, field_id, value) VALUES (?,?,?)").bind(doc).bind(field).bind(serde_json::to_string(&val)?).execute(&mut *tx).await?;
+        crate::sql::query("INSERT OR REPLACE INTO custom_field_instances (document_id, field_id, value) VALUES (?,?,?)").bind(doc).bind(field).bind(serde_json::to_string(&val)?).execute(&mut *tx).await?;
     }
     for r in by_model("documents.savedview") {
         let f = fields(r);
         let id = r["pk"].as_i64();
         let rules: Vec<Value> = by_model("documents.savedviewfilterrule").iter().filter(|x| i(fields(x), "saved_view") == id).map(|x| json!({"rule_type": i(fields(x), "rule_type"), "value": os(fields(x), "value")})).collect();
-        sqlx::query("INSERT OR REPLACE INTO saved_views (id, name, show_on_dashboard, show_in_sidebar, sort_field, sort_reverse, filter_rules, owner_id) VALUES (?,?,?,?,?,?,?,?)")
+        crate::sql::query("INSERT OR REPLACE INTO saved_views (id, name, show_on_dashboard, show_in_sidebar, sort_field, sort_reverse, filter_rules, owner_id) VALUES (?,?,?,?,?,?,?,?)")
             .bind(id).bind(s(f, "name")).bind(b(f, "show_on_dashboard", false)).bind(b(f, "show_in_sidebar", false)).bind(os(f, "sort_field")).bind(b(f, "sort_reverse", false)).bind(Value::Array(rules).to_string()).bind(i(f, "owner")).execute(&mut *tx).await?;
     }
     for r in by_model("documents.uisettings") {
         let f = fields(r);
         if let Some(uid) = i(f, "user") {
-            sqlx::query("INSERT OR REPLACE INTO ui_settings (user_id, settings) VALUES (?,?)")
-                .bind(uid)
-                .bind(f.get("settings").cloned().unwrap_or(json!({})).to_string())
-                .execute(&mut *tx)
-                .await?;
+            crate::sql::query(
+                "INSERT OR REPLACE INTO ui_settings (user_id, settings) VALUES (?,?)",
+            )
+            .bind(uid)
+            .bind(f.get("settings").cloned().unwrap_or(json!({})).to_string())
+            .execute(&mut *tx)
+            .await?;
         }
     }
     for (model, subject) in [
@@ -373,7 +378,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
             if action != "view" && action != "change" {
                 continue;
             }
-            sqlx::query("INSERT OR IGNORE INTO object_perms (object_type, object_id, subject_type, subject_id, perm) VALUES (?,?,?,?,?)")
+            crate::sql::query("INSERT OR IGNORE INTO object_perms (object_type, object_id, subject_type, subject_id, perm) VALUES (?,?,?,?,?)")
                 .bind(ct).bind(obj).bind(subject).bind(subj).bind(action)
                 .execute(&mut *tx)
                 .await?;
@@ -381,7 +386,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
     }
     for r in by_model("documents.sharelink") {
         let f = fields(r);
-        sqlx::query("INSERT OR REPLACE INTO share_links (id, slug, document_id, created, expiration, file_version, owner_id) VALUES (?,?,?,?,?,?,?)").bind(r["pk"].as_i64()).bind(s(f, "slug")).bind(i(f, "document")).bind(os(f, "created").unwrap_or_default()).bind(os(f, "expiration")).bind(os(f, "file_version").unwrap_or_else(|| "archive".into())).bind(i(f, "owner")).execute(&mut *tx).await?;
+        crate::sql::query("INSERT OR REPLACE INTO share_links (id, slug, document_id, created, expiration, file_version, owner_id) VALUES (?,?,?,?,?,?,?)").bind(r["pk"].as_i64()).bind(s(f, "slug")).bind(i(f, "document")).bind(os(f, "created").unwrap_or_default()).bind(os(f, "expiration")).bind(os(f, "file_version").unwrap_or_else(|| "archive".into())).bind(i(f, "owner")).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     crate::search::rebuild_all(&st.pool).await?;
@@ -410,7 +415,7 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
         }
     }
     let ts = |x: Option<String>| x.map(Value::String).unwrap_or(Value::Null);
-    for r in sqlx::query("SELECT * FROM groups")
+    for r in crate::sql::query("SELECT * FROM groups")
         .fetch_all(&st.pool)
         .await?
     {
@@ -426,13 +431,13 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
             .collect();
         m.push(json!({"model": "auth.group", "pk": r.get::<i64, _>("id"), "fields": {"name": r.get::<String, _>("name"), "permissions": perms}}));
     }
-    for r in sqlx::query("SELECT * FROM users")
+    for r in crate::sql::query("SELECT * FROM users")
         .fetch_all(&st.pool)
         .await?
     {
         let id: i64 = r.get("id");
         let groups: Vec<i64> =
-            sqlx::query_scalar("SELECT group_id FROM user_groups WHERE user_id = ?")
+            crate::sql::scalar("SELECT group_id FROM user_groups WHERE user_id = ?")
                 .bind(id)
                 .fetch_all(&st.pool)
                 .await?;
@@ -471,7 +476,7 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
             m.push(json!({"model": model, "pk": r.get::<i64, _>("id"), "fields": f}));
         }
     }
-    for r in sqlx::query("SELECT * FROM custom_fields")
+    for r in crate::sql::query("SELECT * FROM custom_fields")
         .fetch_all(&st.pool)
         .await?
     {
@@ -480,13 +485,13 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
     }
     std::fs::create_dir_all(dir.join("files"))?;
     let mut n = 0;
-    for r in sqlx::query("SELECT * FROM documents WHERE deleted_at IS NULL ORDER BY id")
+    for r in crate::sql::query("SELECT * FROM documents WHERE deleted_at IS NULL ORDER BY id")
         .fetch_all(&st.pool)
         .await?
     {
         let id: i64 = r.get("id");
         let tags: Vec<i64> =
-            sqlx::query_scalar("SELECT tag_id FROM document_tags WHERE document_id = ?")
+            crate::sql::scalar("SELECT tag_id FROM document_tags WHERE document_id = ?")
                 .bind(id)
                 .fetch_all(&st.pool)
                 .await?;
@@ -516,7 +521,7 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
         m.push(rec);
         n += 1;
     }
-    for r in sqlx::query(
+    for r in crate::sql::query(
         "SELECT object_type, object_id, subject_type, subject_id, perm FROM object_perms",
     )
     .fetch_all(&st.pool)
@@ -530,21 +535,22 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
         let subject: String = r.get("subject_type");
         m.push(json!({"model": format!("guardian.{subject}objectpermission"), "pk": 0, "fields": {"permission": pk, "content_type": ct, "object_pk": r.get::<i64, _>("object_id").to_string(), subject.as_str(): r.get::<i64, _>("subject_id")}}));
     }
-    for r in sqlx::query("SELECT user_id, settings FROM ui_settings")
+    for r in crate::sql::query("SELECT user_id, settings FROM ui_settings")
         .fetch_all(&st.pool)
         .await?
     {
         m.push(json!({"model": "documents.uisettings", "pk": r.get::<i64, _>("user_id"), "fields": {"user": r.get::<i64, _>("user_id"), "settings": serde_json::from_str::<Value>(&r.get::<String, _>("settings")).unwrap_or(json!({}))}}));
     }
-    for r in sqlx::query("SELECT * FROM notes")
+    for r in crate::sql::query("SELECT * FROM notes")
         .fetch_all(&st.pool)
         .await?
     {
         m.push(json!({"model": "documents.note", "pk": r.get::<i64, _>("id"), "fields": {"note": r.get::<String, _>("note"), "created": r.get::<String, _>("created"), "document": r.get::<i64, _>("document_id"), "user": r.get::<Option<i64>, _>("user_id")}}));
     }
-    for r in sqlx::query("SELECT i.document_id, i.field_id, i.value FROM custom_field_instances i")
-        .fetch_all(&st.pool)
-        .await?
+    for r in
+        crate::sql::query("SELECT i.document_id, i.field_id, i.value FROM custom_field_instances i")
+            .fetch_all(&st.pool)
+            .await?
     {
         m.push(json!({"model": "documents.customfieldinstance", "pk": 0, "fields": {"document": r.get::<i64, _>("document_id"), "field": r.get::<i64, _>("field_id"), "value_text": r.get::<Option<String>, _>("value").and_then(|v| serde_json::from_str::<Value>(&v).ok())}}));
     }
@@ -611,7 +617,7 @@ mod tests {
 
         let one = |q: &'static str| {
             let p = pool.clone();
-            async move { sqlx::query_scalar::<_, i64>(q).fetch_one(&p).await.unwrap() }
+            async move { crate::sql::scalar::<i64>(q).fetch_one(&p).await.unwrap() }
         };
         // the newer version is folded into its root: two live documents + one trashed, ids preserved
         assert_eq!(
@@ -622,7 +628,7 @@ mod tests {
             one("SELECT count(*) FROM documents WHERE deleted_at IS NOT NULL").await,
             1
         );
-        let (content, title, asn, file): (String, String, Option<i64>, String) = sqlx::query_as(
+        let (content, title, asn, file): (String, String, Option<i64>, String) = crate::sql::query_as(
             "SELECT content, title, archive_serial_number, filename FROM documents WHERE id = 100",
         )
         .fetch_one(&pool)
@@ -637,11 +643,11 @@ mod tests {
             v2
         );
         // permissions are resolved from pks to codenames, for groups and users
-        let (gp,): (String,) = sqlx::query_as("SELECT permissions FROM groups WHERE id = 3")
+        let (gp,): (String,) = crate::sql::query_as("SELECT permissions FROM groups WHERE id = 3")
             .fetch_one(&pool)
             .await
             .unwrap();
-        let (up,): (String,) = sqlx::query_as("SELECT permissions FROM users WHERE id = 5")
+        let (up,): (String,) = crate::sql::query_as("SELECT permissions FROM users WHERE id = 5")
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -668,7 +674,7 @@ mod tests {
                 .unwrap(),
             Some(5)
         );
-        let (h,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = 5")
+        let (h,): (String,) = crate::sql::query_as("SELECT password_hash FROM users WHERE id = 5")
             .fetch_one(&pool)
             .await
             .unwrap();

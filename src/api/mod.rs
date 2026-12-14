@@ -718,7 +718,7 @@ mod tests {
             (1, "Invoice March", "three widgets ordered", "2024-03-15"),
             (2, "Contract", "lease agreement for office", "2023-01-02"),
         ] {
-            sqlx::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename, owner_id) VALUES (?,?,?,?,?,?,?,?,?,1)")
+            crate::sql::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename, owner_id) VALUES (?,?,?,?,?,?,?,?,?,1)")
                 .bind(id).bind(title).bind(content).bind("application/pdf").bind(format!("c{id}")).bind(date).bind(now).bind(now).bind(format!("{id:07}.pdf"))
                 .execute(&st.pool).await.unwrap();
             crate::search::reindex_document(&st.pool, id).await.unwrap();
@@ -804,10 +804,12 @@ mod tests {
         crate::auth::create_user(&st.pool, "bob", "pw2", false)
             .await
             .unwrap();
-        sqlx::query("UPDATE users SET permissions = '[\"view_document\"]' WHERE username = 'bob'")
-            .execute(&st.pool)
-            .await
-            .unwrap();
+        crate::sql::query(
+            "UPDATE users SET permissions = '[\"view_document\"]' WHERE username = 'bob'",
+        )
+        .execute(&st.pool)
+        .await
+        .unwrap();
         let (_, _, bt) = call(
             &app,
             "POST",
@@ -1206,7 +1208,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         // admin can switch another account's 2FA off
-        sqlx::query(
+        crate::sql::query(
             "INSERT OR REPLACE INTO mfa_totp (user_id, secret, created) VALUES (9, 'X', 'now')",
         )
         .execute(&st.pool)
@@ -1293,7 +1295,7 @@ mod tests {
         .await;
         assert!(cf["extra_data"].is_null());
         let now = "2026-01-01T00:00:00+00:00";
-        sqlx::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename, owner_id) VALUES (1,'a','','application/pdf','c','2024-01-01',?,?,'0000001.pdf',1)").bind(now).bind(now).execute(&st.pool).await.unwrap();
+        crate::sql::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename, owner_id) VALUES (1,'a','','application/pdf','c','2024-01-01',?,?,'0000001.pdf',1)").bind(now).bind(now).execute(&st.pool).await.unwrap();
         // validation errors keyed by field
         let (_, _, e) = call(
             &app,
