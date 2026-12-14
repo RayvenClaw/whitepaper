@@ -321,6 +321,8 @@ pub fn router(st: AppState) -> Router {
         .route("/share/{slug}", get(misc::share_public))
         .route("/api/tasks/", get(misc::tasks_list))
         .route("/api/tasks/acknowledge/", post(misc::tasks_ack))
+        // pre-v6 location, still used by older clients
+        .route("/api/acknowledge_tasks/", post(misc::tasks_ack))
         .route("/api/tasks/summary/", get(misc::tasks_summary))
         .route("/api/tasks/status_counts/", get(misc::tasks_status_counts))
         .route("/api/tasks/active/", get(misc::tasks_active))
@@ -683,9 +685,25 @@ mod tests {
         .await;
         assert_eq!(tc["results"][0]["id"], 2);
         // queries as sent by Paperless Mobile
-        let (_, _, r1) = call(&app, "GET", "/api/documents/?query=created%3A%5B2024-01-01%20to%202024-12-31%5D&fields=id", Some(&t), None, None).await;
+        let (_, _, r1) = call(
+            &app,
+            "GET",
+            "/api/documents/?query=created%3A%5B2024-01-01%20to%202024-12-31%5D&fields=id",
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
         assert_eq!(r1["count"], 1);
-        let (_, _, r2) = call(&app, "GET", "/api/documents/?query=created%3A%5B-1%20week%20to%20now%5D&fields=id", Some(&t), None, None).await;
+        let (_, _, r2) = call(
+            &app,
+            "GET",
+            "/api/documents/?query=created%3A%5B-1%20week%20to%20now%5D&fields=id",
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
         assert_eq!(r2["count"], 0);
         let (_, _, r3) = call(&app, "GET", "/api/documents/?is_tagged=0&document_type__isnull=1&correspondent__isnull=1&title__icontains=inv&fields=id", Some(&t), None, None).await;
         assert_eq!(r3["count"], 1);
