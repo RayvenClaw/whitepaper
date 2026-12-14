@@ -13,6 +13,7 @@ mod ingest;
 mod matching;
 mod mfa;
 mod migrate;
+mod mime;
 mod ocr;
 mod pdfgen;
 mod pdfops;

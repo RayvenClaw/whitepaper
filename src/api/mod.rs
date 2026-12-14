@@ -138,9 +138,7 @@ async fn post_document(
     };
     if crate::ingest::sniff_mime(&head, &fname).is_none() {
         let _ = tokio::fs::remove_file(&path).await;
-        let guessed = mime_guess::from_path(&fname)
-            .first_raw()
-            .unwrap_or("application/octet-stream");
+        let guessed = crate::mime::from_path(&fname);
         return Err(ApiError::field(
             "document",
             &format!("File type {guessed} not supported"),

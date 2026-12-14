@@ -36,12 +36,11 @@ pub async fn serve(uri: Uri) -> Response {
     };
     match file {
         Some(f) => {
-            let mime = mime_guess::from_path(if Assets::get(path).is_some() {
+            let mime = crate::mime::from_path(if Assets::get(path).is_some() {
                 path
             } else {
                 "index.html"
-            })
-            .first_or_octet_stream();
+            });
             let cache = if immutable {
                 "public, max-age=31536000, immutable"
             } else {

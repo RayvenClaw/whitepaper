@@ -3511,7 +3511,6 @@ dependencies = [
  "lopdf",
  "md-5",
  "mimalloc",
- "mime_guess",
  "pbkdf2",
  "pdfium-render",
  "qrcode",
