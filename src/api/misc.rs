@@ -584,15 +584,15 @@ pub async fn groups_delete(
 /// Select options are `{id, label}` objects (API v7+); options sent without an id get a generated one.
 fn normalize_extra(data_type: &str, extra: &Value) -> Value {
     let mut e = extra.clone();
-    if data_type == "select" {
-        if let Some(opts) = e.get_mut("select_options").and_then(|o| o.as_array_mut()) {
-            for o in opts.iter_mut() {
-                if let Value::String(label) = o {
-                    *o = json!({"label": label.clone()});
-                }
-                if o.get("id").is_none_or(|i| i.is_null()) {
-                    o["id"] = uuid::Uuid::new_v4().simple().to_string()[..22].into();
-                }
+    if data_type == "select"
+        && let Some(opts) = e.get_mut("select_options").and_then(|o| o.as_array_mut())
+    {
+        for o in opts.iter_mut() {
+            if let Value::String(label) = o {
+                *o = json!({"label": label.clone()});
+            }
+            if o.get("id").is_none_or(|i| i.is_null()) {
+                o["id"] = uuid::Uuid::new_v4().simple().to_string()[..22].into();
             }
         }
     }

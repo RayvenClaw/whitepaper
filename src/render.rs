@@ -43,10 +43,6 @@ fn with<T>(f: impl FnOnce(&Pdfium) -> Result<T>) -> Result<T> {
     }
 }
 
-pub fn available() -> bool {
-    with(|_| Ok(())).is_ok()
-}
-
 /// Render page `index` (0-based) to an image `width` pixels wide.
 pub fn render_page(pdf: &[u8], index: i32, width: u32) -> Result<DynamicImage> {
     with(|p| {
