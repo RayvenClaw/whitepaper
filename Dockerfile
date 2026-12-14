@@ -11,7 +11,7 @@ RUN npm run build
 # ---- backend -------------------------------------------------------------------
 FROM rust:1-trixie AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY migrations ./migrations
 COPY src ./src
 COPY --from=web /web/dist ./frontend/dist
@@ -26,6 +26,12 @@ RUN curl -fsSL "https://github.com/bblanchon/pdfium-binaries/releases/latest/dow
 
 # ---- runtime -------------------------------------------------------------------
 FROM debian:trixie-slim
+ARG VERSION=
+ARG COMMIT=
+LABEL org.opencontainers.image.title="whitepaper" \
+      org.opencontainers.image.description="Rust-native, paperless-ngx compatible document manager" \
+      org.opencontainers.image.version="$VERSION" \
+      org.opencontainers.image.revision="$COMMIT"
 # OCR: Tesseract (LSTM models) with the languages you need. Add more at build time, e.g.
 #   docker build --build-arg OCR_LANGS="deu eng fra" .
 ARG OCR_LANGS="deu eng"
