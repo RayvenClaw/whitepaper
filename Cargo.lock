@@ -3523,7 +3523,6 @@ dependencies = [
  "sha2",
  "sqlx",
  "tar",
- "thiserror 2.0.21",
  "tiff",
  "tokio",
  "tokio-util",
