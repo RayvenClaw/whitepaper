@@ -20,6 +20,7 @@ mod pdfgen;
 mod pdfops;
 mod render;
 mod search;
+mod serve;
 mod sql;
 mod state;
 mod ui;

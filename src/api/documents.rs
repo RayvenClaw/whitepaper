@@ -6,10 +6,9 @@ use crate::{
 };
 use axum::{
     Extension, Json,
-    body::Body,
     extract::{Path, Query, Request, State},
-    http::{HeaderMap, StatusCode, Uri, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, StatusCode, Uri},
+    response::Response,
 };
 use serde_json::{Map, Value, json};
 use sqlx::{Row, sqlite::SqliteRow};
@@ -686,33 +685,19 @@ async fn serve_file(
     disposition: String,
     etag: Option<String>,
 ) -> ApiResult<Response> {
-    if !path.exists() {
-        return Err(ApiError::not_found());
+    let r = crate::serve::file(
+        req.method(),
+        req.headers(),
+        &path,
+        content_type.unwrap_or("application/octet-stream"),
+        &disposition,
+        etag.as_deref(),
+    )
+    .await;
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ApiError::not_found()),
+        other => Ok(other?),
     }
-    let mut svc = tower_http::services::ServeFile::new(&path);
-    let mut resp = svc
-        .try_call(req)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .map(Body::new)
-        .into_response();
-    if let Some(ct) = content_type {
-        resp.headers_mut()
-            .insert(header::CONTENT_TYPE, ct.parse().unwrap());
-    }
-    if let Ok(v) = disposition.parse() {
-        resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
-    }
-    if let Some(e) = etag
-        && let Ok(v) = format!("\"{e}\"").parse()
-    {
-        resp.headers_mut().insert(header::ETAG, v);
-    }
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        "private, max-age=0, must-revalidate".parse().unwrap(),
-    );
-    Ok(resp)
 }
 
 fn disposition(kind: &str, name: &str) -> String {

@@ -1098,20 +1098,20 @@ pub async fn share_public(
         false,
     )
     .await?;
-    let mut resp = tower::ServiceExt::oneshot(tower_http::services::ServeFile::new(&f.path), req)
-        .await
-        .unwrap()
-        .map(axum::body::Body::new)
-        .into_response();
-    resp.headers_mut()
-        .insert(axum::http::header::CONTENT_TYPE, f.mime.parse().unwrap());
-    resp.headers_mut().insert(
-        axum::http::header::CONTENT_DISPOSITION,
-        format!("attachment; filename=\"{}\"", f.name.replace('"', ""))
-            .parse()
-            .unwrap(),
-    );
-    Ok(resp)
+    let disposition = format!("attachment; filename=\"{}\"", f.name.replace('"', ""));
+    let r = crate::serve::file(
+        req.method(),
+        req.headers(),
+        &f.path,
+        &f.mime,
+        &disposition,
+        Some(&f.etag),
+    )
+    .await;
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ApiError::not_found()),
+        other => Ok(other?),
+    }
 }
 
 // ---- tasks (API v10 shape; v9 keeps the legacy field names and an unpaginated list) ----------------
