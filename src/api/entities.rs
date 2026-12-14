@@ -90,6 +90,12 @@ impl Entity {
                 },
             );
         }
+        if self.kind == "tag" {
+            let color = r.get::<String, _>("color");
+            m.insert("text_color".into(), tag_text_color(&color).into());
+            m.insert("parent".into(), Value::Null);
+            m.insert("children".into(), json!([]));
+        }
         m.insert("document_count".into(), row_i(r, "document_count"));
         if self.kind == "correspondent" {
             m.insert(
@@ -609,3 +615,20 @@ entity_routes!(tags, TAGS);
 entity_routes!(correspondents, CORRESPONDENTS);
 entity_routes!(document_types, DOCUMENT_TYPES);
 entity_routes!(storage_paths, STORAGE_PATHS);
+
+/// Same luminance rule as paperless-ngx's `TagSerializer.get_text_color`.
+pub fn tag_text_color(color: &str) -> &'static str {
+    let h = color.trim_start_matches('#');
+    let c = |i: usize| {
+        h.get(i..i + 2)
+            .and_then(|x| u8::from_str_radix(x, 16).ok())
+            .map(|v| v as f64 / 256.0)
+    };
+    match (c(0), c(2), c(4)) {
+        (Some(r), Some(g), Some(b)) => {
+            let lum = (0.299 * r * r + 0.587 * g * g + 0.114 * b * b).sqrt();
+            if lum < 0.53 { "#ffffff" } else { "#000000" }
+        }
+        _ => "#000000",
+    }
+}

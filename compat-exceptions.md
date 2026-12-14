@@ -1,7 +1,7 @@
 # API compatibility exceptions
 
 Deviations from the paperless-ngx REST API that are known and deliberate. Everything not listed here is
-expected to behave like upstream (target API version 9; see `openspec/changes/bootstrap-whitepaper`).
+expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified against its source; see `openspec/changes/bootstrap-whitepaper`).
 
 | Area | Deviation | Reason |
 |---|---|---|
@@ -11,6 +11,11 @@ expected to behave like upstream (target API version 9; see `openspec/changes/bo
 | Sessions | Cookie sessions (`wp_session`) are accepted but no endpoint issues them; the SPA uses token auth | SPA is token based |
 | `checksum` | SHA-256 (upstream: MD5) | Imports re-hash files; clients treat it as opaque |
 | `created` for API versions < 9 | `YYYY-MM-DDT00:00:00Z` | Documents carry a date, not a time |
+| Document versions (`update_version`, `merge_as_versions`, `versions/{id}`, `?version=`) | Every document has exactly one (root) version; the endpoints answer 400 | File versioning is out of v1 scope |
+| `run_zone_ocr`, OCR templates, share link bundles, `email` | Routes exist; actions answer 400 / objects are stored only | Dropped features |
+| `X-Version` / `pngx_version` | Reports `3.6.0` (override with `PAPERLESS_COMPAT_VERSION`); real version in `X-Whitepaper-Version` | Clients gate features on the paperless-ngx version |
+| Search (`query`) | SQLite FTS5 syntax subset (phrases, AND/OR/NOT, `prefix*`, `field:`), not Tantivy syntax; `text`/`title_search` supported | Different engine |
+| API tokens in exporter bundles | Not exported by paperless-ngx, so migrated clients sign in again | Upstream limitation |
 | Storage path / filename templates | `{var}` and `{{ var }}` placeholders only; no `{% if %}` conditionals | Subset implemented |
 | `bulk_edit` `edit_pdf`, `remove_password`, `reprocess` of merged docs | Not implemented | Out of v1 scope |
 | Barcodes, ASN separator pages, mail fetching, OIDC, MFA | Not implemented | Deliberately dropped |

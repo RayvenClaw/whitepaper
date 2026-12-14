@@ -194,7 +194,7 @@ async fn queue_new(
     tokio::fs::create_dir_all(&dir).await?;
     let p = dir.join(format!("{}.pdf", uuid::Uuid::new_v4()));
     tokio::fs::write(&p, bytes).await?;
-    crate::ingest::enqueue_file(st, &p, name, Some(u.id), overrides, true).await?;
+    crate::ingest::enqueue_file(st, &p, name, Some(u.id), overrides, true, "manual").await?;
     Ok(())
 }
 
@@ -326,6 +326,123 @@ pub async fn run(
                 crate::api::documents::soft_delete(st, &[id]).await?;
             }
         }
+        "edit_pdf" => {
+            let id = *docs
+                .first()
+                .ok_or_else(|| ApiError::bad("document required"))?;
+            if docs.len() > 1 {
+                return Err(ApiError::bad("Edit PDF method only supports one document"));
+            }
+            let f = files(st, id).await?;
+            let src = source_pdf(&f)?;
+            let ops = params["operations"]
+                .as_array()
+                .filter(|o| !o.is_empty())
+                .ok_or_else(|| {
+                    ApiError::Fields(json!({"operations": ["This field is required."]}))
+                })?
+                .clone();
+            let mut groups: BTreeMap<u64, Vec<(u32, i64)>> = BTreeMap::new();
+            for op in &ops {
+                let page = op["page"]
+                    .as_u64()
+                    .ok_or_else(|| ApiError::Fields(json!({"operations": ["page is required"]})))?
+                    as u32;
+                groups
+                    .entry(op["doc"].as_u64().unwrap_or(0))
+                    .or_default()
+                    .push((page, op["rotate"].as_i64().unwrap_or(0)));
+            }
+            let update = params["update_document"].as_bool().unwrap_or(false);
+            if update && groups.len() > 1 {
+                return Err(ApiError::bad(
+                    "update_document only allowed with a single output document",
+                ));
+            }
+            let ov = if params["include_metadata"].as_bool().unwrap_or(true) {
+                metadata_overrides(st, id).await?
+            } else {
+                json!({})
+            };
+            for (n, pages) in groups.iter() {
+                let (s, p2) = (src.clone(), pages.clone());
+                let bytes = tokio::task::spawn_blocking(move || edit_pdf_output(&s, &p2))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))??;
+                if update {
+                    std::fs::write(&f.orig, &bytes)?;
+                    if let Some(a) = &f.archive {
+                        let _ = std::fs::remove_file(a);
+                        sqlx::query("UPDATE documents SET archive_filename = NULL, archive_checksum = NULL WHERE id = ?").bind(id).execute(&st.pool).await?;
+                    }
+                    crate::ingest::enqueue_reprocess(st, id, Some(u.id)).await?;
+                } else {
+                    let mut o = ov.clone();
+                    o["title"] = Value::String(format!(
+                        "{} (edited {})",
+                        f.name.trim_end_matches(".pdf"),
+                        n + 1
+                    ));
+                    queue_new(
+                        st,
+                        u,
+                        bytes,
+                        &format!("{}_edited_{}.pdf", f.name.trim_end_matches(".pdf"), n + 1),
+                        o,
+                    )
+                    .await?;
+                }
+            }
+            if !update && params["delete_original"].as_bool().unwrap_or(false) {
+                crate::api::documents::soft_delete(st, &[id]).await?;
+            }
+        }
+        "remove_password" => {
+            let pw = params["password"]
+                .as_str()
+                .ok_or_else(|| ApiError::Fields(json!({"password": ["This field is required."]})))?
+                .to_string();
+            for id in docs {
+                let f = files(st, *id).await?;
+                if !f.is_pdf {
+                    return Err(ApiError::bad(
+                        "remove_password is only supported for PDF documents",
+                    ));
+                }
+                let (path, pw2) = (f.orig.clone(), pw.clone());
+                let bytes = tokio::task::spawn_blocking(move || -> ApiResult<Vec<u8>> {
+                    let mut doc = Document::load_with_password(&path, &pw2).map_err(|_| {
+                        ApiError::bad("Could not open the PDF with the given password")
+                    })?;
+                    let mut out = vec![];
+                    doc.save_to(&mut out).map_err(|e| anyhow::anyhow!("{e}"))?;
+                    Ok(out)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))??;
+                if params["update_document"].as_bool().unwrap_or(false) {
+                    std::fs::write(&f.orig, &bytes)?;
+                    crate::ingest::enqueue_reprocess(st, *id, Some(u.id)).await?;
+                } else {
+                    let ov = if params["include_metadata"].as_bool().unwrap_or(true) {
+                        metadata_overrides(st, *id).await?
+                    } else {
+                        json!({})
+                    };
+                    queue_new(
+                        st,
+                        u,
+                        bytes,
+                        &format!("{}_unlocked.pdf", f.name.trim_end_matches(".pdf")),
+                        ov,
+                    )
+                    .await?;
+                    if params["delete_original"].as_bool().unwrap_or(false) {
+                        crate::api::documents::soft_delete(st, &[*id]).await?;
+                    }
+                }
+            }
+        }
         _ => return Err(ApiError::bad("unsupported method")),
     }
     Ok(json!({"result": "OK", "affected_documents": docs}))
@@ -355,4 +472,66 @@ fn rotate_thumb(st: &AppState, id: i64, degrees: i64) {
             let _ = std::fs::write(p, buf);
         }
     }
+}
+
+/// Build one output PDF from `(page, rotate)` operations: keeps only the listed pages, in the listed order.
+fn edit_pdf_output(path: &std::path::Path, pages: &[(u32, i64)]) -> ApiResult<Vec<u8>> {
+    let mut doc = Document::load(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let map = doc.get_pages();
+    let mut order: Vec<lopdf::ObjectId> = vec![];
+    for (n, rot) in pages {
+        let pid = *map
+            .get(n)
+            .ok_or_else(|| ApiError::bad(format!("Page {n} is out of bounds")))?;
+        if *rot != 0 {
+            let cur = doc
+                .get_dictionary(pid)
+                .ok()
+                .and_then(|d| d.get(b"Rotate").ok())
+                .and_then(|o| o.as_i64().ok())
+                .unwrap_or(0);
+            if let Ok(d) = doc.get_dictionary_mut(pid) {
+                d.set("Rotate", Object::Integer((cur + rot).rem_euclid(360)));
+            }
+        }
+        if !order.contains(&pid) {
+            order.push(pid);
+        }
+    }
+    let remove: Vec<u32> = map
+        .iter()
+        .filter(|(_, id)| !order.contains(id))
+        .map(|(n, _)| *n)
+        .collect();
+    if !remove.is_empty() {
+        doc.delete_pages(&remove);
+    }
+    // reorder the page tree to the requested order
+    let pages_id = doc
+        .catalog()
+        .ok()
+        .and_then(|c| c.get(b"Pages").ok())
+        .and_then(|p| p.as_reference().ok());
+    if let Some(pid) = pages_id {
+        if let Ok(d) = doc.get_dictionary_mut(pid) {
+            d.set(
+                "Kids",
+                order
+                    .iter()
+                    .map(|o| Object::Reference(*o))
+                    .collect::<Vec<_>>(),
+            );
+            d.set("Count", order.len() as i64);
+        }
+        for o in &order {
+            if let Ok(d) = doc.get_dictionary_mut(*o) {
+                d.set("Parent", pid);
+            }
+        }
+    }
+    doc.prune_objects();
+    doc.compress();
+    let mut out = vec![];
+    doc.save_to(&mut out).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(out)
 }

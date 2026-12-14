@@ -18,7 +18,10 @@ export interface Doc {
   __search_hit__?: { highlights: string; score: number };
 }
 export interface Entity { id: number; name: string; slug: string; document_count: number; match: string; matching_algorithm: number; is_insensitive: boolean; color?: string; is_inbox_tag?: boolean; path?: string }
-export interface Task { id: number; task_id: string; task_file_name: string | null; status: string; result: string | null; date_created: string; related_document: string | null; acknowledged: boolean }
+export interface Task {
+  id: number; task_id: string; task_type: string; task_type_display: string; status: "pending" | "started" | "success" | "failure" | "revoked"; date_created: string;
+  input_data: { filename?: string } | null; result_data: { document_id?: number; error_message?: string; reason?: string; duplicate_of?: number } | null; related_document_ids: number[]; acknowledged: boolean;
+}
 export interface User { id: number; username: string; first_name: string; last_name: string; email: string; is_superuser: boolean; is_staff: boolean; is_active: boolean }
 
 export class ApiError extends Error {
@@ -30,7 +33,7 @@ export class ApiError extends Error {
 export async function api<T = unknown>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (token.value) headers.set("Authorization", `Token ${token.value}`);
-  headers.set("Accept", "application/json; version=9");
+  headers.set("Accept", "application/json; version=10");
   let body = init.body;
   if (init.json !== undefined) { headers.set("Content-Type", "application/json"); body = JSON.stringify(init.json); }
   const res = await fetch(path, { ...init, headers, body });

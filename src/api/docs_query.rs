@@ -165,6 +165,9 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
                 let like = match k { "document_type__name__iexact" => like_escape(v), "document_type__name__istartswith" => format!("{}%", like_escape(v)), _ => format!("%{}%", like_escape(v)) };
                 qb.push("d.document_type_id IN (SELECT id FROM document_types WHERE name LIKE ? ESCAPE '\\')", vec![Bind::Text(like)]);
             }
+            "has_duplicates" => qb.push(format!("{}EXISTS (SELECT 1 FROM documents o WHERE o.checksum = d.checksum AND o.id != d.id AND o.deleted_at IS NULL)", if matches!(v.as_str(), "true" | "1" | "True") { "" } else { "NOT " }), vec![]),
+            "shared_by__id" => qb.push("(d.owner_id = ? AND EXISTS (SELECT 1 FROM object_perms op WHERE op.object_type = 'document' AND op.object_id = d.id))", vec![Bind::Int(v.parse().unwrap_or(-1))]),
+            "custom_fields__icontains" => qb.push("EXISTS (SELECT 1 FROM custom_field_instances x JOIN custom_fields f ON f.id = x.field_id WHERE x.document_id = d.id AND (f.name LIKE ? ESCAPE '\\' OR x.value LIKE ? ESCAPE '\\'))", vec![Bind::Text(format!("%{}%", like_escape(v))), Bind::Text(format!("%{}%", like_escape(v)))]),
             "has_custom_fields" => qb.push(format!("{}EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id)", if matches!(v.as_str(), "true" | "1" | "True") { "" } else { "NOT " }), vec![]),
             "custom_fields__id__all" => for f in ids() { qb.push("EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id = ?)", vec![Bind::Int(f)]) },
             "custom_fields__id__in" => {
@@ -187,7 +190,21 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
                     if let Some(sql) = cfq(&j, &mut binds) { qb.push(sql, binds); } else { qb.push("1=0", vec![]); }
                 }
             }
-            "query" | "search" => { if let Some(q) = crate::search::to_fts_query(v) { fts = Some(q) } else if !v.trim().is_empty() { qb.push("1=0", vec![]) } }
+            "text" | "title_search" => {
+                // plain words: every word must occur (title only for `title_search`)
+                let words: Vec<String> = v.split_whitespace().filter(|w| !w.is_empty()).map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
+                if words.is_empty() { continue; }
+                let col = if k == "title_search" { "title : " } else { "" };
+                let expr = words.iter().map(|w| format!("{col}{w}")).collect::<Vec<_>>().join(" AND ");
+                fts = Some(match fts { Some(prev) => format!("({prev}) AND ({expr})"), None => expr });
+            }
+            "query" | "search" => {
+                if let Some(q) = crate::search::to_fts_query(v) {
+                    fts = Some(match fts { Some(prev) => format!("({prev}) AND ({q})"), None => q });
+                } else if !v.trim().is_empty() {
+                    qb.push("1=0", vec![]);
+                }
+            }
             "more_like_id" => more_like = v.parse().ok(),
             _ => {}
         }

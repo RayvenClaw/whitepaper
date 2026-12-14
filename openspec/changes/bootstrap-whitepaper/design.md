@@ -42,7 +42,7 @@ Redis/Celery/Flower, Postgres/MariaDB, ASN barcode & separator-page splitting (m
 Dropped features still keep their **API routes** so clients don't 404; they return valid empty/neutral data.
 
 ## Compatibility strategy
-1. Pull the schema of the latest paperless-ngx stable; record target `X-Api-Version` (max supported version negotiated via `Accept: application/json; version=N`).
+1. Target: paperless-ngx **3.6.0 / API v10** (released 2026-12-11; verified against `docs/api.md`, `src/paperless/urls.py`, the DRF serializers and the exporter in that tag). v10 is the default when no version is sent; v9 shapes are still served for older clients.
 2. Generate conformance tests: for each path/method, assert status codes, field presence/types, pagination envelope.
 3. Smoke-test with real clients (Paperless Mobile, Swift Paperless, `paperless-cli`/`pngx` tools, Home Assistant integration) against a seeded instance.
 4. Run paperless-ngx's own `src/documents/tests` API tests against whitepaper via an adapter where feasible.

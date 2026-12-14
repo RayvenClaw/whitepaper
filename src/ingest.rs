@@ -64,6 +64,19 @@ fn evict_idle_engine() {
 }
 
 // ---- queue -------------------------------------------------------------------------------------------------
+/// A document is a duplicate of an existing one (surfaced as `result_data.duplicate_of` in the tasks API).
+#[derive(Debug)]
+pub struct Duplicate {
+    pub of: i64,
+    pub message: String,
+}
+impl std::fmt::Display for Duplicate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Duplicate {}
+
 pub async fn enqueue_file(
     st: &AppState,
     path: &Path,
@@ -71,11 +84,12 @@ pub async fn enqueue_file(
     owner: Option<i64>,
     overrides: Value,
     delete_source: bool,
+    trigger: &str,
 ) -> Result<String> {
     let task_id = uuid::Uuid::new_v4().to_string();
     let payload = json!({"source": path.display().to_string(), "name": original_name, "overrides": overrides, "delete_source": delete_source});
-    crate::sql::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload, source_path) VALUES (?,?,?,?, 'file', 'PENDING', ?, ?, ?)")
-        .bind(&task_id).bind(original_name).bind("consume_file").bind(chrono::Utc::now().to_rfc3339()).bind(owner).bind(payload.to_string()).bind(path.display().to_string())
+    crate::sql::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload, source_path, trigger_source) VALUES (?,?,?,?, 'file', 'PENDING', ?, ?, ?, ?)")
+        .bind(&task_id).bind(original_name).bind("consume_file").bind(chrono::Utc::now().to_rfc3339()).bind(owner).bind(payload.to_string()).bind(path.display().to_string()).bind(trigger)
         .execute(&st.pool).await?;
     st.wake.notify_one();
     Ok(task_id)
@@ -84,15 +98,33 @@ pub async fn enqueue_file(
 pub async fn enqueue_reprocess(st: &AppState, doc_id: i64, owner: Option<i64>) -> Result<String> {
     let task_id = uuid::Uuid::new_v4().to_string();
     let name: Option<String> =
-        crate::sql::scalar("SELECT original_filename FROM documents WHERE id = ?")
+        sqlx::query_scalar("SELECT original_filename FROM documents WHERE id = ?")
             .bind(doc_id)
             .fetch_optional(&st.pool)
             .await?
             .flatten();
-    crate::sql::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload) VALUES (?,?,?,?, 'reprocess', 'PENDING', ?, ?)")
+    sqlx::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload, trigger_source) VALUES (?,?,?,?, 'reprocess', 'PENDING', ?, ?, 'manual')")
         .bind(&task_id).bind(name).bind("reprocess_document").bind(chrono::Utc::now().to_rfc3339()).bind(owner).bind(json!({"reprocess": doc_id}).to_string())
         .execute(&st.pool).await?;
     st.wake.notify_one();
+    Ok(task_id)
+}
+
+/// Record an operation that already ran synchronously (bulk edits, manual runs) so clients that poll
+/// `/api/tasks/?task_id=` find a finished task.
+pub async fn record_done_task(
+    st: &AppState,
+    task_type: &str,
+    owner: Option<i64>,
+    trigger: &str,
+    result_data: Value,
+    related: Option<i64>,
+) -> Result<String> {
+    let task_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query("INSERT INTO tasks (task_id, task_name, date_created, date_started, date_done, type, status, owner_id, trigger_source, result_data, related_document, result, acknowledged) VALUES (?,?,?,?,?, 'bulk', 'SUCCESS', ?, ?, ?, ?, 'Success', 1)")
+        .bind(&task_id).bind(task_type).bind(&now).bind(&now).bind(&now).bind(owner).bind(trigger).bind(result_data.to_string()).bind(related)
+        .execute(&st.pool).await?;
     Ok(task_id)
 }
 
@@ -100,12 +132,12 @@ pub fn spawn_background(st: AppState) {
     let pool = st.pool.clone();
     tokio::spawn(async move {
         // crash recovery: tasks interrupted mid-flight are retried, up to 3 attempts
-        let _ = crate::sql::query(
+        let _ = sqlx::query(
             "UPDATE tasks SET status = 'PENDING' WHERE status = 'STARTED' AND attempts < 3",
         )
         .execute(&pool)
         .await;
-        let _ = crate::sql::query("UPDATE tasks SET status = 'FAILURE', result = 'Interrupted too many times', date_done = ? WHERE status = 'STARTED'").bind(chrono::Utc::now().to_rfc3339()).execute(&pool).await;
+        let _ = sqlx::query("UPDATE tasks SET status = 'FAILURE', result = 'Interrupted too many times', date_done = ? WHERE status = 'STARTED'").bind(chrono::Utc::now().to_rfc3339()).execute(&pool).await;
         let _ = classifier::load(&pool).await;
     });
     for _ in 0..st.cfg.task_workers {
@@ -134,21 +166,25 @@ async fn maintenance(st: AppState) {
 async fn worker(st: AppState) {
     loop {
         match claim(&st).await {
-            Ok(Some((id, payload, ttype))) => {
-                let res = if ttype == "reprocess" {
+            Ok(Some((id, payload, task_name))) => {
+                let res = if task_name == "reprocess_document" {
                     reprocess(&st, &payload).await
                 } else {
                     consume(&st, &payload).await
                 };
-                let (status, result, doc) = match res {
-                    Ok((msg, doc)) => ("SUCCESS", msg, doc),
+                let (status, result, doc, data) = match res {
+                    Ok((msg, doc)) => ("SUCCESS", msg, doc, doc.map(|d| json!({"document_id": d}))),
                     Err(e) => {
                         tracing::warn!("task {id} failed: {e:#}");
-                        ("FAILURE", format!("{e:#}"), None)
+                        let data = match e.downcast_ref::<Duplicate>() {
+                            Some(d) => json!({"duplicate_of": d.of, "reason": d.message}),
+                            None => json!({"error_message": format!("{e:#}")}),
+                        };
+                        ("FAILURE", format!("{e:#}"), None, Some(data))
                     }
                 };
-                let _ = crate::sql::query("UPDATE tasks SET status = ?, result = ?, related_document = ?, date_done = ? WHERE id = ?")
-                    .bind(status).bind(result).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(id).execute(&st.pool).await;
+                let _ = sqlx::query("UPDATE tasks SET status = ?, result = ?, related_document = ?, date_done = ?, result_data = ? WHERE id = ?")
+                    .bind(status).bind(result).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(data.map(|d| d.to_string())).bind(id).execute(&st.pool).await;
             }
             Ok(None) => {
                 tokio::select! { _ = st.wake.notified() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} }
@@ -162,12 +198,16 @@ async fn worker(st: AppState) {
 }
 
 async fn claim(st: &AppState) -> Result<Option<(i64, Value, String)>> {
-    let r = crate::sql::query("UPDATE tasks SET status = 'STARTED', date_started = ?, attempts = attempts + 1 WHERE id = (SELECT id FROM tasks WHERE status = 'PENDING' ORDER BY id LIMIT 1) RETURNING id, payload, type, owner_id")
+    let r = sqlx::query("UPDATE tasks SET status = 'STARTED', date_started = ?, attempts = attempts + 1 WHERE id = (SELECT id FROM tasks WHERE status = 'PENDING' ORDER BY id LIMIT 1) RETURNING id, payload, task_name, owner_id")
         .bind(chrono::Utc::now().to_rfc3339()).fetch_optional(&st.pool).await?;
     Ok(r.map(|r| {
         let mut p: Value = serde_json::from_str(r.get::<&str, _>("payload")).unwrap_or(Value::Null);
         p["owner"] = r.get::<Option<i64>, _>("owner_id").into();
-        (r.get("id"), p, r.get("type"))
+        (
+            r.get("id"),
+            p,
+            r.get::<Option<String>, _>("task_name").unwrap_or_default(),
+        )
     }))
 }
 
@@ -755,7 +795,7 @@ async fn consume(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)
     }
     let checksum = hex::encode(Sha256::digest(&bytes));
     if let Some(r) = crate::sql::query("SELECT id, title FROM documents WHERE (checksum = ? OR archive_checksum = ?) AND deleted_at IS NULL").bind(&checksum).bind(&checksum).fetch_optional(&st.pool).await? {
-        bail!("{name}: Not consuming {name}: It is a duplicate of {} (#{})", r.get::<String, _>("title"), r.get::<i64, _>("id"));
+        return Err(Duplicate { of: r.get("id"), message: format!("{name}: Not consuming {name}: It is a duplicate of {} (#{})", r.get::<String, _>("title"), r.get::<i64, _>("id")) }.into());
     }
     let mime = sniff_mime(&bytes, &name).ok_or_else(|| {
         anyhow!("{name}: Unsupported mime type for this file (no converter installed)")
@@ -1077,7 +1117,7 @@ async fn consume_watcher(st: AppState) {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            match enqueue_file(&st, &p, &name, None, json!({}), false).await {
+            match enqueue_file(&st, &p, &name, None, json!({}), false, "folder_consume").await {
                 Ok(_) => {
                     failed.insert((p.clone(), mtime));
                 } // never re-enqueue the same version of a file

@@ -2,7 +2,7 @@
 
 ## 0. Spec & tooling
 - [x] 0.1 Install OpenSpec CLI 2.4.1, `openspec init`, `openspec validate bootstrap-whitepaper --strict`
-- [ ] 0.2 Fetch paperless-ngx latest stable OpenAPI schema; record target API version; create `compat-exceptions.md`
+- [x] 0.2 Fetch paperless-ngx latest stable OpenAPI schema; record target API version; create `compat-exceptions.md` — no static OpenAPI file is published, so routes, serializer fields and filters were read from the v3.6.0 sources instead; target API v10; `scripts/routes_check.py` verifies route parity
 - [x] 0.3 Verify all pinned versions in `project.md` against registries — done 2026-12-14
 
 ## 1. Scaffold

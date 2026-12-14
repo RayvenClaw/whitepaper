@@ -20,6 +20,8 @@ pub struct Config {
     pub admin_password: Option<String>,
     pub empty_trash_delay_days: i64,
     pub version: &'static str,
+    /// paperless-ngx version we present to clients (they gate features on it).
+    pub compat_version: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +114,7 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
             version: env!("CARGO_PKG_VERSION"),
+            compat_version: var("PAPERLESS_COMPAT_VERSION").unwrap_or_else(|| "3.6.0".into()),
         })
     }
 

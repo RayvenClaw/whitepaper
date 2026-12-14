@@ -108,7 +108,7 @@ pub async fn status(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<V
         .ok();
     let (total, avail) = disk_space(&st.cfg.media_root);
     Ok(Json(json!({
-        "pngx_version": st.cfg.version, "server_os": std::env::consts::OS, "install_type": "docker",
+        "pngx_version": st.cfg.compat_version, "whitepaper_version": st.cfg.version, "server_os": std::env::consts::OS, "install_type": "docker",
         "storage": {"total": total, "available": avail},
         "database": {"type": "sqlite", "url": st.cfg.db_path().display().to_string(), "status": "OK", "error": null,
             "migration_status": {"latest_migration": migs.map(|m| m.to_string()).unwrap_or_default(), "unapplied_migrations": []}},
@@ -116,7 +116,8 @@ pub async fn status(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<V
             "celery_error": null, "index_status": "OK", "index_last_modified": chrono::Utc::now().to_rfc3339(), "index_error": null,
             "classifier_status": if classifier.is_some() { "OK" } else { "WARNING" }, "classifier_last_trained": classifier,
             "classifier_error": null, "sanity_check_status": "OK", "sanity_check_last_run": null, "sanity_check_error": null,
-            "llmindex_status": "DISABLED", "llmindex_last_modified": null, "llmindex_error": null},
+            "llmindex_status": "DISABLED", "llmindex_last_modified": null, "llmindex_error": null,
+            "summary": {"days": 30, "total_count": 0, "pending_count": 0, "success_count": 0, "failure_count": 0}},
     })))
 }
 
@@ -173,7 +174,7 @@ pub async fn statistics(State(st): State<AppState>, u: AuthUser) -> ApiResult<Js
         .await?;
     Ok(Json(
         json!({"documents_total": total, "documents_inbox": if inbox_tags.is_empty() { Value::Null } else { inbox.into() },
-        "inbox_tag": inbox_tags.first(), "inbox_tags": inbox_tags, "document_file_type_counts": types, "character_count": chars,
+        "inbox_tag": inbox_tags.first(), "inbox_tags": if inbox_tags.is_empty() { Value::Null } else { json!(inbox_tags) }, "document_file_type_counts": types, "character_count": chars,
         "tag_count": cnt("tags").await?, "correspondent_count": cnt("correspondents").await?, "document_type_count": cnt("document_types").await?,
         "storage_path_count": cnt("storage_paths").await?, "current_asn": asn.unwrap_or(0)}),
     ))
@@ -213,27 +214,28 @@ pub async fn ui_settings_post(
     Ok(Json(json!({"success": true})))
 }
 
+pub const MODELS: &[&str] = &[
+    "document",
+    "tag",
+    "correspondent",
+    "documenttype",
+    "storagepath",
+    "savedview",
+    "paperlesstask",
+    "uisettings",
+    "note",
+    "mailaccount",
+    "mailrule",
+    "customfield",
+    "workflow",
+    "sharelink",
+    "user",
+    "group",
+    "applicationconfiguration",
+];
+
 pub fn all_permissions() -> Vec<String> {
-    let models = [
-        "document",
-        "tag",
-        "correspondent",
-        "documenttype",
-        "storagepath",
-        "savedview",
-        "paperlesstask",
-        "uisettings",
-        "note",
-        "mailaccount",
-        "mailrule",
-        "customfield",
-        "workflow",
-        "sharelink",
-        "user",
-        "group",
-        "applicationconfiguration",
-    ];
-    models
+    MODELS
         .iter()
         .flat_map(|m| ["add", "change", "delete", "view"].map(|a| format!("{a}_{m}")))
         .collect()
@@ -661,17 +663,23 @@ pub async fn cf_delete(
 }
 
 // ---- saved views -------------------------------------------------------------------------------
-fn sv_json(r: &sqlx::sqlite::SqliteRow, u: &AuthUser) -> Value {
+fn sv_json(r: &sqlx::sqlite::SqliteRow, u: &AuthUser, ver: u32) -> Value {
     let owner: Option<i64> = r.get("owner_id");
-    json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "show_on_dashboard": r.get::<i64,_>("show_on_dashboard") != 0,
-        "show_in_sidebar": r.get::<i64,_>("show_in_sidebar") != 0, "sort_field": r.get::<Option<String>,_>("sort_field"), "sort_reverse": r.get::<i64,_>("sort_reverse") != 0,
+    let mut v = json!({"id": r.get::<i64,_>("id"), "name": r.get::<String,_>("name"), "icon": r.get::<Option<String>,_>("icon"), "sort_field": r.get::<Option<String>,_>("sort_field"), "sort_reverse": r.get::<i64,_>("sort_reverse") != 0,
         "filter_rules": serde_json::from_str::<Value>(r.get::<&str,_>("filter_rules")).unwrap_or(json!([])), "page_size": r.get::<Option<i64>,_>("page_size"),
         "display_mode": r.get::<Option<String>,_>("display_mode"), "display_fields": r.get::<Option<String>,_>("display_fields").and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-        "owner": owner, "user_can_change": u.is_superuser || owner == Some(u.id)})
+        "owner": owner, "user_can_change": u.is_superuser || owner == Some(u.id)});
+    // API v10 moved dashboard/sidebar visibility into the UI settings
+    if ver < 10 {
+        v["show_on_dashboard"] = (r.get::<i64, _>("show_on_dashboard") != 0).into();
+        v["show_in_sidebar"] = (r.get::<i64, _>("show_in_sidebar") != 0).into();
+    }
+    v
 }
 pub async fn sv_list(
     State(st): State<AppState>,
     u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
     h: HeaderMap,
     uri: Uri,
     Query(p): Query<Params>,
@@ -688,7 +696,7 @@ pub async fn sv_list(
         .iter()
         .skip(((pg.page - 1) * pg.size) as usize)
         .take(pg.size as usize)
-        .map(|r| sv_json(r, &u))
+        .map(|r| sv_json(r, &u, ver.0))
         .collect();
     Ok(Json(envelope(
         &h,
@@ -702,6 +710,7 @@ pub async fn sv_list(
 pub async fn sv_get(
     State(st): State<AppState>,
     u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     u.require("view_savedview")?;
@@ -713,11 +722,12 @@ pub async fn sv_get(
     .fetch_optional(&st.pool)
     .await?
     .ok_or_else(ApiError::not_found)?;
-    Ok(Json(sv_json(&r, &u)))
+    Ok(Json(sv_json(&r, &u, ver.0)))
 }
 async fn sv_apply(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
     for (f, col) in [
         ("name", "name"),
+        ("icon", "icon"),
         ("sort_field", "sort_field"),
         ("display_mode", "display_mode"),
     ] {
@@ -768,6 +778,7 @@ async fn sv_apply(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
 pub async fn sv_create(
     State(st): State<AppState>,
     u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
     Json(b): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     u.require("add_savedview")?;
@@ -782,18 +793,22 @@ pub async fn sv_create(
         .await?
         .last_insert_rowid();
     sv_apply(&st, id, &b).await?;
-    Ok((StatusCode::CREATED, sv_get(State(st), u, Path(id)).await?))
+    Ok((
+        StatusCode::CREATED,
+        sv_get(State(st), u, Extension(ver), Path(id)).await?,
+    ))
 }
 pub async fn sv_patch(
     State(st): State<AppState>,
     u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
     Path(id): Path<i64>,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     u.require("change_savedview")?;
-    let _ = sv_get(State(st.clone()), u.clone(), Path(id)).await?;
+    let _ = sv_get(State(st.clone()), u.clone(), Extension(ver), Path(id)).await?;
     sv_apply(&st, id, &b).await?;
-    sv_get(State(st), u, Path(id)).await
+    sv_get(State(st), u, Extension(ver), Path(id)).await
 }
 pub async fn sv_delete(
     State(st): State<AppState>,
@@ -813,7 +828,7 @@ pub async fn sv_delete(
 // ---- share links ----------------------------------------------------------------------------------
 fn sl_json(r: &sqlx::sqlite::SqliteRow) -> Value {
     json!({"id": r.get::<i64,_>("id"), "created": r.get::<String,_>("created"), "expiration": r.get::<Option<String>,_>("expiration"),
-        "slug": r.get::<String,_>("slug"), "document": r.get::<i64,_>("document_id"), "file_version": r.get::<String,_>("file_version")})
+        "slug": r.get::<String,_>("slug"), "document": r.get::<i64,_>("document_id"), "document_title": r.get::<Option<String>,_>("document_title"), "file_version": r.get::<String,_>("file_version")})
 }
 pub async fn sl_list(
     State(st): State<AppState>,
@@ -821,7 +836,7 @@ pub async fn sl_list(
     Query(p): Query<Params>,
 ) -> ApiResult<Json<Value>> {
     u.require("view_sharelink")?;
-    let mut sql = "SELECT * FROM share_links WHERE (owner_id = ? OR ?)".to_string();
+    let mut sql = "SELECT s.*, (SELECT title FROM documents d WHERE d.id = s.document_id) AS document_title FROM share_links s WHERE (owner_id = ? OR ?)".to_string();
     if let Some(d) = p.get1("document").and_then(|d| d.parse::<i64>().ok()) {
         sql.push_str(&format!(" AND document_id = {d}"));
     }
@@ -857,7 +872,7 @@ pub async fn sl_create(
         .to_string();
     let id = crate::sql::query("INSERT INTO share_links (slug, document_id, created, expiration, file_version, owner_id) VALUES (?,?,?,?,?,?)")
         .bind(&slug).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(b["expiration"].as_str()).bind(ver).bind(u.id).execute(&st.pool).await?.last_insert_rowid();
-    let r = crate::sql::query("SELECT * FROM share_links WHERE id = ?")
+    let r = crate::sql::query("SELECT s.*, (SELECT title FROM documents d WHERE d.id = s.document_id) AS document_title FROM share_links s WHERE id = ?")
         .bind(id)
         .fetch_one(&st.pool)
         .await?;
@@ -868,7 +883,7 @@ pub async fn sl_get(
     u: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    let r = crate::sql::query("SELECT * FROM share_links WHERE id = ? AND (owner_id = ? OR ?)")
+    let r = crate::sql::query("SELECT s.*, (SELECT title FROM documents d WHERE d.id = s.document_id) AS document_title FROM share_links s WHERE id = ? AND (owner_id = ? OR ?)")
         .bind(id)
         .bind(u.id)
         .bind(u.is_superuser as i64)
@@ -920,7 +935,7 @@ pub async fn doc_share_links(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     documents::load_row(&st, &u, id, false).await?;
-    let rows = crate::sql::query("SELECT * FROM share_links WHERE document_id = ?")
+    let rows = crate::sql::query("SELECT s.*, (SELECT title FROM documents d WHERE d.id = s.document_id) AS document_title FROM share_links s WHERE document_id = ?")
         .bind(id)
         .fetch_all(&st.pool)
         .await?;
@@ -931,7 +946,7 @@ pub async fn share_public(
     Path(slug): Path<String>,
     req: axum::extract::Request,
 ) -> ApiResult<Response> {
-    let r = crate::sql::query("SELECT * FROM share_links WHERE slug = ?")
+    let r = crate::sql::query("SELECT s.*, (SELECT title FROM documents d WHERE d.id = s.document_id) AS document_title FROM share_links s WHERE slug = ?")
         .bind(&slug)
         .fetch_optional(&st.pool)
         .await?
@@ -974,22 +989,81 @@ pub async fn share_public(
     Ok(resp)
 }
 
-// ---- tasks -------------------------------------------------------------------------------------------------
-fn task_json(r: &sqlx::sqlite::SqliteRow) -> Value {
-    json!({"id": r.get::<i64,_>("id"), "task_id": r.get::<String,_>("task_id"), "task_name": r.get::<Option<String>,_>("task_name"),
-        "task_file_name": r.get::<Option<String>,_>("task_file_name"), "date_created": r.get::<String,_>("date_created"),
-        "date_done": r.get::<Option<String>,_>("date_done"), "type": r.get::<String,_>("type"), "status": r.get::<String,_>("status"),
-        "result": r.get::<Option<String>,_>("result"), "acknowledged": r.get::<i64,_>("acknowledged") != 0,
-        "related_document": r.get::<Option<i64>,_>("related_document").map(|d| d.to_string()), "owner": r.get::<Option<i64>,_>("owner_id")})
+// ---- tasks (API v10 shape; v9 keeps the legacy field names and an unpaginated list) ----------------
+fn v9_status(s: &str) -> String {
+    s.to_uppercase()
 }
-pub async fn tasks_list(
-    State(st): State<AppState>,
-    u: AuthUser,
-    Query(p): Query<Params>,
-) -> ApiResult<Json<Value>> {
-    u.require("view_paperlesstask")?;
+
+fn secs(a: Option<&str>, b: Option<&str>) -> Value {
+    match (
+        a.and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok()),
+        b.and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok()),
+    ) {
+        (Some(a), Some(b)) => json!((b - a).num_milliseconds() as f64 / 1000.0),
+        _ => Value::Null,
+    }
+}
+
+fn task_json(r: &sqlx::sqlite::SqliteRow, ver: u32) -> Value {
+    let status: String = r.get("status");
+    let trigger: String = r.get("trigger_source");
+    let task_type: String = r
+        .get::<Option<String>, _>("task_name")
+        .unwrap_or_else(|| "consume_file".into());
+    let created: String = r.get("date_created");
+    let started: Option<String> = r.get("date_started");
+    let done: Option<String> = r.get("date_done");
+    let related: Option<i64> = r.get("related_document");
+    let result_data: Option<Value> = r
+        .get::<Option<String>, _>("result_data")
+        .and_then(|d| serde_json::from_str(&d).ok());
+    if ver < 10 {
+        let dup: Vec<Value> = result_data
+            .as_ref()
+            .and_then(|d| d.get("duplicate_of"))
+            .cloned()
+            .into_iter()
+            .collect();
+        let v9_type = match trigger.as_str() {
+            "folder_consume" | "email_consume" | "system" => "auto_task",
+            "scheduled" => "scheduled_task",
+            _ => "manual_task",
+        };
+        return json!({"id": r.get::<i64,_>("id"), "task_id": r.get::<String,_>("task_id"), "task_name": task_type, "task_file_name": r.get::<Option<String>,_>("task_file_name"),
+            "type": v9_type, "status": v9_status(&status), "date_created": created, "date_done": done, "result": r.get::<Option<String>,_>("result"),
+            "acknowledged": r.get::<i64,_>("acknowledged") != 0, "related_document": related.map(|d| d.to_string()), "duplicate_documents": dup, "owner": r.get::<Option<i64>,_>("owner_id")});
+    }
+    let title = |s: &str| match s {
+        "api_upload" => "API Upload".to_string(),
+        "web_ui" => "Web UI".to_string(),
+        "llm_index" => "LLM Index".to_string(),
+        _ => s
+            .split('_')
+            .map(|w| {
+                let mut c = w.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    let st_lower = status.to_lowercase();
+    let mut input = json!({});
+    if let Some(f) = r.get::<Option<String>, _>("task_file_name") {
+        input["filename"] = f.into();
+    }
+    json!({"id": r.get::<i64,_>("id"), "task_id": r.get::<String,_>("task_id"), "task_type": task_type, "task_type_display": title(&task_type),
+        "trigger_source": trigger, "trigger_source_display": title(&trigger), "status": st_lower, "status_display": title(&st_lower),
+        "date_created": created, "date_started": started, "date_done": done,
+        "duration_seconds": secs(started.as_deref(), done.as_deref()), "wait_time_seconds": secs(Some(&created), started.as_deref()),
+        "input_data": input, "result_data": result_data, "related_document_ids": related.into_iter().collect::<Vec<_>>(),
+        "acknowledged": r.get::<i64,_>("acknowledged") != 0, "owner": r.get::<Option<i64>,_>("owner_id")})
+}
+
+fn task_filters(u: &AuthUser, p: &Params, ver: u32) -> Qb {
     let mut qb = Qb::default();
-    if !u.is_superuser {
+    if !u.is_staff && !u.is_superuser {
         qb.push("(owner_id IS NULL OR owner_id = ?)", vec![Bind::Int(u.id)]);
     }
     if let Some(v) = p.get1("task_id") {
@@ -998,8 +1072,18 @@ pub async fn tasks_list(
     if let Some(v) = p.get1("status") {
         qb.push("status = ?", vec![Bind::Text(v.to_uppercase())]);
     }
-    if let Some(v) = p.get1("type") {
-        qb.push("type = ?", vec![Bind::Text(v.into())]);
+    if let Some(v) = p.get1("is_complete") {
+        qb.push(
+            format!(
+                "status {} ('SUCCESS','FAILURE','REVOKED')",
+                if matches!(v, "true" | "1" | "True") {
+                    "IN"
+                } else {
+                    "NOT IN"
+                }
+            ),
+            vec![],
+        );
     }
     if let Some(v) = p.get1("acknowledged") {
         qb.push(
@@ -1007,30 +1091,118 @@ pub async fn tasks_list(
             vec![Bind::Int(matches!(v, "true" | "1" | "True") as i64)],
         );
     }
-    if let Some(v) = p.get1("task_name") {
-        qb.push("task_name = ?", vec![Bind::Text(v.into())]);
+    if ver >= 10 {
+        if let Some(v) = p.get1("task_type") {
+            qb.push("task_name = ?", vec![Bind::Text(v.into())]);
+        }
+        if let Some(v) = p.get1("trigger_source") {
+            qb.push("trigger_source = ?", vec![Bind::Text(v.into())]);
+        }
+    } else {
+        if let Some(v) = p.get1("task_name") {
+            qb.push("task_name = ?", vec![Bind::Text(v.into())]);
+        }
+        if let Some(v) = p.get1("type") {
+            let srcs: &[&str] = match v {
+                "auto_task" => &["system", "email_consume", "folder_consume"],
+                "scheduled_task" => &["scheduled"],
+                "manual_task" => &["manual", "web_ui", "api_upload"],
+                _ => &[],
+            };
+            if !srcs.is_empty() {
+                qb.push(
+                    format!(
+                        "trigger_source IN ({})",
+                        srcs.iter()
+                            .map(|s| format!("'{s}'"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ),
+                    vec![],
+                );
+            }
+        }
     }
-    let sql = format!(
-        "SELECT * FROM tasks{} ORDER BY date_created DESC LIMIT 500",
-        qb.where_sql()
-    );
-    let rows = bind_all(crate::sql::query(&sql), &qb.binds)
+    qb
+}
+
+pub async fn tasks_list(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
+    h: HeaderMap,
+    uri: Uri,
+    Query(p): Query<Params>,
+) -> ApiResult<Json<Value>> {
+    u.require("view_paperlesstask")?;
+    let qb = task_filters(&u, &p, ver.0);
+    let order = match p.get1("ordering") {
+        Some("date_created") => "date_created ASC",
+        Some("-date_done") => "date_done DESC",
+        Some("date_done") => "date_done ASC",
+        _ => "date_created DESC",
+    };
+    let w = qb.where_sql();
+    if ver.0 < 10 {
+        let rows = bind_all(
+            crate::sql::query(format!("SELECT * FROM tasks{w} ORDER BY {order} LIMIT 500")),
+            &qb.binds,
+        )
         .fetch_all(&st.pool)
         .await?;
-    Ok(Json(Value::Array(rows.iter().map(task_json).collect())))
+        return Ok(Json(Value::Array(
+            rows.iter().map(|r| task_json(r, ver.0)).collect(),
+        )));
+    }
+    let pg = page_params(&p);
+    let all: Vec<i64> = bind_scalar(
+        crate::sql::scalar(format!("SELECT id FROM tasks{w} ORDER BY {order}")),
+        &qb.binds,
+    )
+    .fetch_all(&st.pool)
+    .await?;
+    let rows = bind_all(
+        crate::sql::query(format!(
+            "SELECT * FROM tasks{w} ORDER BY {order} LIMIT {} OFFSET {}",
+            pg.size,
+            (pg.page - 1) * pg.size
+        )),
+        &qb.binds,
+    )
+    .fetch_all(&st.pool)
+    .await?;
+    Ok(Json(envelope(
+        &h,
+        &uri,
+        &pg,
+        all.len() as i64,
+        all,
+        rows.iter().map(|r| task_json(r, ver.0)).collect(),
+    )?))
 }
 pub async fn tasks_get(
     State(st): State<AppState>,
     u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     u.require("view_paperlesstask")?;
-    let r = crate::sql::query("SELECT * FROM tasks WHERE id = ?")
+    let qb = task_filters(&u, &vec![], ver.0);
+    let sql = format!(
+        "SELECT * FROM tasks{}{}id = ?",
+        qb.where_sql(),
+        if qb.wheres.is_empty() {
+            " WHERE "
+        } else {
+            " AND "
+        }
+    );
+    let r = bind_all(crate::sql::query(sql), &qb.binds)
         .bind(id)
         .fetch_optional(&st.pool)
         .await?
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(task_json(&r)))
+    Ok(Json(task_json(&r, ver.0)))
 }
 pub async fn tasks_ack(
     State(st): State<AppState>,
@@ -1038,21 +1210,166 @@ pub async fn tasks_ack(
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     u.require("change_paperlesstask")?;
-    let ids: Vec<i64> = b["tasks"]
-        .as_array()
-        .ok_or_else(|| ApiError::bad("tasks required"))?
-        .iter()
-        .filter_map(|x| x.as_i64())
-        .collect();
-    let mut n = 0;
-    for id in ids {
-        n += crate::sql::query("UPDATE tasks SET acknowledged = 1 WHERE id = ?")
-            .bind(id)
-            .execute(&st.pool)
-            .await?
-            .rows_affected();
+    let qb = task_filters(&u, &vec![], 10);
+    let all = b["all"].as_bool().unwrap_or(false);
+    let mut w = qb.wheres.clone();
+    let mut binds = qb.binds.clone();
+    if !all {
+        let ids: Vec<i64> = b["tasks"]
+            .as_array()
+            .ok_or_else(|| ApiError::Fields(json!({"tasks": ["This field is required."]})))?
+            .iter()
+            .filter_map(|x| x.as_i64())
+            .collect();
+        if ids.is_empty() {
+            return Ok(Json(json!({"result": 0})));
+        }
+        w.push(format!("id IN ({})", vec!["?"; ids.len()].join(",")));
+        binds.extend(ids.into_iter().map(Bind::Int));
+    } else {
+        w.push("acknowledged = 0".into());
     }
+    let sql = format!(
+        "UPDATE tasks SET acknowledged = 1 WHERE {}",
+        if w.is_empty() {
+            "1=1".to_string()
+        } else {
+            w.join(" AND ")
+        }
+    );
+    let n = bind_all(crate::sql::query(sql), &binds)
+        .execute(&st.pool)
+        .await?
+        .rows_affected();
     Ok(Json(json!({"result": n})))
+}
+pub async fn tasks_summary(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Query(p): Query<Params>,
+) -> ApiResult<Json<Value>> {
+    let days: i64 = match p.get1("days") {
+        Some(d) => d
+            .parse()
+            .ok()
+            .filter(|d| *d > 0)
+            .ok_or_else(|| ApiError::Fields(json!({"days": "Must be a positive integer."})))?,
+        None => 30,
+    }
+    .min(365);
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+    let qb = task_filters(&u, &vec![], 10);
+    let mut w = qb.wheres.clone();
+    w.push("date_created >= ?".into());
+    let mut binds = qb.binds.clone();
+    binds.push(Bind::Text(cutoff));
+    let sql = format!("SELECT * FROM tasks WHERE {}", w.join(" AND "));
+    let rows = bind_all(crate::sql::query(sql), &binds)
+        .fetch_all(&st.pool)
+        .await?;
+    let mut groups: std::collections::BTreeMap<String, Vec<Value>> = Default::default();
+    for r in &rows {
+        let j = task_json(r, 10);
+        groups
+            .entry(j["task_type"].as_str().unwrap_or("").to_string())
+            .or_default()
+            .push(j);
+    }
+    let out: Vec<Value> = groups.into_iter().map(|(t, v)| {
+        let cnt = |s: &str| v.iter().filter(|x| x["status"] == s).count();
+        let avg = |k: &str| { let xs: Vec<f64> = v.iter().filter_map(|x| x[k].as_f64()).collect(); if xs.is_empty() { Value::Null } else { json!(xs.iter().sum::<f64>() / xs.len() as f64) } };
+        let last = |k: &str, st: Option<&str>| v.iter().filter(|x| st.is_none_or(|s| x["status"] == s)).filter_map(|x| x[k].as_str()).max().map(|s| s.to_string());
+        json!({"task_type": t, "total_count": v.len(), "pending_count": cnt("pending"), "success_count": cnt("success"), "failure_count": cnt("failure"),
+            "avg_duration_seconds": avg("duration_seconds"), "avg_wait_time_seconds": avg("wait_time_seconds"), "last_run": last("date_created", None),
+            "last_success": last("date_done", Some("success")), "last_failure": last("date_done", Some("failure"))})
+    }).collect();
+    Ok(Json(Value::Array(out)))
+}
+pub async fn tasks_status_counts(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Query(p): Query<Params>,
+) -> ApiResult<Json<Value>> {
+    let mut p2 = p.clone();
+    p2.retain(|(k, _)| k != "status" && k != "is_complete");
+    let qb = task_filters(&u, &p2, 10);
+    let w = qb.where_sql();
+    let cnt = |cond: &'static str| {
+        let sql = format!(
+            "SELECT count(*) FROM tasks{}{}",
+            if w.is_empty() && !cond.is_empty() {
+                " WHERE "
+            } else {
+                &w
+            },
+            if cond.is_empty() {
+                "".to_string()
+            } else if w.is_empty() {
+                cond.to_string()
+            } else {
+                format!(" AND {cond}")
+            }
+        );
+        let binds = qb.binds.clone();
+        let pool = st.pool.clone();
+        async move {
+            bind_scalar(crate::sql::scalar::<i64>(sql), &binds)
+                .fetch_one(&pool)
+                .await
+        }
+    };
+    Ok(Json(
+        json!({"all": cnt("").await?, "needs_attention": cnt("status IN ('FAILURE','REVOKED')").await?,
+        "in_progress": cnt("status IN ('PENDING','STARTED')").await?, "completed": cnt("status = 'SUCCESS'").await?}),
+    ))
+}
+pub async fn tasks_active(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
+) -> ApiResult<Json<Value>> {
+    let qb = task_filters(&u, &vec![], ver.0);
+    let mut w = qb.wheres.clone();
+    w.push("status IN ('PENDING','STARTED')".into());
+    let rows = bind_all(
+        crate::sql::query(format!(
+            "SELECT * FROM tasks WHERE {} ORDER BY date_created DESC LIMIT 50",
+            w.join(" AND ")
+        )),
+        &qb.binds,
+    )
+    .fetch_all(&st.pool)
+    .await?;
+    Ok(Json(Value::Array(
+        rows.iter().map(|r| task_json(r, ver.0)).collect(),
+    )))
+}
+pub async fn tasks_run(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    if !u.is_superuser {
+        return Ok((StatusCode::FORBIDDEN, "Insufficient permissions").into_response());
+    }
+    let t = b["task_type"]
+        .as_str()
+        .ok_or_else(|| ApiError::Fields(json!({"task_type": ["This field is required."]})))?;
+    match t {
+        "train_classifier" => {
+            let _ = crate::classifier::maybe_train(&st.pool).await;
+        }
+        "sanity_check" | "llm_index" => {}
+        other => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("Task type '{other}' cannot be manually triggered")})),
+            )
+                .into_response());
+        }
+    }
+    let id = crate::ingest::record_done_task(&st, t, Some(u.id), "manual", json!({}), None).await?;
+    Ok(Json(json!({"task_id": id})).into_response())
 }
 
 // ---- trash ----------------------------------------------------------------------------------------------------
@@ -1069,8 +1386,16 @@ pub async fn trash_list(
     let pg = page_params(&p);
     let all: Vec<i64> = crate::sql::scalar(format!("SELECT d.id FROM documents d WHERE d.deleted_at IS NOT NULL AND {vis} ORDER BY d.deleted_at DESC")).fetch_all(&st.pool).await?;
     let page_rows = crate::sql::query(format!("SELECT d.* FROM documents d WHERE d.deleted_at IS NOT NULL AND {vis} ORDER BY d.deleted_at DESC LIMIT {} OFFSET {}", pg.size, (pg.page - 1) * pg.size)).fetch_all(&st.pool).await?;
-    let res =
-        documents::docs_to_json(&st, &u, &page_rows, ver.0, false, &Default::default()).await?;
+    let res = documents::docs_to_json(
+        &st,
+        &u,
+        &page_rows,
+        ver.0,
+        false,
+        &Default::default(),
+        false,
+    )
+    .await?;
     Ok(Json(envelope(&h, &uri, &pg, all.len() as i64, all, res)?))
 }
 pub async fn trash_action(
@@ -1218,6 +1543,18 @@ stub_routes!(mail_rules, "mail_rule");
 stub_routes!(workflows, "workflow");
 stub_routes!(workflow_triggers, "workflow_trigger");
 stub_routes!(workflow_actions, "workflow_action");
+stub_routes!(share_link_bundles, "share_link_bundle");
+stub_routes!(ocr_templates, "ocr_template");
+
+pub async fn release_notes(_u: AuthUser) -> Json<Value> {
+    Json(json!([]))
+}
+pub async fn social_providers(_u: AuthUser) -> Json<Value> {
+    Json(json!([]))
+}
+pub async fn totp(_u: AuthUser) -> Json<Value> {
+    Json(json!({"enabled": false, "secret": null, "qr_svg": null}))
+}
 
 pub async fn processed_mail() -> Json<Value> {
     Json(simple_envelope(vec![]))
@@ -1272,7 +1609,7 @@ pub async fn config_get(State(st): State<AppState>, u: AuthUser) -> ApiResult<Js
     Ok(Json(v[0].clone()))
 }
 pub async fn remote_version(_u: AuthUser) -> Json<Value> {
-    Json(json!({"version": "0.0.0", "update_available": false}))
+    Json(json!({"version": "v3.6.0", "update_available": false}))
 }
 pub async fn logs_list(_u: AuthUser) -> Json<Value> {
     Json(json!(["whitepaper"]))
@@ -1298,7 +1635,8 @@ pub async fn global_search(
         let rows = crate::sql::query(format!("SELECT d.* FROM documents d JOIN (SELECT rowid AS rid, bm25(documents_fts) AS s FROM documents_fts WHERE documents_fts MATCH ?) x ON x.rid = d.id WHERE d.deleted_at IS NULL AND {} ORDER BY x.s LIMIT 5", u.visible("document", "d")))
             .bind(fts).fetch_all(&st.pool).await?;
         let docs =
-            documents::docs_to_json(&st, &u, &rows, ver.0, false, &Default::default()).await?;
+            documents::docs_to_json(&st, &u, &rows, ver.0, false, &Default::default(), false)
+                .await?;
         total += docs.len();
         out["documents"] = Value::Array(docs);
     }

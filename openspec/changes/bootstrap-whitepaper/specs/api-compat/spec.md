@@ -19,15 +19,30 @@ Every stubbed endpoint (dropped features such as mail accounts/rules and workflo
 - **THEN** the stored object is returned with a schema-valid shape
 
 ### Requirement: API versioning headers
-Every `/api/` response SHALL include `X-Api-Version` (negotiated version) and `X-Version` (server version), and SHALL support API versions from 1 up to the target version.
+Every `/api/` response SHALL include `X-Api-Version` (negotiated version) and `X-Version`. The server SHALL support API versions up to 10 (paperless-ngx 3.6.0), serve version 10 when the client sends no version, and present `X-Version` / `pngx_version` as a paperless-ngx version string (default `3.6.0`, configurable via `PAPERLESS_COMPAT_VERSION`) because clients gate features on it; its own version is exposed as `X-Whitepaper-Version`.
 
 #### Scenario: Version negotiation
-- **WHEN** a client sends `Accept: application/json; version=5`
-- **THEN** the response carries `X-Api-Version: 5` and the version-5 field set
+- **WHEN** a client sends `Accept: application/json; version=9`
+- **THEN** the response carries `X-Api-Version: 9`, `created` is a date, tasks use the legacy v9 field names and an unpaginated list
+
+#### Scenario: Default version
+- **WHEN** a client sends no version
+- **THEN** version 10 is served (paginated tasks with `task_type`/`trigger_source`, saved views without `show_on_dashboard`/`show_in_sidebar`)
 
 #### Scenario: Unsupported version
 - **WHEN** the client requests a version above the maximum
 - **THEN** the server responds 406
+
+### Requirement: API v10 document operations
+The server SHALL provide the individual document-operation endpoints `POST /api/documents/{delete,reprocess,rotate,merge,edit_pdf,remove_password}/` (selection by `documents`, or `all` + `filters` + `excluded_documents`), and the legacy `bulk_edit` methods, each answering `{"result": "OK", "task_id": "..."}` where the task is pollable via `/api/tasks/`. Operations whose feature is out of scope (document versions, zone OCR) SHALL answer 400 with an explanatory message instead of 404.
+
+#### Scenario: Rotate via individual endpoint
+- **WHEN** `POST /api/documents/rotate/` is called with `{"documents":[4],"degrees":90}`
+- **THEN** the response contains a `task_id` and the task finishes with status `success`
+
+#### Scenario: Select all with exclusions
+- **WHEN** `POST /api/documents/delete/` is called with `{"all":true,"filters":{"tags__id__all":[3]},"excluded_documents":[7]}`
+- **THEN** every matching document except 7 is moved to the trash
 
 ### Requirement: Pagination envelope
 List endpoints SHALL return `{count, next, previous, all, results}` with absolute `next`/`previous` URLs, honouring `page`, `page_size` (default 25, max 100000), and `ordering` (including `-` prefix and multiple comma-separated keys).

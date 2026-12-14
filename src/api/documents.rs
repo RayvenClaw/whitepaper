@@ -63,6 +63,7 @@ pub async fn docs_to_json(
     ver: u32,
     full_perms: bool,
     hits: &HashMap<i64, Value>,
+    detail: bool,
 ) -> ApiResult<Vec<Value>> {
     if rows.is_empty() {
         return Ok(vec![]);
@@ -74,10 +75,10 @@ pub async fn docs_to_json(
         tags.entry(r.get(0)).or_default().push(r.get(1));
     }
     let mut notes: HashMap<i64, Vec<Value>> = HashMap::new();
-    let nrows = ids.iter().fold(crate::sql::query(format!("SELECT id, document_id, note, created, user_id FROM notes WHERE document_id IN ({ph}) ORDER BY created DESC")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?;
+    let nrows = ids.iter().fold(crate::sql::query(format!("SELECT id, document_id, note, format, created, user_id FROM notes WHERE document_id IN ({ph}) ORDER BY created DESC")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?;
     for r in nrows {
         let uj = user_json(st, r.get("user_id")).await?;
-        notes.entry(r.get("document_id")).or_default().push(json!({"id": r.get::<i64,_>("id"), "note": r.get::<String,_>("note"), "created": r.get::<String,_>("created"), "user": uj}));
+        notes.entry(r.get("document_id")).or_default().push(json!({"id": r.get::<i64,_>("id"), "note": r.get::<String,_>("note"), "format": r.get::<String,_>("format"), "created": r.get::<String,_>("created"), "user": uj}));
     }
     let mut cfs: HashMap<i64, Vec<Value>> = HashMap::new();
     let crow = ids.iter().fold(crate::sql::query(format!("SELECT i.document_id, i.field_id, i.value, f.data_type FROM custom_field_instances i JOIN custom_fields f ON f.id = i.field_id WHERE i.document_id IN ({ph}) ORDER BY i.id")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?;
@@ -147,6 +148,36 @@ pub async fn docs_to_json(
         );
         m.insert("page_count".into(), row_i(r, "page_count"));
         m.insert("mime_type".into(), row_str(r, "mime_type"));
+        // paperless-ngx 3.x: duplicates (retrieve only) and file versions (a single root version here)
+        let dups = if detail {
+            let rows = crate::sql::query(
+                "SELECT id, title, deleted_at FROM documents WHERE checksum = ? AND id != ?",
+            )
+            .bind(r.get::<String, _>("checksum"))
+            .bind(id)
+            .fetch_all(&st.pool)
+            .await?;
+            let mut v = vec![];
+            for d in rows {
+                let did: i64 = d.get("id");
+                let visible: i64 = crate::sql::scalar(format!(
+                    "SELECT count(*) FROM documents d WHERE d.id = ? AND {}",
+                    u.visible("document", "d")
+                ))
+                .bind(did)
+                .fetch_one(&st.pool)
+                .await?;
+                if visible > 0 {
+                    v.push(json!({"id": did, "title": d.get::<String, _>("title"), "deleted_at": d.get::<Option<String>, _>("deleted_at")}));
+                }
+            }
+            v
+        } else {
+            vec![]
+        };
+        m.insert("duplicate_documents".into(), dups.into());
+        m.insert("root_document".into(), Value::Null);
+        m.insert("versions".into(), json!([{"id": id, "added": row_str(r, "added"), "version_label": Value::Null, "checksum": row_str(r, "checksum"), "is_root": true}]));
         if full_perms {
             m.insert(
                 "permissions".into(),
@@ -243,12 +274,13 @@ pub async fn list(
             if let Some((hl, score)) = by_id.get(id) {
                 hits.insert(
                     *id,
-                    json!({"score": -score, "highlights": hl, "note_highlights": "", "rank": rank}),
+                    json!({"score": -score, "highlights": hl, "note_highlights": Value::Null, "rank": rank}),
                 );
             }
         }
     }
-    let mut results = docs_to_json(&st, &u, &rows, ver.0, p.flag("full_perms"), &hits).await?;
+    let mut results =
+        docs_to_json(&st, &u, &rows, ver.0, p.flag("full_perms"), &hits, false).await?;
     let truncate = p
         .get1("truncate_content")
         .is_some_and(|v| matches!(v, "true" | "1" | "True"));
@@ -267,7 +299,18 @@ pub async fn list(
             }
         }
     }
-    Ok(Json(envelope(&h, &uri, &pg, count, all, results)?))
+    let mut env = envelope(&h, &uri, &pg, count, all, results)?;
+    if dq.fts.is_some() {
+        env["corrected_query"] = Value::Null;
+    }
+    if p.flag("include_selection_data") {
+        let ids: Vec<i64> = env["all"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default();
+        env["selection_data"] = selection_json(&st, &ids).await?;
+    }
+    Ok(Json(env))
 }
 
 pub async fn load_row(
@@ -321,7 +364,16 @@ pub async fn get(
 ) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
     let r = load_row(&st, &u, id, false).await?;
-    let mut v = docs_to_json(&st, &u, &[r], ver.0, p.flag("full_perms"), &HashMap::new()).await?;
+    let mut v = docs_to_json(
+        &st,
+        &u,
+        &[r],
+        ver.0,
+        p.flag("full_perms"),
+        &HashMap::new(),
+        true,
+    )
+    .await?;
     Ok(Json(v.remove(0)))
 }
 
@@ -540,7 +592,7 @@ async fn update(
     crate::files::refresh_filename(&st, id).await.ok();
     let r = load_row(&st, &u, id, false).await?;
     Ok(Json(
-        docs_to_json(&st, &u, &[r], ver.0, false, &HashMap::new())
+        docs_to_json(&st, &u, &[r], ver.0, false, &HashMap::new(), true)
             .await?
             .remove(0),
     ))
@@ -830,7 +882,7 @@ pub async fn notes_list(
 ) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
     let r = load_row(&st, &u, id, false).await?;
-    let v = docs_to_json(&st, &u, &[r], 9, false, &HashMap::new()).await?;
+    let v = docs_to_json(&st, &u, &[r], 10, false, &HashMap::new(), false).await?;
     Ok(Json(v[0]["notes"].clone()))
 }
 pub async fn notes_add(
@@ -891,10 +943,11 @@ pub async fn selection_data(
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
-    let ids: Vec<i64> = b["documents"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-        .unwrap_or_default();
+    let ids = super::bulk::resolve_selection(&st, &u, &b).await?;
+    Ok(Json(selection_json(&st, &ids).await?))
+}
+
+pub async fn selection_json(st: &AppState, ids: &[i64]) -> ApiResult<Value> {
     let ph = if ids.is_empty() {
         "-1".into()
     } else {
@@ -902,7 +955,7 @@ pub async fn selection_data(
     };
     let bind = |sql: String| {
         let mut q = crate::sql::query(Box::leak(sql.into_boxed_str()) as &'static str);
-        for i in &ids {
+        for i in ids {
             q = q.bind(*i);
         }
         q
@@ -947,5 +1000,5 @@ pub async fn selection_data(
             .collect::<Vec<_>>()
             .into();
     }
-    Ok(Json(out))
+    Ok(out)
 }

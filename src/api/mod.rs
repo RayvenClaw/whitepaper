@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ApiVersion(pub u32);
-pub const MAX_API_VERSION: u32 = 9;
+pub const MAX_API_VERSION: u32 = 10;
+/// Version served when the client does not send `Accept: ...; version=N` (as upstream).
+pub const DEFAULT_API_VERSION: u32 = 10;
 
 /// Negotiates `Accept: application/json; version=N` and stamps X-Api-Version / X-Version.
 async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
@@ -38,7 +40,7 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
                     .and_then(|v| v.trim().parse::<u32>().ok())
             })
         });
-    let ver = requested.unwrap_or(1);
+    let ver = requested.unwrap_or(DEFAULT_API_VERSION);
     if ver == 0 || ver > MAX_API_VERSION {
         let mut r = Response::new(axum::body::Body::from(
             json!({"detail": "Invalid version in \"Accept\" header."}).to_string(),
@@ -52,8 +54,11 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert("x-api-version", HeaderValue::from(ver));
-    if let Ok(v) = HeaderValue::from_str(st.cfg.version) {
+    if let Ok(v) = HeaderValue::from_str(&st.cfg.compat_version) {
         h.insert("x-version", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(st.cfg.version) {
+        h.insert("x-whitepaper-version", v);
     }
     resp
 }
@@ -69,6 +74,7 @@ async fn post_document(
     let mut file: Option<(std::path::PathBuf, String)> = None;
     let mut ov = json!({});
     let mut tags: Vec<i64> = vec![];
+    let mut from_webui = false;
     let mut cfs: Vec<Value> = vec![];
     while let Some(mut field) = mp
         .next_field()
@@ -104,6 +110,7 @@ async fn post_document(
                     cfs.push(json!(i))
                 }
             }
+            "from_webui" => from_webui = matches!(text.as_str(), "true" | "True" | "1"),
             "title" | "created" => ov[&name] = Value::String(text),
             "correspondent" | "document_type" | "storage_path" | "archive_serial_number" => {
                 if let Ok(i) = text.trim().parse::<i64>() {
@@ -141,7 +148,16 @@ async fn post_document(
         }
         ov["custom_fields"] = Value::Object(obj);
     }
-    let id = crate::ingest::enqueue_file(&st, &path, &fname, Some(u.id), ov, true).await?;
+    let id = crate::ingest::enqueue_file(
+        &st,
+        &path,
+        &fname,
+        Some(u.id),
+        ov,
+        true,
+        if from_webui { "web_ui" } else { "api_upload" },
+    )
+    .await?;
     Ok(Json(Value::String(id)))
 }
 
@@ -219,6 +235,17 @@ pub fn router(st: AppState) -> Router {
             post(misc::generate_token),
         )
         .route("/api/remote_version/", get(misc::remote_version))
+        .route("/api/release_notes/", get(misc::release_notes))
+        .route(
+            "/api/profile/social_account_providers/",
+            get(misc::social_providers),
+        )
+        .route("/api/profile/totp/", get(misc::totp))
+        .route(
+            "/api/documents/{id}/update_version/",
+            post(bulk::op_unsupported),
+        )
+        .route("/api/documents/{id}/email/", post(bulk::op_unsupported))
         .route("/api/logs/", get(misc::logs_list))
         .route("/api/logs/{name}/", get(misc::logs_get))
         .route("/api/schema/", get(misc::schema))
@@ -290,6 +317,10 @@ pub fn router(st: AppState) -> Router {
         .route("/share/{slug}", get(misc::share_public))
         .route("/api/tasks/", get(misc::tasks_list))
         .route("/api/tasks/acknowledge/", post(misc::tasks_ack))
+        .route("/api/tasks/summary/", get(misc::tasks_summary))
+        .route("/api/tasks/status_counts/", get(misc::tasks_status_counts))
+        .route("/api/tasks/active/", get(misc::tasks_active))
+        .route("/api/tasks/run/", post(misc::tasks_run))
         .route("/api/tasks/{id}/", get(misc::tasks_get))
         .route(
             "/api/trash/",
@@ -304,6 +335,20 @@ pub fn router(st: AppState) -> Router {
         )
         .route("/api/documents/bulk_edit/", post(bulk::bulk_edit))
         .route("/api/documents/bulk_download/", post(bulk::bulk_download))
+        .route("/api/documents/delete/", post(bulk::op_delete))
+        .route("/api/documents/reprocess/", post(bulk::op_reprocess))
+        .route("/api/documents/rotate/", post(bulk::op_rotate))
+        .route("/api/documents/merge/", post(bulk::op_merge))
+        .route("/api/documents/edit_pdf/", post(bulk::op_edit_pdf))
+        .route(
+            "/api/documents/remove_password/",
+            post(bulk::op_remove_password),
+        )
+        .route(
+            "/api/documents/merge_as_versions/",
+            post(bulk::op_unsupported),
+        )
+        .route("/api/documents/run_zone_ocr/", post(bulk::op_unsupported))
         .route(
             "/api/documents/selection_data/",
             post(documents::selection_data),
@@ -343,6 +388,8 @@ pub fn router(st: AppState) -> Router {
     stub!(r, "mail_accounts", mail_accounts);
     stub!(r, "mail_rules", mail_rules);
     stub!(r, "workflows", workflows);
+    stub!(r, "share_link_bundles", share_link_bundles);
+    stub!(r, "ocr_templates", ocr_templates);
     stub!(r, "workflow_triggers", workflow_triggers);
     stub!(r, "workflow_actions", workflow_actions);
     r.layer(middleware::from_fn_with_state(st.clone(), version_layer))

@@ -23,6 +23,104 @@ fn ints(v: &Value) -> Vec<i64> {
     }
 }
 
+/// Resolve the document selection of a bulk request: explicit `documents`, or `all` (+ `filters`) minus
+/// `excluded_documents` (paperless-ngx 3.x `DocumentSelectionSerializer`).
+pub async fn resolve_selection(st: &AppState, u: &AuthUser, b: &Value) -> ApiResult<Vec<i64>> {
+    if b["all"].as_bool().unwrap_or(false) {
+        let mut params: Params = vec![];
+        if let Some(f) = b["filters"].as_object() {
+            for (k, v) in f {
+                let val = match v {
+                    Value::Array(a) => a
+                        .iter()
+                        .map(|x| {
+                            x.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| x.to_string())
+                        })
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                params.push((k.clone(), val));
+            }
+        }
+        let dq = super::docs_query::build(u, &params);
+        let mut qb = dq.qb;
+        if let Some(q) = &dq.fts {
+            qb.push(
+                "d.id IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?)",
+                vec![Bind::Text(q.clone())],
+            );
+        }
+        let excluded: Vec<i64> = ints(&b["excluded_documents"]);
+        if !excluded.is_empty() {
+            qb.in_list("d.id", &excluded, true);
+        }
+        let ids: Vec<i64> = bind_scalar(
+            crate::sql::scalar(format!("SELECT d.id FROM documents d{}", qb.where_sql())),
+            &qb.binds,
+        )
+        .fetch_all(&st.pool)
+        .await?;
+        return Ok(ids);
+    }
+    if !b["excluded_documents"]
+        .as_array()
+        .map(|a| a.is_empty())
+        .unwrap_or(true)
+    {
+        return Err(ApiError::Fields(
+            json!({"non_field_errors": ["excluded_documents is only supported when all is true."]}),
+        ));
+    }
+    let docs = ints(&b["documents"]);
+    if b.get("documents").is_none() {
+        return Err(ApiError::Fields(
+            json!({"non_field_errors": ["documents is required unless all is true."]}),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in &docs {
+        let n: i64 = crate::sql::scalar("SELECT count(*) FROM documents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await?;
+        if n == 0 || !seen.insert(*id) {
+            return Err(ApiError::Fields(
+                json!({"documents": ["Some documents in documents don't exist or were specified twice."]}),
+            ));
+        }
+    }
+    Ok(docs)
+}
+
+/// Wrap a finished operation in a task so clients can poll `/api/tasks/?task_id=`.
+async fn finish(
+    st: &AppState,
+    u: &AuthUser,
+    mut result: Value,
+    task_type: &str,
+    from_webui: bool,
+) -> ApiResult<Json<Value>> {
+    let affected: Vec<i64> = result["affected_documents"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    let tid = crate::ingest::record_done_task(
+        st,
+        task_type,
+        Some(u.id),
+        if from_webui { "web_ui" } else { "api_upload" },
+        json!({"affected_documents": affected}),
+        affected.first().copied(),
+    )
+    .await?;
+    result["task_id"] = tid.into();
+    Ok(Json(result))
+}
+
 pub async fn bulk_edit(
     State(st): State<AppState>,
     u: AuthUser,
@@ -31,13 +129,90 @@ pub async fn bulk_edit(
     let method = b["method"]
         .as_str()
         .ok_or_else(|| ApiError::Fields(json!({"method": ["This field is required."]})))?;
-    let docs = ints(&b["documents"]);
-    if docs.is_empty() {
-        return Err(ApiError::Fields(
-            json!({"documents": ["This field is required."]}),
-        ));
-    }
+    let docs = resolve_selection(&st, &u, &b).await?;
     let params = b.get("parameters").cloned().unwrap_or_else(|| json!({}));
+    let r = execute(&st, &u, method, docs, params).await?;
+    finish(
+        &st,
+        &u,
+        r,
+        "bulk_update",
+        b["from_webui"].as_bool().unwrap_or(false),
+    )
+    .await
+}
+
+/// Individual document-operation endpoints (API v10): `POST /api/documents/{delete,reprocess,rotate,merge,edit_pdf,remove_password}/`.
+pub async fn operation(
+    st: AppState,
+    u: AuthUser,
+    method: &'static str,
+    b: Value,
+) -> ApiResult<Json<Value>> {
+    let docs = resolve_selection(&st, &u, &b).await?;
+    let mut params = b.clone();
+    if let Some(o) = params.as_object_mut() {
+        for k in [
+            "documents",
+            "all",
+            "filters",
+            "excluded_documents",
+            "from_webui",
+        ] {
+            o.remove(k);
+        }
+    }
+    let r = execute(&st, &u, method, docs, params).await?;
+    finish(
+        &st,
+        &u,
+        r,
+        if method == "delete" {
+            "bulk_delete"
+        } else if method == "reprocess" {
+            "reprocess_document"
+        } else {
+            "bulk_update"
+        },
+        b["from_webui"].as_bool().unwrap_or(false),
+    )
+    .await
+}
+macro_rules! op {
+    ($name:ident, $method:literal) => {
+        pub async fn $name(
+            State(st): State<AppState>,
+            u: AuthUser,
+            Json(b): Json<Value>,
+        ) -> ApiResult<Json<Value>> {
+            operation(st, u, $method, b).await
+        }
+    };
+}
+op!(op_delete, "delete");
+op!(op_reprocess, "reprocess");
+op!(op_rotate, "rotate");
+op!(op_merge, "merge");
+op!(op_edit_pdf, "edit_pdf");
+op!(op_remove_password, "remove_password");
+pub async fn op_unsupported(_u: AuthUser) -> ApiError {
+    ApiError::bad(
+        "This operation is not supported by whitepaper (document versions and zone OCR are out of scope).",
+    )
+}
+
+pub async fn execute(
+    st: &AppState,
+    u: &AuthUser,
+    method: &str,
+    docs: Vec<i64>,
+    params: Value,
+) -> ApiResult<Value> {
+    let st = st.clone();
+    let u = u.clone();
+    if docs.is_empty() && method != "delete" {
+        return Ok(json!({"result": "OK", "affected_documents": []}));
+    }
     // permission: user must be able to change every selected doc (delete: delete perm)
     u.require(if method == "delete" {
         "delete_document"
@@ -186,10 +361,8 @@ pub async fn bulk_edit(
                 }
             }
         }
-        "rotate" | "delete_pages" | "merge" | "split" => {
-            return crate::pdfops::run(&st, &u, method, &docs, &params)
-                .await
-                .map(Json);
+        "rotate" | "delete_pages" | "merge" | "split" | "edit_pdf" | "remove_password" => {
+            return crate::pdfops::run(&st, &u, method, &docs, &params).await;
         }
         _ => {
             return Err(ApiError::Fields(
@@ -201,7 +374,7 @@ pub async fn bulk_edit(
         crate::search::reindex_document(&st.pool, id).await?;
         crate::files::refresh_filename(&st, id).await.ok();
     }
-    Ok(Json(json!({"result": "OK", "affected_documents": docs})))
+    Ok(json!({"result": "OK", "affected_documents": docs}))
 }
 
 pub async fn bulk_download(

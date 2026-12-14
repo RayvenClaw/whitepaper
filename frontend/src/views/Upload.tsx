@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, token, type Task } from "../api";
+import { api, token, type Page, type Task } from "../api";
 import { Link, toast } from "../ui";
 
-interface Item { name: string; status: "uploading" | "queued" | "SUCCESS" | "FAILURE" | "PENDING" | "STARTED"; taskId?: string; docId?: string | null; msg?: string }
+interface Item { name: string; status: "uploading" | "queued" | "success" | "failure" | "pending" | "started" | "revoked"; taskId?: string; docId?: number | null; msg?: string }
 
 export default function Upload() {
   const [items, setItems] = useState<Item[]>([]);
@@ -16,21 +16,23 @@ export default function Upload() {
     await Promise.all(files.map(async (f, k) => {
       const fd = new FormData();
       fd.append("document", f);
+      fd.append("from_webui", "true");
       try {
         const res = await fetch("/api/documents/post_document/", { method: "POST", body: fd, headers: { Authorization: `Token ${token.value}` } });
         if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`);
         patch(start + k, { status: "queued", taskId: await res.json() });
-      } catch (e) { patch(start + k, { status: "FAILURE", msg: String(e instanceof Error ? e.message : e) }); }
+      } catch (e) { patch(start + k, { status: "failure", msg: String(e instanceof Error ? e.message : e) }); }
     }));
   };
 
   useEffect(() => {
     const t = setInterval(async () => {
-      const open = items.map((it, i) => ({ it, i })).filter(({ it }) => it.taskId && !["SUCCESS", "FAILURE"].includes(it.status));
+      const open = items.map((it, i) => ({ it, i })).filter(({ it }) => it.taskId && !["success", "failure", "revoked"].includes(it.status));
       for (const { it, i } of open) {
         try {
-          const r = await api<Task[]>(`/api/tasks/?task_id=${it.taskId}`);
-          if (r[0]) patch(i, { status: r[0].status as Item["status"], docId: r[0].related_document, msg: r[0].result ?? undefined });
+          const r = await api<Page<Task>>(`/api/tasks/?task_id=${it.taskId}`);
+          const t = r.results[0];
+          if (t) patch(i, { status: t.status, docId: t.related_document_ids[0] ?? t.result_data?.document_id ?? null, msg: t.result_data?.error_message ?? t.result_data?.reason });
         } catch { /* keep polling */ }
       }
     }, 1500);
@@ -50,8 +52,8 @@ export default function Upload() {
         {items.map((it) => (
           <li key={it.taskId ?? it.name + it.status}>
             <span class={"st " + it.status}>{it.status}</span> <b>{it.name}</b>
-            {it.status === "SUCCESS" && it.docId && <> — <Link href={`/documents/${it.docId}`}>open document</Link></>}
-            {it.status === "FAILURE" && <div class="err">{it.msg}</div>}
+            {it.status === "success" && it.docId && <> — <Link href={`/documents/${it.docId}`}>open document</Link></>}
+            {it.status === "failure" && <div class="err">{it.msg}</div>}
           </li>
         ))}
       </ul>

@@ -25,7 +25,12 @@ fn i(f: &Map<String, Value>, k: &str) -> Option<i64> {
 fn b(f: &Map<String, Value>, k: &str, d: bool) -> i64 {
     f.get(k).and_then(|v| v.as_bool()).unwrap_or(d) as i64
 }
-fn perms(f: &Map<String, Value>, k: &str) -> String {
+/// Django permission lists: pks (resolved through `auth.permission`), `[codename, app, model]` natural keys, or plain codenames.
+fn perms(
+    f: &Map<String, Value>,
+    k: &str,
+    names: &std::collections::HashMap<i64, String>,
+) -> String {
     let v: Vec<Value> = f
         .get(k)
         .and_then(|v| v.as_array())
@@ -34,6 +39,10 @@ fn perms(f: &Map<String, Value>, k: &str) -> String {
                 .filter_map(|p| match p {
                     Value::Array(x) => x.first().cloned(),
                     Value::String(_) => Some(p.clone()),
+                    Value::Number(n) => n
+                        .as_i64()
+                        .and_then(|i| names.get(&i))
+                        .map(|c| Value::String(c.clone())),
                     _ => None,
                 })
                 .collect()
@@ -121,12 +130,20 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
             .filter(move |r| r["model"] == m)
             .collect::<Vec<_>>()
     };
+    let pnames: std::collections::HashMap<i64, String> = by_model("auth.permission")
+        .iter()
+        .filter_map(|r| Some((r["pk"].as_i64()?, s(fields(r), "codename"))))
+        .collect();
+    let ctypes: std::collections::HashMap<i64, String> = by_model("contenttypes.contenttype")
+        .iter()
+        .filter_map(|r| Some((r["pk"].as_i64()?, s(fields(r), "model"))))
+        .collect();
     for r in by_model("auth.group") {
         let f = fields(r);
         sqlx::query("INSERT OR REPLACE INTO groups (id, name, permissions) VALUES (?,?,?)")
             .bind(r["pk"].as_i64())
             .bind(s(f, "name"))
-            .bind(perms(f, "permissions"))
+            .bind(perms(f, "permissions", &pnames))
             .execute(&mut *tx)
             .await?;
     }
@@ -135,7 +152,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
         let id = r["pk"].as_i64();
         sqlx::query("INSERT OR REPLACE INTO users (id, username, password_hash, first_name, last_name, email, is_superuser, is_staff, is_active, date_joined, last_login, permissions) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
             .bind(id).bind(s(f, "username")).bind(s(f, "password")).bind(s(f, "first_name")).bind(s(f, "last_name")).bind(s(f, "email")).bind(b(f, "is_superuser", false)).bind(b(f, "is_staff", false)).bind(b(f, "is_active", true))
-            .bind(os(f, "date_joined").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(os(f, "last_login")).bind(perms(f, "user_permissions")).execute(&mut *tx).await?;
+            .bind(os(f, "date_joined").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(os(f, "last_login")).bind(perms(f, "user_permissions", &pnames)).execute(&mut *tx).await?;
         for g in f
             .get("groups")
             .and_then(|g| g.as_array())
@@ -206,16 +223,37 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
             .bind(f.get("extra_data").filter(|v| !v.is_null()).map(|v| v.to_string())).bind(os(f, "created").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).execute(&mut *tx).await?;
     }
     let mut imported = 0;
-    for r in by_model("documents.document") {
+    // paperless-ngx 3.x file versions are separate rows pointing at a root document; whitepaper keeps one
+    // document per root and takes the newest version's file and text.
+    let docs = by_model("documents.document");
+    let mut latest: std::collections::HashMap<i64, &Value> = Default::default();
+    for r in docs
+        .iter()
+        .filter(|r| i(fields(r), "root_document").is_some())
+    {
+        let root = i(fields(r), "root_document").unwrap();
+        if latest
+            .get(&root)
+            .is_none_or(|cur| cur["pk"].as_i64() < r["pk"].as_i64())
+        {
+            latest.insert(root, r);
+        }
+    }
+    for r in docs
+        .into_iter()
+        .filter(|r| i(fields(r), "root_document").is_none())
+    {
         let f = fields(r);
         let id = r["pk"].as_i64().context("document without pk")?;
-        let name = r["__exported_file_name__"]
+        let src = latest.get(&id).copied().unwrap_or(r);
+        let sf = fields(src);
+        let name = src["__exported_file_name__"]
             .as_str()
             .context("document without exported file")?;
         let bytes = std::fs::read(dir.join(name))?;
         let sum = hex::encode(Sha256::digest(&bytes));
-        let mime = os(f, "mime_type").unwrap_or_else(|| "application/octet-stream".into());
-        let orig_name = os(f, "original_filename").unwrap_or_else(|| {
+        let mime = os(sf, "mime_type").unwrap_or_else(|| "application/octet-stream".into());
+        let orig_name = os(sf, "original_filename").unwrap_or_else(|| {
             Path::new(name)
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -235,22 +273,24 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
         );
         std::fs::write(st.cfg.originals_dir().join(&rel), &bytes)?;
         let (mut arch_rel, mut arch_sum) = (None, None);
-        if let Some(a) = r["__exported_archive_name__"].as_str() {
+        if let Some(a) = src["__exported_archive_name__"].as_str() {
             let data = std::fs::read(dir.join(a))?;
             arch_sum = Some(hex::encode(Sha256::digest(&data)));
             let ar = format!("{id:07}.pdf");
             std::fs::write(st.cfg.archive_dir().join(&ar), data)?;
             arch_rel = Some(ar);
         }
-        if let Some(t) = r["__exported_thumbnail_name__"].as_str()
+        if let Some(t) = src["__exported_thumbnail_name__"]
+            .as_str()
+            .or(r["__exported_thumbnail_name__"].as_str())
             && let Ok(data) = std::fs::read(dir.join(t))
         {
             std::fs::write(st.cfg.thumbs_dir().join(format!("{id:07}.webp")), data)?;
         }
-        sqlx::query("INSERT OR REPLACE INTO documents (id, title, content, mime_type, checksum, archive_checksum, created, modified, added, filename, archive_filename, original_filename, archive_serial_number, correspondent_id, document_type_id, storage_path_id, owner_id, page_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-            .bind(id).bind(s(f, "title")).bind(s(f, "content")).bind(mime).bind(sum).bind(arch_sum).bind(if created.is_empty() { chrono::Utc::now().date_naive().to_string() } else { created })
+        sqlx::query("INSERT OR REPLACE INTO documents (id, title, content, mime_type, checksum, archive_checksum, created, modified, added, filename, archive_filename, original_filename, archive_serial_number, correspondent_id, document_type_id, storage_path_id, owner_id, page_count, deleted_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(id).bind(s(f, "title")).bind(s(sf, "content")).bind(mime).bind(sum).bind(arch_sum).bind(if created.is_empty() { chrono::Utc::now().date_naive().to_string() } else { created })
             .bind(os(f, "modified").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(os(f, "added").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(rel).bind(arch_rel).bind(orig_name)
-            .bind(i(f, "archive_serial_number")).bind(i(f, "correspondent")).bind(i(f, "document_type")).bind(i(f, "storage_path")).bind(i(f, "owner")).bind(i(f, "page_count")).execute(&mut *tx).await?;
+            .bind(i(f, "archive_serial_number")).bind(i(f, "correspondent")).bind(i(f, "document_type")).bind(i(f, "storage_path")).bind(i(f, "owner")).bind(i(sf, "page_count")).bind(os(f, "deleted_at")).execute(&mut *tx).await?;
         for t in f
             .get("tags")
             .and_then(|t| t.as_array())
@@ -301,6 +341,42 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
         sqlx::query("INSERT OR REPLACE INTO saved_views (id, name, show_on_dashboard, show_in_sidebar, sort_field, sort_reverse, filter_rules, owner_id) VALUES (?,?,?,?,?,?,?,?)")
             .bind(id).bind(s(f, "name")).bind(b(f, "show_on_dashboard", false)).bind(b(f, "show_in_sidebar", false)).bind(os(f, "sort_field")).bind(b(f, "sort_reverse", false)).bind(Value::Array(rules).to_string()).bind(i(f, "owner")).execute(&mut *tx).await?;
     }
+    for r in by_model("documents.uisettings") {
+        let f = fields(r);
+        if let Some(uid) = i(f, "user") {
+            sqlx::query("INSERT OR REPLACE INTO ui_settings (user_id, settings) VALUES (?,?)")
+                .bind(uid)
+                .bind(f.get("settings").cloned().unwrap_or(json!({})).to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    for (model, subject) in [
+        ("guardian.userobjectpermission", "user"),
+        ("guardian.groupobjectpermission", "group"),
+    ] {
+        for r in by_model(model) {
+            let f = fields(r);
+            let (Some(perm), Some(ct), Some(subj)) = (
+                i(f, "permission").and_then(|p| pnames.get(&p)),
+                i(f, "content_type").and_then(|c| ctypes.get(&c)),
+                i(f, subject),
+            ) else {
+                continue;
+            };
+            let Some(obj) = s(f, "object_pk").parse::<i64>().ok() else {
+                continue;
+            };
+            let (action, _) = perm.split_once('_').unwrap_or((perm.as_str(), ""));
+            if action != "view" && action != "change" {
+                continue;
+            }
+            sqlx::query("INSERT OR IGNORE INTO object_perms (object_type, object_id, subject_type, subject_id, perm) VALUES (?,?,?,?,?)")
+                .bind(ct).bind(obj).bind(subject).bind(subj).bind(action)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
     for r in by_model("documents.sharelink") {
         let f = fields(r);
         sqlx::query("INSERT OR REPLACE INTO share_links (id, slug, document_id, created, expiration, file_version, owner_id) VALUES (?,?,?,?,?,?,?)").bind(r["pk"].as_i64()).bind(s(f, "slug")).bind(i(f, "document")).bind(os(f, "created").unwrap_or_default()).bind(os(f, "expiration")).bind(os(f, "file_version").unwrap_or_else(|| "archive".into())).bind(i(f, "owner")).execute(&mut *tx).await?;
@@ -317,6 +393,20 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
 pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut m: Vec<Value> = vec![];
+    // content types + permissions (pk based, as in Django fixtures) so the bundle is self-describing
+    let mut perm_pk: std::collections::HashMap<String, i64> = Default::default();
+    let mut ct_pk: std::collections::HashMap<String, i64> = Default::default();
+    for (n, model) in crate::api::misc::MODELS.iter().enumerate() {
+        let ct = n as i64 + 1;
+        ct_pk.insert(model.to_string(), ct);
+        m.push(json!({"model": "contenttypes.contenttype", "pk": ct, "fields": {"app_label": "documents", "model": model}}));
+        for action in ["add", "change", "delete", "view"] {
+            let pk = perm_pk.len() as i64 + 1;
+            let codename = format!("{action}_{model}");
+            m.push(json!({"model": "auth.permission", "pk": pk, "fields": {"name": format!("Can {action} {model}"), "content_type": ct, "codename": codename}}));
+            perm_pk.insert(codename, pk);
+        }
+    }
     let ts = |x: Option<String>| x.map(Value::String).unwrap_or(Value::Null);
     for r in sqlx::query("SELECT * FROM groups")
         .fetch_all(&st.pool)
@@ -325,7 +415,12 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
         let perms: Vec<Value> = serde_json::from_str::<Vec<String>>(r.get("permissions"))
             .unwrap_or_default()
             .into_iter()
-            .map(|p| json!([p, "documents", ""]))
+            .map(|p| {
+                perm_pk
+                    .get(p.as_str())
+                    .map(|i| json!(i))
+                    .unwrap_or(json!(p))
+            })
             .collect();
         m.push(json!({"model": "auth.group", "pk": r.get::<i64, _>("id"), "fields": {"name": r.get::<String, _>("name"), "permissions": perms}}));
     }
@@ -342,7 +437,12 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
         let perms: Vec<Value> = serde_json::from_str::<Vec<String>>(r.get("permissions"))
             .unwrap_or_default()
             .into_iter()
-            .map(|p| json!([p, "documents", ""]))
+            .map(|p| {
+                perm_pk
+                    .get(p.as_str())
+                    .map(|i| json!(i))
+                    .unwrap_or(json!(p))
+            })
             .collect();
         m.push(json!({"model": "auth.user", "pk": id, "fields": {"password": r.get::<String, _>("password_hash"), "last_login": ts(r.get("last_login")), "is_superuser": r.get::<i64, _>("is_superuser") != 0,
             "username": r.get::<String, _>("username"), "first_name": r.get::<String, _>("first_name"), "last_name": r.get::<String, _>("last_name"), "email": r.get::<String, _>("email"),
@@ -413,6 +513,26 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
         }
         m.push(rec);
         n += 1;
+    }
+    for r in sqlx::query(
+        "SELECT object_type, object_id, subject_type, subject_id, perm FROM object_perms",
+    )
+    .fetch_all(&st.pool)
+    .await?
+    {
+        let kind: String = r.get("object_type");
+        let codename = format!("{}_{kind}", r.get::<String, _>("perm"));
+        let (Some(pk), Some(ct)) = (perm_pk.get(&codename), ct_pk.get(&kind)) else {
+            continue;
+        };
+        let subject: String = r.get("subject_type");
+        m.push(json!({"model": format!("guardian.{subject}objectpermission"), "pk": 0, "fields": {"permission": pk, "content_type": ct, "object_pk": r.get::<i64, _>("object_id").to_string(), subject.as_str(): r.get::<i64, _>("subject_id")}}));
+    }
+    for r in sqlx::query("SELECT user_id, settings FROM ui_settings")
+        .fetch_all(&st.pool)
+        .await?
+    {
+        m.push(json!({"model": "documents.uisettings", "pk": r.get::<i64, _>("user_id"), "fields": {"user": r.get::<i64, _>("user_id"), "settings": serde_json::from_str::<Value>(&r.get::<String, _>("settings")).unwrap_or(json!({}))}}));
     }
     for r in sqlx::query("SELECT * FROM notes")
         .fetch_all(&st.pool)

@@ -12,15 +12,26 @@
 - **THEN** the importer reports it and (unless `--force`) aborts before committing
 
 ### Requirement: Export
-`export <dir>` SHALL produce a bundle importable by whitepaper and, for the shared subset of models, by paperless-ngx.
+`export <dir>` SHALL produce a Django-fixture style bundle (`manifest.json` + files) importable by whitepaper; compatibility with paperless-ngx's own importer is best effort for the shared subset of models.
 
 #### Scenario: Escape hatch
 - **WHEN** a user exports from whitepaper
 - **THEN** documents and metadata are recoverable without whitepaper
 
-### Requirement: Password and token continuity
-Where upstream password hashes (PBKDF2/argon2) are importable they SHALL be verified and transparently upgraded to argon2id on first login; API tokens SHALL be carried over so existing apps stay logged in.
+### Requirement: Password continuity
+Upstream password hashes (Django PBKDF2/argon2) SHALL be verified and transparently upgraded to argon2id on first login, so users sign in with their existing credentials. API tokens are not part of paperless-ngx exporter bundles; clients re-authenticate via `POST /api/token/`.
 
-#### Scenario: App stays logged in
-- **WHEN** a phone app with a pre-migration token calls the API after migration
-- **THEN** it is still authenticated
+#### Scenario: Login after migration
+- **WHEN** a migrated user signs in with their old password
+- **THEN** authentication succeeds and the stored hash becomes argon2id
+
+#### Scenario: Phone app after migration
+- **WHEN** a phone app with a pre-migration token calls the API
+- **THEN** it receives 401 and the user signs in again with the same username and password
+
+### Requirement: Permissions and file versions
+The importer SHALL map Django permission pks and guardian object permissions (view/change for users and groups) onto whitepaper's permission model, import `documents.uisettings`, keep trashed documents trashed, and collapse paperless-ngx 3.x file versions into one document per root using the newest version's file and text.
+
+#### Scenario: Shared document
+- **WHEN** an exported document has a view grant for user 2
+- **THEN** user 2 can view it after import and others cannot
