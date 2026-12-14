@@ -1,0 +1,38 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiError, api, authed, qs } from "./api";
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("qs", () => {
+  it("drops empty values and encodes the rest", () => {
+    expect(qs({ a: 1, b: "", c: undefined, d: null, e: "x y&z", f: false })).toBe("a=1&e=x%20y%26z&f=false");
+  });
+});
+
+describe("api", () => {
+  it("sends json bodies with the CSRF header and returns parsed json", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await api("/api/tags/", { method: "POST", json: { name: "x" } })).toEqual({ ok: true });
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("/api/tags/");
+    expect(init.body).toBe('{"name":"x"}');
+    expect(new Headers(init.headers).get("x-requested-with")).toBeTruthy();
+  });
+
+  it("throws an ApiError carrying the status and the server's detail", async () => {
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ detail: "Not found." }), { status: 404 }));
+    const err = (await api("/api/documents/9/").catch((e) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err.status).toBe(404);
+  });
+
+  it("marks the session as expired on a 401 outside the auth endpoints", async () => {
+    vi.stubGlobal("fetch", async () => new Response("{}", { status: 401 }));
+    authed.value = true;
+    await api("/api/auth/login/").catch(() => {});
+    expect(authed.value).toBe(true);
+    await api("/api/tags/").catch(() => {});
+    expect(authed.value).toBe(false);
+  });
+});

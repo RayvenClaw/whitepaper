@@ -1,20 +1,43 @@
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api";
 import { me } from "../session";
-import { setTheme, theme, type Theme } from "../theme";
+import { setTheme, type Theme, theme } from "../theme";
 import { errMsg, fmtDate, toast } from "../ui";
 
-interface Profile { email: string; first_name: string; last_name: string; is_mfa_enabled: boolean }
-interface Session { id: string; created: string; last_used: string; user_agent: string; ip: string; current: boolean }
+interface Profile {
+  email: string;
+  first_name: string;
+  last_name: string;
+  is_mfa_enabled: boolean;
+}
+interface Session {
+  id: string;
+  created: string;
+  last_used: string;
+  user_agent: string;
+  ip: string;
+  current: boolean;
+}
 type Tab = "profile" | "security" | "appearance" | "api";
-const TABS: [Tab, string][] = [["profile", "Profile"], ["security", "Security"], ["appearance", "Appearance"], ["api", "API access"]];
+const TABS: [Tab, string][] = [
+  ["profile", "Profile"],
+  ["security", "Security"],
+  ["appearance", "Appearance"],
+  ["api", "API access"],
+];
 
 export default function Settings() {
   const [tab, setTab] = useState<Tab>("profile");
   return (
     <>
       <h1>Settings</h1>
-      <div class="tabs settings-tabs" role="tablist">{TABS.map(([k, l]) => <button key={k} role="tab" aria-selected={tab === k} class={tab === k ? "on" : ""} onClick={() => setTab(k)}>{l}</button>)}</div>
+      <div class="tabs settings-tabs" role="tablist">
+        {TABS.map(([k, l]) => (
+          <button key={k} role="tab" aria-selected={tab === k} class={tab === k ? "on" : ""} onClick={() => setTab(k)}>
+            {l}
+          </button>
+        ))}
+      </div>
       {tab === "profile" && <ProfileTab />}
       {tab === "security" && <SecurityTab />}
       {tab === "appearance" && <AppearanceTab />}
@@ -25,17 +48,41 @@ export default function Settings() {
 
 function ProfileTab() {
   const [p, setP] = useState<Profile>({ email: "", first_name: "", last_name: "", is_mfa_enabled: false });
-  useEffect(() => { api<Profile>("/api/profile/").then(setP).catch(() => {}); }, []);
+  useEffect(() => {
+    api<Profile>("/api/profile/")
+      .then(setP)
+      .catch(() => {});
+  }, []);
   const save = async (e: Event) => {
     e.preventDefault();
-    try { await api("/api/profile/", { method: "PATCH", json: { email: p.email, first_name: p.first_name, last_name: p.last_name } }); toast("Saved"); } catch (err) { toast(errMsg(err), true); }
+    try {
+      await api("/api/profile/", {
+        method: "PATCH",
+        json: { email: p.email, first_name: p.first_name, last_name: p.last_name },
+      });
+      toast("Saved");
+    } catch (err) {
+      toast(errMsg(err), true);
+    }
   };
-  const bind = (k: "first_name" | "last_name" | "email") => ({ value: p[k], onInput: (e: Event) => setP({ ...p, [k]: (e.target as HTMLInputElement).value }) });
+  const bind = (k: "first_name" | "last_name" | "email") => ({
+    value: p[k],
+    onInput: (e: Event) => setP({ ...p, [k]: (e.target as HTMLInputElement).value }),
+  });
   return (
     <form onSubmit={save} class="narrow">
-      <label>First name<input {...bind("first_name")} /></label>
-      <label>Last name<input {...bind("last_name")} /></label>
-      <label>Email<input type="email" {...bind("email")} /></label>
+      <label>
+        First name
+        <input {...bind("first_name")} />
+      </label>
+      <label>
+        Last name
+        <input {...bind("last_name")} />
+      </label>
+      <label>
+        Email
+        <input type="email" {...bind("email")} />
+      </label>
       <button class="primary">Save</button>
     </form>
   );
@@ -43,13 +90,26 @@ function ProfileTab() {
 
 function SecurityTab() {
   const [mfa, setMfa] = useState<boolean | null>(null);
-  const reload = () => api<Profile>("/api/profile/").then((p) => setMfa(p.is_mfa_enabled)).catch(() => {});
-  useEffect(() => { void reload(); }, []);
+  const reload = () =>
+    api<Profile>("/api/profile/")
+      .then((p) => setMfa(p.is_mfa_enabled))
+      .catch(() => {});
+  useEffect(() => {
+    void reload();
+  }, []);
   return (
     <div class="narrow">
       <PasswordForm />
-      <h2>Two-factor authentication {mfa !== null && <span class={"badge" + (mfa ? " ok" : "")}>{mfa ? "on" : "off"}</span>}</h2>
-      {mfa === null ? <p class="muted">Loading…</p> : mfa ? <DisableTotp onDone={reload} /> : <EnableTotp onDone={reload} />}
+      <h2>
+        Two-factor authentication {mfa !== null && <span class={`badge${mfa ? " ok" : ""}`}>{mfa ? "on" : "off"}</span>}
+      </h2>
+      {mfa === null ? (
+        <p class="muted">Loading…</p>
+      ) : mfa ? (
+        <DisableTotp onDone={reload} />
+      ) : (
+        <EnableTotp onDone={reload} />
+      )}
       <Sessions />
     </div>
   );
@@ -64,15 +124,26 @@ function PasswordForm() {
       await api("/api/profile/", { method: "PATCH", json: { password: f.next, current_password: f.current } });
       setF({ current: "", next: "", again: "" });
       toast("Password changed. Other browsers were signed out.");
-    } catch (err) { toast(errMsg(err), true); }
+    } catch (err) {
+      toast(errMsg(err), true);
+    }
   };
   const on = (k: keyof typeof f) => (e: Event) => setF({ ...f, [k]: (e.target as HTMLInputElement).value });
   return (
     <form onSubmit={submit} aria-label="Change password">
       <h2>Password</h2>
-      <label>Current password<input type="password" autocomplete="current-password" value={f.current} onInput={on("current")} required /></label>
-      <label>New password (at least 8 characters)<input type="password" autocomplete="new-password" minLength={8} value={f.next} onInput={on("next")} required /></label>
-      <label>Repeat new password<input type="password" autocomplete="new-password" value={f.again} onInput={on("again")} required /></label>
+      <label>
+        Current password
+        <input type="password" autocomplete="current-password" value={f.current} onInput={on("current")} required />
+      </label>
+      <label>
+        New password (at least 8 characters)
+        <input type="password" autocomplete="new-password" minLength={8} value={f.next} onInput={on("next")} required />
+      </label>
+      <label>
+        Repeat new password
+        <input type="password" autocomplete="new-password" value={f.again} onInput={on("again")} required />
+      </label>
       <button class="primary">Change password</button>
     </form>
   );
@@ -82,36 +153,96 @@ function EnableTotp({ onDone }: { onDone: () => void }) {
   const [setup, setSetup] = useState<{ secret: string; qr_svg: string } | null>(null);
   const [code, setCode] = useState("");
   const [codes, setCodes] = useState<string[] | null>(null);
-  const begin = () => api<{ secret: string; qr_svg: string }>("/api/profile/totp/").then(setSetup).catch((e) => toast(errMsg(e), true));
+  const begin = () =>
+    api<{ secret: string; qr_svg: string }>("/api/profile/totp/")
+      .then(setSetup)
+      .catch((e) => toast(errMsg(e), true));
   const verify = async (e: Event) => {
     e.preventDefault();
     try {
-      const r = await api<{ success: boolean; recovery_codes: string[] | null }>("/api/profile/totp/", { method: "POST", json: { secret: setup!.secret, code } });
+      const r = await api<{ success: boolean; recovery_codes: string[] | null }>("/api/profile/totp/", {
+        method: "POST",
+        json: { secret: setup!.secret, code },
+      });
       if (!r.success) return toast("That code is not valid. Check the time on your phone and try again.", true);
       setCodes(r.recovery_codes);
-    } catch (err) { toast(errMsg(err), true); }
+    } catch (err) {
+      toast(errMsg(err), true);
+    }
   };
   if (codes) {
     return (
       <div>
-        <p class="note-box"><b>Save these recovery codes now.</b> Each works once if you lose your authenticator. They will not be shown again.</p>
-        <ul class="codes">{codes.map((c) => <li key={c}>{c}</li>)}</ul>
+        <p class="note-box">
+          <b>Save these recovery codes now.</b> Each works once if you lose your authenticator. They will not be shown
+          again.
+        </p>
+        <ul class="codes">
+          {codes.map((c) => (
+            <li key={c}>{c}</li>
+          ))}
+        </ul>
         <div class="row">
-          <button onClick={() => navigator.clipboard?.writeText(codes.join("\n")).then(() => toast("Copied"))}>Copy</button>
-          <button onClick={() => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([codes.join("\n") + "\n"], { type: "text/plain" })); a.download = "whitepaper-recovery-codes.txt"; a.click(); }}>Download</button>
-          <button class="primary" onClick={() => { setCodes(null); setSetup(null); onDone(); }}>I saved them</button>
+          <button onClick={() => navigator.clipboard?.writeText(codes.join("\n")).then(() => toast("Copied"))}>
+            Copy
+          </button>
+          <button
+            onClick={() => {
+              const a = document.createElement("a");
+              a.href = URL.createObjectURL(new Blob([`${codes.join("\n")}\n`], { type: "text/plain" }));
+              a.download = "whitepaper-recovery-codes.txt";
+              a.click();
+            }}
+          >
+            Download
+          </button>
+          <button
+            class="primary"
+            onClick={() => {
+              setCodes(null);
+              setSetup(null);
+              onDone();
+            }}
+          >
+            I saved them
+          </button>
         </div>
       </div>
     );
   }
-  if (!setup) return <><p class="muted">Protect your account with a code from an authenticator app (Aegis, 2FAS, Google Authenticator, …).</p><button onClick={begin}>Set up two-factor authentication</button></>;
+  if (!setup)
+    return (
+      <>
+        <p class="muted">
+          Protect your account with a code from an authenticator app (Aegis, 2FAS, Google Authenticator, …).
+        </p>
+        <button onClick={begin}>Set up two-factor authentication</button>
+      </>
+    );
   return (
     <form onSubmit={verify}>
       <p>1. Scan this QR code with your authenticator app.</p>
       <div class="qr" role="img" aria-label="TOTP QR code" dangerouslySetInnerHTML={{ __html: setup.qr_svg }} />
-      <p class="muted">Cannot scan? Enter this key manually: <code>{setup.secret}</code></p>
-      <label>2. Enter the 6-digit code it shows<input inputMode="numeric" autocomplete="one-time-code" value={code} onInput={(e) => setCode((e.target as HTMLInputElement).value)} required autofocus /></label>
-      <div class="row"><button class="primary">Turn on</button><button type="button" onClick={() => setSetup(null)}>Cancel</button></div>
+      <p class="muted">
+        Cannot scan? Enter this key manually: <code>{setup.secret}</code>
+      </p>
+      <label>
+        2. Enter the 6-digit code it shows
+        <input
+          inputMode="numeric"
+          autocomplete="one-time-code"
+          value={code}
+          onInput={(e) => setCode((e.target as HTMLInputElement).value)}
+          required
+          autofocus
+        />
+      </label>
+      <div class="row">
+        <button class="primary">Turn on</button>
+        <button type="button" onClick={() => setSetup(null)}>
+          Cancel
+        </button>
+      </div>
     </form>
   );
 }
@@ -121,31 +252,92 @@ function DisableTotp({ onDone }: { onDone: () => void }) {
   const [pw, setPw] = useState("");
   const off = async (e: Event) => {
     e.preventDefault();
-    try { await api("/api/profile/totp/", { method: "DELETE", json: { password: pw } }); toast("Two-factor authentication turned off"); setPw(""); setOpen(false); onDone(); } catch (err) { toast(errMsg(err), true); }
+    try {
+      await api("/api/profile/totp/", { method: "DELETE", json: { password: pw } });
+      toast("Two-factor authentication turned off");
+      setPw("");
+      setOpen(false);
+      onDone();
+    } catch (err) {
+      toast(errMsg(err), true);
+    }
   };
-  if (!open) return <><p class="muted">Signing in requires a code from your authenticator app (or a recovery code).</p><button class="danger" onClick={() => setOpen(true)}>Turn off…</button></>;
+  if (!open)
+    return (
+      <>
+        <p class="muted">Signing in requires a code from your authenticator app (or a recovery code).</p>
+        <button class="danger" onClick={() => setOpen(true)}>
+          Turn off…
+        </button>
+      </>
+    );
   return (
     <form onSubmit={off}>
-      <label>Confirm with your password<input type="password" autocomplete="current-password" value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} required autofocus /></label>
-      <div class="row"><button class="danger">Turn off two-factor authentication</button><button type="button" onClick={() => setOpen(false)}>Cancel</button></div>
+      <label>
+        Confirm with your password
+        <input
+          type="password"
+          autocomplete="current-password"
+          value={pw}
+          onInput={(e) => setPw((e.target as HTMLInputElement).value)}
+          required
+          autofocus
+        />
+      </label>
+      <div class="row">
+        <button class="danger">Turn off two-factor authentication</button>
+        <button type="button" onClick={() => setOpen(false)}>
+          Cancel
+        </button>
+      </div>
     </form>
   );
 }
 
 function Sessions() {
   const [list, setList] = useState<Session[]>([]);
-  const load = () => api<Session[]>("/api/profile/sessions/").then(setList).catch(() => {});
-  useEffect(() => { void load(); }, []);
-  const revoke = async (id: string) => { await api(`/api/profile/sessions/${id}/`, { method: "DELETE" }); void load(); };
-  const others = async () => { await api("/api/profile/sessions/", { method: "DELETE" }); toast("Signed out everywhere else"); void load(); };
-  const label = (ua: string) => (/Firefox/.test(ua) ? "Firefox" : /Edg\//.test(ua) ? "Edge" : /Chrome/.test(ua) ? "Chrome" : /Safari/.test(ua) ? "Safari" : ua ? ua.slice(0, 40) : "Unknown browser") + (/Mobile|Android|iPhone/.test(ua) ? " (mobile)" : "");
+  const load = () =>
+    api<Session[]>("/api/profile/sessions/")
+      .then(setList)
+      .catch(() => {});
+  useEffect(() => {
+    void load();
+  }, []);
+  const revoke = async (id: string) => {
+    await api(`/api/profile/sessions/${id}/`, { method: "DELETE" });
+    void load();
+  };
+  const others = async () => {
+    await api("/api/profile/sessions/", { method: "DELETE" });
+    toast("Signed out everywhere else");
+    void load();
+  };
+  const label = (ua: string) =>
+    (/Firefox/.test(ua)
+      ? "Firefox"
+      : /Edg\//.test(ua)
+        ? "Edge"
+        : /Chrome/.test(ua)
+          ? "Chrome"
+          : /Safari/.test(ua)
+            ? "Safari"
+            : ua
+              ? ua.slice(0, 40)
+              : "Unknown browser") + (/Mobile|Android|iPhone/.test(ua) ? " (mobile)" : "");
   return (
     <>
       <h2>Active sessions</h2>
       <ul class="sessions">
         {list.map((s) => (
           <li key={s.id} class="row">
-            <span style="flex:1">{label(s.user_agent)}{s.current && <span class="badge ok">this browser</span>}<br /><small class="muted">{s.ip && `${s.ip} · `}last active {fmtDate(s.last_used)}</small></span>
+            <span style="flex:1">
+              {label(s.user_agent)}
+              {s.current && <span class="badge ok">this browser</span>}
+              <br />
+              <small class="muted">
+                {s.ip && `${s.ip} · `}last active {fmtDate(s.last_used)}
+              </small>
+            </span>
             {!s.current && <button onClick={() => revoke(s.id)}>Sign out</button>}
           </li>
         ))}
@@ -156,11 +348,21 @@ function Sessions() {
 }
 
 function AppearanceTab() {
-  const opts: [Theme, string][] = [["system", "System"], ["light", "Light"], ["dark", "Dark"]];
+  const opts: [Theme, string][] = [
+    ["system", "System"],
+    ["light", "Light"],
+    ["dark", "Dark"],
+  ];
   return (
     <div class="narrow">
       <h2>Theme</h2>
-      <div class="seg" role="group" aria-label="Theme">{opts.map(([k, l]) => <button key={k} aria-pressed={theme.value === k} onClick={() => setTheme(k, me.value?.settings)}>{l}</button>)}</div>
+      <div class="seg" role="group" aria-label="Theme">
+        {opts.map(([k, l]) => (
+          <button key={k} aria-pressed={theme.value === k} onClick={() => setTheme(k, me.value?.settings)}>
+            {l}
+          </button>
+        ))}
+      </div>
       <p class="muted">“System” follows your device. The choice is remembered for your account.</p>
     </div>
   );
@@ -168,13 +370,23 @@ function AppearanceTab() {
 
 function ApiTab() {
   const [tok, setTok] = useState("");
-  const gen = async () => { if (confirm("This invalidates your existing API tokens (e.g. in phone apps). Continue?")) setTok(await api<string>("/api/profile/generate_auth_token/", { method: "POST" })); };
+  const gen = async () => {
+    if (confirm("This invalidates your existing API tokens (e.g. in phone apps). Continue?"))
+      setTok(await api<string>("/api/profile/generate_auth_token/", { method: "POST" }));
+  };
   return (
     <div class="narrow">
       <h2>API token</h2>
-      <p class="muted">Use this token in mobile apps and scripts (<code>Authorization: Token …</code>). With two-factor authentication on, apps can sign in with their code via <code>/api/token/</code>.</p>
+      <p class="muted">
+        Use this token in mobile apps and scripts (<code>Authorization: Token …</code>). With two-factor authentication
+        on, apps can sign in with their code via <code>/api/token/</code>.
+      </p>
       <button onClick={gen}>Generate new token</button>
-      {tok && <p><input readOnly value={tok} aria-label="API token" onFocus={(e) => (e.target as HTMLInputElement).select()} /></p>}
+      {tok && (
+        <p>
+          <input readOnly value={tok} aria-label="API token" onFocus={(e) => (e.target as HTMLInputElement).select()} />
+        </p>
+      )}
     </div>
   );
 }

@@ -1,6 +1,12 @@
 // Saved views store filters as paperless-ngx "filter rules" so other clients can read them.
 // rule types: 3 correspondent is, 4 document type is, 5 is in inbox, 6 has tag, 20 full-text query.
-export interface Filters { query: string; tag: string; correspondent: string; type: string; inbox: string }
+export interface Filters {
+  query: string;
+  tag: string;
+  correspondent: string;
+  type: string;
+  inbox: string;
+}
 export type Rule = { rule_type: number; value: string | null };
 
 export function toRules(f: Filters): Rule[] {
