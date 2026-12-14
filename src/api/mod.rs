@@ -395,3 +395,406 @@ pub fn router(st: AppState) -> Router {
     r.layer(middleware::from_fn_with_state(st.clone(), version_layer))
         .with_state(st)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, state::AppState};
+    use axum::{
+        body::Body,
+        http::{HeaderMap, Request},
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    async fn app() -> (Router, AppState, tempfile_dir::Dir) {
+        let dir = tempfile_dir::Dir::new();
+        // SAFETY-free config: build it by hand instead of touching process-wide env vars
+        let mut cfg = Config::from_env().unwrap();
+        cfg.data_dir = dir.path().join("data");
+        cfg.media_root = dir.path().join("media");
+        cfg.consumption_dir = dir.path().join("consume");
+        for d in [
+            cfg.originals_dir(),
+            cfg.archive_dir(),
+            cfg.thumbs_dir(),
+            cfg.data_dir.join("tmp"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let pool = crate::db::connect(&cfg.db_path()).await.unwrap();
+        crate::auth::create_user(&pool, "admin", "pw", true)
+            .await
+            .unwrap();
+        let st = AppState {
+            pool,
+            cfg: Arc::new(cfg),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        };
+        (router(st.clone()), st, dir)
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+        accept: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut b = Request::builder().method(method).uri(uri);
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Token {t}"));
+        }
+        if let Some(a) = accept {
+            b = b.header("accept", a);
+        }
+        let req = match body {
+            Some(j) => b
+                .header("content-type", "application/json")
+                .body(Body::from(j.to_string()))
+                .unwrap(),
+            None => b.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let (status, headers) = (resp.status(), resp.headers().clone());
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        (
+            status,
+            headers,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn login(app: &Router) -> String {
+        let (s, _, j) = call(
+            app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(json!({"username": "admin", "password": "pw"})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        j["token"].as_str().unwrap().to_string()
+    }
+
+    /// Minimal temp dir (no extra dev-dependency).
+    mod tempfile_dir {
+        pub struct Dir(std::path::PathBuf);
+        impl Dir {
+            pub fn new() -> Self {
+                let p = std::env::temp_dir().join(format!("wp-test-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&p).unwrap();
+                Dir(p)
+            }
+            pub fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_versions_and_errors() {
+        let (app, _st, _d) = app().await;
+        assert_eq!(
+            call(&app, "GET", "/api/tags/", None, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (s, _, j) = call(
+            &app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(json!({"username": "admin", "password": "bad"})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(j["non_field_errors"].is_array());
+        let t = login(&app).await;
+        let (_, h, _) = call(&app, "GET", "/api/status/", Some(&t), None, None).await;
+        assert_eq!(h["x-api-version"], "10");
+        let (_, h, _) = call(
+            &app,
+            "GET",
+            "/api/status/",
+            Some(&t),
+            None,
+            Some("application/json; version=9"),
+        )
+        .await;
+        assert_eq!(h["x-api-version"], "9");
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/status/",
+                Some(&t),
+                None,
+                Some("application/json; version=99")
+            )
+            .await
+            .0,
+            StatusCode::NOT_ACCEPTABLE
+        );
+    }
+
+    #[tokio::test]
+    async fn tags_crud_pagination_and_validation() {
+        let (app, _st, _d) = app().await;
+        let t = login(&app).await;
+        let (s, _, j) = call(&app, "POST", "/api/tags/", Some(&t), Some(json!({})), None).await;
+        assert_eq!(
+            (s, j["name"][0].as_str()),
+            (StatusCode::BAD_REQUEST, Some("This field is required."))
+        );
+        for n in ["alpha", "beta", "gamma"] {
+            assert_eq!(
+                call(
+                    &app,
+                    "POST",
+                    "/api/tags/",
+                    Some(&t),
+                    Some(json!({"name": n, "color": "#102030"})),
+                    None
+                )
+                .await
+                .0,
+                StatusCode::CREATED
+            );
+        }
+        let (s, _, dup) = call(
+            &app,
+            "POST",
+            "/api/tags/",
+            Some(&t),
+            Some(json!({"name": "ALPHA"})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(dup["non_field_errors"].is_array());
+        let (_, _, p1) = call(
+            &app,
+            "GET",
+            "/api/tags/?page_size=2&ordering=-name",
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(p1["count"], 3);
+        assert_eq!(p1["results"][0]["name"], "gamma");
+        assert!(p1["next"].as_str().unwrap().contains("page=2"));
+        assert_eq!(p1["results"][0]["text_color"], "#ffffff");
+        let (s, _, _) = call(&app, "GET", "/api/tags/?page=9", Some(&t), None, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (_, _, f) = call(
+            &app,
+            "GET",
+            "/api/tags/?name__istartswith=be",
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(f["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn documents_filters_search_and_permissions() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let now = "2026-01-01T00:00:00+00:00";
+        for (id, title, content, date) in [
+            (1, "Invoice March", "three widgets ordered", "2024-03-15"),
+            (2, "Contract", "lease agreement for office", "2023-01-02"),
+        ] {
+            sqlx::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename, owner_id) VALUES (?,?,?,?,?,?,?,?,?,1)")
+                .bind(id).bind(title).bind(content).bind("application/pdf").bind(format!("c{id}")).bind(date).bind(now).bind(now).bind(format!("{id:07}.pdf"))
+                .execute(&st.pool).await.unwrap();
+            crate::search::reindex_document(&st.pool, id).await.unwrap();
+        }
+        let (_, _, all) = call(
+            &app,
+            "GET",
+            "/api/documents/?ordering=created",
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(all["results"][0]["id"], 2);
+        assert_eq!(all["results"][0]["created"], "2023-01-02");
+        let (_, _, v) = call(
+            &app,
+            "GET",
+            "/api/documents/?ordering=created",
+            Some(&t),
+            None,
+            Some("application/json; version=8"),
+        )
+        .await;
+        assert_eq!(v["results"][0]["created"], "2023-01-02T00:00:00Z");
+        let (_, _, q) = call(
+            &app,
+            "GET",
+            "/api/documents/?query=widget*&fields=id",
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            (q["count"].as_i64(), q["results"][0]["id"].as_i64()),
+            (Some(1), Some(1))
+        );
+        let (_, _, d) = call(
+            &app,
+            "GET",
+            "/api/documents/?created__date__gt=2024-01-01&fields=id",
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(d["count"], 1);
+        let (_, _, tc) = call(
+            &app,
+            "GET",
+            "/api/documents/?title_content=lease&fields=id",
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(tc["results"][0]["id"], 2);
+        // a second user only sees documents shared with them
+        crate::auth::create_user(&st.pool, "bob", "pw2", false)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET permissions = '[\"view_document\"]' WHERE username = 'bob'")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        let (_, _, bt) = call(
+            &app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(json!({"username": "bob", "password": "pw2"})),
+            None,
+        )
+        .await;
+        let bob = bt["token"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/documents/?fields=id",
+                Some(&bob),
+                None,
+                None
+            )
+            .await
+            .2["count"],
+            0
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/documents/1/", Some(&bob), None, None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, _, _) = call(&app, "POST", "/api/documents/bulk_edit/", Some(&t), Some(json!({"documents": [1], "method": "set_permissions", "parameters": {"set_permissions": {"view": {"users": [2], "groups": []}, "change": {"users": [], "groups": []}}}})), None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            call(&app, "GET", "/api/documents/1/", Some(&bob), None, None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                "/api/documents/1/",
+                Some(&bob),
+                Some(json!({"title": "x"})),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn tasks_have_v9_and_v10_shapes_and_bulk_returns_task_id() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        crate::ingest::record_done_task(
+            &st,
+            "consume_file",
+            Some(1),
+            "api_upload",
+            json!({"document_id": 5}),
+            Some(5),
+        )
+        .await
+        .unwrap();
+        let (_, _, v10) = call(&app, "GET", "/api/tasks/", Some(&t), None, None).await;
+        assert_eq!(v10["results"][0]["task_type"], "consume_file");
+        assert_eq!(v10["results"][0]["status"], "success");
+        let (_, _, v9) = call(
+            &app,
+            "GET",
+            "/api/tasks/",
+            Some(&t),
+            None,
+            Some("application/json; version=9"),
+        )
+        .await;
+        assert_eq!(v9[0]["task_name"], "consume_file");
+        assert_eq!(v9[0]["status"], "SUCCESS");
+        let (s, _, b) = call(
+            &app,
+            "POST",
+            "/api/documents/bulk_edit/",
+            Some(&t),
+            Some(json!({"documents": [], "method": "add_tag", "parameters": {"tag": 1}})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(b["task_id"].is_string());
+    }
+
+    #[tokio::test]
+    async fn stubs_accept_writes() {
+        let (app, _st, _d) = app().await;
+        let t = login(&app).await;
+        let (s, _, w) = call(
+            &app,
+            "POST",
+            "/api/workflows/",
+            Some(&t),
+            Some(json!({"name": "wf", "order": 1})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (_, _, l) = call(&app, "GET", "/api/workflows/", Some(&t), None, None).await;
+        assert_eq!(l["results"][0]["name"], "wf");
+        assert_eq!(l["results"][0]["id"], w["id"]);
+    }
+}

@@ -215,3 +215,26 @@ async fn shutdown_signal() {
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
     tracing::info!("shutting down");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_paths_get_a_trailing_slash() {
+        let r = |u: &str| {
+            rewrite_slash(
+                Request::builder()
+                    .uri(u)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .uri()
+            .to_string()
+        };
+        assert_eq!(r("/api/tags"), "/api/tags/");
+        assert_eq!(r("/api/documents?page=2&x=1"), "/api/documents/?page=2&x=1");
+        assert_eq!(r("/api/tags/"), "/api/tags/");
+        assert_eq!(r("/assets/app.js"), "/assets/app.js");
+    }
+}
