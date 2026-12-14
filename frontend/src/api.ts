@@ -1,0 +1,71 @@
+import { signal } from "@preact/signals";
+
+export const token = signal<string | null>(localStorage.getItem("wp_token"));
+
+export function setToken(t: string | null) {
+  token.value = t;
+  if (t) localStorage.setItem("wp_token", t);
+  else localStorage.removeItem("wp_token");
+}
+
+export interface Page<T> { count: number; next: string | null; previous: string | null; all: number[]; results: T[] }
+export interface Note { id: number; note: string; created: string; user: { username: string } | null }
+export interface Doc {
+  id: number; title: string; content: string; correspondent: number | null; document_type: number | null; storage_path: number | null;
+  tags: number[]; created: string; created_date: string; added: string; modified: string; archive_serial_number: number | null;
+  original_file_name: string | null; mime_type: string; page_count: number | null; notes: Note[]; owner: number | null;
+  user_can_change: boolean; custom_fields: { field: number; value: unknown }[];
+  __search_hit__?: { highlights: string; score: number };
+}
+export interface Entity { id: number; name: string; slug: string; document_count: number; match: string; matching_algorithm: number; is_insensitive: boolean; color?: string; is_inbox_tag?: boolean; path?: string }
+export interface Task { id: number; task_id: string; task_file_name: string | null; status: string; result: string | null; date_created: string; related_document: string | null; acknowledged: boolean }
+export interface User { id: number; username: string; first_name: string; last_name: string; email: string; is_superuser: boolean; is_staff: boolean; is_active: boolean }
+
+export class ApiError extends Error {
+  constructor(public status: number, public body: unknown) {
+    super(typeof body === "object" && body && "detail" in body ? String((body as { detail: unknown }).detail) : `HTTP ${status}`);
+  }
+}
+
+export async function api<T = unknown>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (token.value) headers.set("Authorization", `Token ${token.value}`);
+  headers.set("Accept", "application/json; version=9");
+  let body = init.body;
+  if (init.json !== undefined) { headers.set("Content-Type", "application/json"); body = JSON.stringify(init.json); }
+  const res = await fetch(path, { ...init, headers, body });
+  if (res.status === 401 && token.value && !path.startsWith("/api/token")) setToken(null);
+  if (res.status === 204) return undefined as T;
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new ApiError(res.status, data);
+  return data as T;
+}
+
+export const qs = (o: Record<string, string | number | boolean | undefined | null>) =>
+  Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`).join("&");
+
+export async function login(username: string, password: string) {
+  const r = await api<{ token: string }>("/api/token/", { method: "POST", json: { username, password } });
+  setToken(r.token);
+}
+
+/** Authenticated fetch -> object URL, for previews/thumbnails (the API requires the token header). */
+const blobCache = new Map<string, Promise<string>>();
+export function blobUrl(path: string): Promise<string> {
+  let p = blobCache.get(path);
+  if (!p) {
+    p = fetch(path, { headers: { Authorization: `Token ${token.value}` } }).then(async (r) => {
+      if (!r.ok) throw new ApiError(r.status, null);
+      return URL.createObjectURL(await r.blob());
+    });
+    blobCache.set(path, p);
+    if (blobCache.size > 300) blobCache.delete(blobCache.keys().next().value as string);
+  }
+  return p;
+}
+
+export async function download(path: string, name: string) {
+  const url = await blobUrl(path);
+  const a = document.createElement("a");
+  a.href = url; a.download = name; a.click();
+}

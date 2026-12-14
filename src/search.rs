@@ -1,0 +1,134 @@
+//! Full-text index on SQLite FTS5. The index row shares the document id as rowid and is
+//! updated by the same code paths that change the document.
+use sqlx::{Row, SqlitePool};
+
+pub async fn reindex_document(pool: &SqlitePool, id: i64) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    reindex_tx(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn reindex_tx(tx: &mut sqlx::SqliteConnection, id: i64) -> anyhow::Result<()> {
+    crate::sql::query("DELETE FROM documents_fts WHERE rowid = ?").bind(id).execute(&mut *tx).await?;
+    let Some(r) = crate::sql::query(
+        "SELECT d.title, d.content, c.name AS corr, t.name AS dtype FROM documents d
+         LEFT JOIN correspondents c ON c.id = d.correspondent_id
+         LEFT JOIN document_types t ON t.id = d.document_type_id
+         WHERE d.id = ? AND d.deleted_at IS NULL").bind(id).fetch_optional(&mut *tx).await? else { return Ok(()) };
+    let tags: Vec<String> = crate::sql::scalar("SELECT t.name FROM document_tags dt JOIN tags t ON t.id = dt.tag_id WHERE dt.document_id = ?")
+        .bind(id).fetch_all(&mut *tx).await?;
+    let notes: Vec<String> = crate::sql::scalar("SELECT note FROM notes WHERE document_id = ?").bind(id).fetch_all(&mut *tx).await?;
+    let cfs: Vec<String> = crate::sql::scalar("SELECT coalesce(value,'') FROM custom_field_instances WHERE document_id = ?").bind(id).fetch_all(&mut *tx).await?;
+    crate::sql::query("INSERT INTO documents_fts (rowid, title, content, correspondent, document_type, tags, notes, custom_fields) VALUES (?,?,?,?,?,?,?,?)")
+        .bind(id)
+        .bind(r.get::<String, _>("title"))
+        .bind(r.get::<String, _>("content"))
+        .bind(r.get::<Option<String>, _>("corr").unwrap_or_default())
+        .bind(r.get::<Option<String>, _>("dtype").unwrap_or_default())
+        .bind(tags.join(" "))
+        .bind(notes.join(" "))
+        .bind(cfs.join(" "))
+        .execute(&mut *tx).await?;
+    Ok(())
+}
+
+/// After an entity (tag/correspondent/type) was renamed, refresh dependent documents.
+pub async fn reindex_all_for_entity(pool: &SqlitePool, table: &str, id: i64) -> anyhow::Result<()> {
+    let ids: Vec<i64> = match table {
+        "tags" => crate::sql::scalar("SELECT document_id FROM document_tags WHERE tag_id = ?").bind(id).fetch_all(pool).await?,
+        "correspondents" => crate::sql::scalar("SELECT id FROM documents WHERE correspondent_id = ?").bind(id).fetch_all(pool).await?,
+        "document_types" => crate::sql::scalar("SELECT id FROM documents WHERE document_type_id = ?").bind(id).fetch_all(pool).await?,
+        _ => return Ok(()),
+    };
+    for d in ids { reindex_document(pool, d).await?; }
+    Ok(())
+}
+
+pub async fn rebuild_all(pool: &SqlitePool) -> anyhow::Result<usize> {
+    crate::sql::query("DELETE FROM documents_fts").execute(pool).await?;
+    let ids: Vec<i64> = crate::sql::scalar("SELECT id FROM documents WHERE deleted_at IS NULL").fetch_all(pool).await?;
+    for id in &ids { reindex_document(pool, *id).await?; }
+    Ok(ids.len())
+}
+
+fn quote(term: &str) -> String { format!("\"{}\"", term.replace('"', "\"\"")) }
+
+/// Translate a user query (phrases, AND/OR/NOT, `prefix*`, `field:term`) into an FTS5 MATCH expression.
+/// Every term is quoted, so user input can never inject FTS syntax.
+pub fn to_fts_query(q: &str) -> Option<String> {
+    let mut parts: Vec<String> = vec![];
+    let chars: Vec<char> = q.chars().collect();
+    let mut i = 0;
+    let mut pending_op: Option<&str> = None;
+    while i < chars.len() {
+        if chars[i].is_whitespace() { i += 1; continue; }
+        let mut field: Option<&str> = None;
+        // field prefix
+        let start = i;
+        let mut j = i;
+        while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') { j += 1; }
+        if j < chars.len() && chars[j] == ':' && j > start {
+            let name: String = chars[start..j].iter().collect();
+            field = match name.to_lowercase().as_str() {
+                "title" => Some("title"), "content" => Some("content"), "correspondent" => Some("correspondent"),
+                "type" | "document_type" => Some("document_type"), "tag" | "tags" => Some("tags"),
+                "note" | "notes" => Some("notes"), "custom_fields" => Some("custom_fields"), _ => None,
+            };
+            if field.is_some() { i = j + 1; }
+        }
+        let (term, phrase) = if i < chars.len() && chars[i] == '"' {
+            let mut k = i + 1;
+            while k < chars.len() && chars[k] != '"' { k += 1; }
+            let t: String = chars[i + 1..k.min(chars.len())].iter().collect();
+            i = (k + 1).min(chars.len());
+            (t, true)
+        } else {
+            let mut k = i;
+            while k < chars.len() && !chars[k].is_whitespace() { k += 1; }
+            let t: String = chars[i..k].iter().collect();
+            i = k;
+            (t, false)
+        };
+        if !phrase {
+            match term.as_str() {
+                "AND" => { pending_op = Some("AND"); continue; }
+                "OR" => { pending_op = Some("OR"); continue; }
+                "NOT" => { pending_op = Some("NOT"); continue; }
+                _ => {}
+            }
+        }
+        let (core, prefix) = if !phrase && term.ends_with('*') { (term.trim_end_matches('*').to_string(), true) } else { (term, false) };
+        let core: String = core.chars().filter(|c| *c != '(' && *c != ')').collect();
+        if core.trim().is_empty() { continue; }
+        let mut expr = quote(core.trim());
+        if prefix { expr.push('*'); }
+        if let Some(f) = field { expr = format!("{f} : {expr}"); }
+        match pending_op.take() {
+            Some("NOT") if !parts.is_empty() => { parts.push(format!("NOT {expr}")); }
+            Some("OR") if !parts.is_empty() => { parts.push(format!("OR {expr}")); }
+            _ => { if !parts.is_empty() { parts.push(format!("AND {expr}")); } else { parts.push(expr); } }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+pub async fn autocomplete(pool: &SqlitePool, term: &str, limit: i64) -> anyhow::Result<Vec<String>> {
+    let t: String = term.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect();
+    if t.is_empty() { return Ok(vec![]); }
+    Ok(crate::sql::scalar("SELECT term FROM documents_vocab WHERE term LIKE ? AND length(term) > 2 ORDER BY doc DESC, term LIMIT ?")
+        .bind(format!("{t}%")).bind(limit.clamp(1, 100)).fetch_all(pool).await?)
+}
+
+/// Key terms of a document for "more like this" (most frequent non-trivial words).
+pub async fn more_like_terms(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<String>> {
+    let Some(content) = crate::sql::scalar::<String>("SELECT title || ' ' || content FROM documents WHERE id = ?").bind(id).fetch_optional(pool).await? else { return Ok(None) };
+    let mut freq: std::collections::HashMap<String, usize> = Default::default();
+    for w in content.split(|c: char| !c.is_alphanumeric()).map(|w| w.to_lowercase()).filter(|w| w.chars().count() > 4) {
+        *freq.entry(w).or_default() += 1;
+    }
+    let mut v: Vec<_> = freq.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let terms: Vec<String> = v.into_iter().take(12).map(|(w, _)| quote(&w)).collect();
+    Ok((!terms.is_empty()).then(|| terms.join(" OR ")))
+}

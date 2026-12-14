@@ -1,0 +1,164 @@
+//! Media-file layout, filename templating and safe renames.
+use crate::state::AppState;
+use anyhow::Result;
+use sqlx::Row;
+use std::path::{Path, PathBuf};
+
+fn sanitize(s: &str) -> String {
+    let t: String = s.chars().map(|c| if c == '/' || c == '\\' || c.is_control() || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { '_' } else { c }).collect();
+    let t = t.trim().trim_matches('.').to_string();
+    if t.is_empty() { "_".into() } else { t }
+}
+
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/// Render a `{var}` / `{{ var }}` template. Returns None if the template yields nothing usable.
+pub fn render_template(tpl: &str, vars: &std::collections::HashMap<&str, String>) -> String {
+    let mut out = String::new();
+    let b: Vec<char> = tpl.chars().collect();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == '{' {
+            let double = i + 1 < b.len() && b[i + 1] == '{';
+            let (open, close) = if double { (2, "}}") } else { (1, "}") };
+            let rest: String = b[i + open..].iter().collect();
+            if let Some(end) = rest.find(close) {
+                let name = rest[..end].trim();
+                let name = name.split('|').next().unwrap_or("").trim();
+                let name = name.strip_prefix("document.").unwrap_or(name);
+                out.push_str(&vars.get(name).map(|v| sanitize(v)).unwrap_or_default());
+                i += open + rest[..end].chars().count() + close.len();
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+pub async fn template_vars(st: &AppState, id: i64) -> Result<Option<std::collections::HashMap<&'static str, String>>> {
+    let Some(r) = crate::sql::query("SELECT d.title, d.created, d.added, d.archive_serial_number AS asn, c.name AS corr, t.name AS dtype, u.username AS owner FROM documents d LEFT JOIN correspondents c ON c.id = d.correspondent_id LEFT JOIN document_types t ON t.id = d.document_type_id LEFT JOIN users u ON u.id = d.owner_id WHERE d.id = ?").bind(id).fetch_optional(&st.pool).await? else { return Ok(None) };
+    let tags: Vec<String> = crate::sql::scalar("SELECT t.name FROM document_tags dt JOIN tags t ON t.id = dt.tag_id WHERE dt.document_id = ? ORDER BY t.name").bind(id).fetch_all(&st.pool).await?;
+    let mut v = std::collections::HashMap::new();
+    let created: String = r.get("created");
+    let added: String = r.get("added");
+    for (p, d) in [("created", &created), ("added", &added)] {
+        let d10: String = d.chars().take(10).collect();
+        let nd = chrono::NaiveDate::parse_from_str(&d10, "%Y-%m-%d").unwrap_or_default();
+        use chrono::Datelike;
+        v.insert(p, d10.clone());
+        let (y, m, dd) = (nd.year(), nd.month(), nd.day());
+        let k = |s: &str| -> &'static str { Box::leak(format!("{p}_{s}").into_boxed_str()) };
+        v.insert(k("year"), y.to_string());
+        v.insert(k("year_short"), format!("{:02}", y % 100));
+        v.insert(k("month"), format!("{m:02}"));
+        v.insert(k("month_name"), MONTHS[(m - 1) as usize].to_string());
+        v.insert(k("month_name_short"), MONTHS[(m - 1) as usize][..3].to_string());
+        v.insert(k("day"), format!("{dd:02}"));
+    }
+    v.insert("title", r.get("title"));
+    v.insert("correspondent", r.get::<Option<String>, _>("corr").unwrap_or_else(|| "-none-".into()));
+    v.insert("document_type", r.get::<Option<String>, _>("dtype").unwrap_or_else(|| "-none-".into()));
+    v.insert("tag_list", tags.join(","));
+    v.insert("owner_username", r.get::<Option<String>, _>("owner").unwrap_or_else(|| "-none-".into()));
+    v.insert("asn", r.get::<Option<i64>, _>("asn").map(|a| format!("{a:07}")).unwrap_or_else(|| "-none-".into()));
+    Ok(Some(v))
+}
+
+fn ext_of(name: &str) -> String { Path::new(name).extension().and_then(|e| e.to_str()).map(|e| format!(".{e}")).unwrap_or_default() }
+
+/// Desired relative name (without collision handling) for a document, or None when naming is by id.
+async fn desired(st: &AppState, id: i64, ext: &str) -> Result<Option<String>> {
+    let tpl: Option<String> = crate::sql::scalar("SELECT s.path FROM documents d JOIN storage_paths s ON s.id = d.storage_path_id WHERE d.id = ?").bind(id).fetch_optional(&st.pool).await?
+        .filter(|p: &String| !p.is_empty()).or_else(|| st.cfg.filename_format.clone());
+    let Some(tpl) = tpl else { return Ok(None) };
+    let Some(vars) = template_vars(st, id).await? else { return Ok(None) };
+    let rendered = render_template(&tpl, &vars);
+    let parts: Vec<String> = rendered.split('/').filter(|p| !p.is_empty() && *p != "." && *p != "..").map(sanitize).collect();
+    if parts.is_empty() { return Ok(None); }
+    Ok(Some(format!("{}{ext}", parts.join("/"))))
+}
+
+fn unique(dir: &Path, rel: &str, own: Option<&str>) -> String {
+    if Some(rel) == own || !dir.join(rel).exists() { return rel.to_string(); }
+    let (stem, ext) = match rel.rfind('.') { Some(i) if !rel[i..].contains('/') => (&rel[..i], &rel[i..]), _ => (rel, "") };
+    for n in 1..10000 {
+        let c = format!("{stem}_{n:02}{ext}");
+        if Some(c.as_str()) == own || !dir.join(&c).exists() { return c; }
+    }
+    rel.to_string()
+}
+
+fn move_file(from: &Path, to: &Path) -> Result<()> {
+    if let Some(p) = to.parent() { std::fs::create_dir_all(p)?; }
+    if std::fs::rename(from, to).is_err() { std::fs::copy(from, to)?; std::fs::remove_file(from)?; }
+    Ok(())
+}
+
+fn prune_empty_dirs(mut dir: PathBuf, root: &Path) {
+    while dir != root && dir.starts_with(root) {
+        if std::fs::remove_dir(&dir).is_err() { break; }
+        if !dir.pop() { break; }
+    }
+}
+
+/// Re-apply the filename template after metadata changed. Moves are rolled back if the DB update fails.
+pub async fn refresh_filename(st: &AppState, id: i64) -> Result<()> {
+    let Some(r) = crate::sql::query("SELECT filename, archive_filename FROM documents WHERE id = ?").bind(id).fetch_optional(&st.pool).await? else { return Ok(()) };
+    let cur: String = r.get("filename");
+    let cur_arch: Option<String> = r.get("archive_filename");
+    let (odir, adir) = (st.cfg.originals_dir(), st.cfg.archive_dir());
+    let Some(want) = desired(st, id, &ext_of(&cur)).await? else { return Ok(()) };
+    let new = unique(&odir, &want, Some(&cur));
+    let new_arch = match &cur_arch { Some(a) => { let w = desired(st, id, ".pdf").await?.unwrap_or_else(|| a.clone()); Some(unique(&adir, &w, Some(a))) } None => None };
+    if new == cur && new_arch == cur_arch { return Ok(()); }
+    let mut moved: Vec<(PathBuf, PathBuf)> = vec![];
+    let result: Result<()> = (|| {
+        if new != cur { move_file(&odir.join(&cur), &odir.join(&new))?; moved.push((odir.join(&new), odir.join(&cur))); }
+        if let (Some(a), Some(n)) = (&cur_arch, &new_arch) { if a != n { move_file(&adir.join(a), &adir.join(n))?; moved.push((adir.join(n), adir.join(a))); } }
+        Ok(())
+    })();
+    let db = match result {
+        Ok(()) => crate::sql::query("UPDATE documents SET filename = ?, archive_filename = ? WHERE id = ?").bind(&new).bind(&new_arch).bind(id).execute(&st.pool).await.map(|_| ()).map_err(anyhow::Error::from),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = db {
+        for (from, to) in moved.into_iter().rev() { let _ = move_file(&from, &to); }
+        return Err(e);
+    }
+    if let Some(p) = odir.join(&cur).parent() { prune_empty_dirs(p.to_path_buf(), &odir); }
+    if let Some(a) = &cur_arch { if let Some(p) = adir.join(a).parent() { prune_empty_dirs(p.to_path_buf(), &adir); } }
+    Ok(())
+}
+
+/// Choose the stored filename for a freshly ingested original.
+pub async fn initial_names(st: &AppState, id: i64, ext: &str, has_archive: bool) -> Result<(String, Option<String>)> {
+    let odir = st.cfg.originals_dir();
+    let orig = match desired(st, id, ext).await? { Some(w) => unique(&odir, &w, None), None => unique(&odir, &format!("{id:07}{ext}"), None) };
+    let arch = if has_archive {
+        let adir = st.cfg.archive_dir();
+        Some(match desired(st, id, ".pdf").await? { Some(w) => unique(&adir, &w, None), None => unique(&adir, &format!("{id:07}.pdf"), None) })
+    } else { None };
+    Ok((orig, arch))
+}
+
+pub async fn purge_document(st: &AppState, id: i64) -> Result<()> {
+    if let Some(r) = crate::sql::query("SELECT filename, archive_filename FROM documents WHERE id = ?").bind(id).fetch_optional(&st.pool).await? {
+        let f: String = r.get("filename");
+        let _ = std::fs::remove_file(st.cfg.originals_dir().join(&f));
+        if let Some(a) = r.get::<Option<String>, _>("archive_filename") { let _ = std::fs::remove_file(st.cfg.archive_dir().join(a)); }
+        let _ = std::fs::remove_file(st.cfg.thumbs_dir().join(format!("{id:07}.webp")));
+    }
+    crate::sql::query("DELETE FROM documents WHERE id = ?").bind(id).execute(&st.pool).await?;
+    crate::sql::query("DELETE FROM documents_fts WHERE rowid = ?").bind(id).execute(&st.pool).await?;
+    crate::sql::query("DELETE FROM object_perms WHERE object_type = 'document' AND object_id = ?").bind(id).execute(&st.pool).await?;
+    Ok(())
+}
+
+pub async fn purge_expired_trash(st: &AppState) -> Result<()> {
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(st.cfg.empty_trash_delay_days)).to_rfc3339();
+    let ids: Vec<i64> = crate::sql::scalar("SELECT id FROM documents WHERE deleted_at IS NOT NULL AND deleted_at < ?").bind(cutoff).fetch_all(&st.pool).await?;
+    for id in ids { purge_document(st, id).await?; }
+    Ok(())
+}

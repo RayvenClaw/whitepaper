@@ -1,0 +1,257 @@
+//! Tags, correspondents, document types, storage paths: one generic CRUD implementation.
+use super::util::*;
+use crate::{auth::AuthUser, error::{ApiError, ApiResult}, state::AppState};
+use axum::{extract::{Path, Query, State}, http::{HeaderMap, StatusCode, Uri}, Json};
+use serde_json::{json, Map, Value};
+use sqlx::Row;
+
+#[derive(Clone, Copy)]
+pub enum Ty { Text, Int, Bool }
+
+pub struct Entity {
+    pub table: &'static str,
+    pub kind: &'static str,     // permission/object type, e.g. "tag"
+    pub extra: &'static [(&'static str, Ty)],
+    pub doc_count_sql: &'static str, // uses {id}
+}
+
+pub const TAGS: Entity = Entity { table: "tags", kind: "tag", extra: &[("color", Ty::Text), ("is_inbox_tag", Ty::Bool)],
+    doc_count_sql: "(SELECT count(*) FROM document_tags dt JOIN documents d ON d.id = dt.document_id WHERE dt.tag_id = t.id AND d.deleted_at IS NULL)" };
+pub const CORRESPONDENTS: Entity = Entity { table: "correspondents", kind: "correspondent", extra: &[],
+    doc_count_sql: "(SELECT count(*) FROM documents d WHERE d.correspondent_id = t.id AND d.deleted_at IS NULL)" };
+pub const DOCUMENT_TYPES: Entity = Entity { table: "document_types", kind: "documenttype", extra: &[],
+    doc_count_sql: "(SELECT count(*) FROM documents d WHERE d.document_type_id = t.id AND d.deleted_at IS NULL)" };
+pub const STORAGE_PATHS: Entity = Entity { table: "storage_paths", kind: "storagepath", extra: &[("path", Ty::Text)],
+    doc_count_sql: "(SELECT count(*) FROM documents d WHERE d.storage_path_id = t.id AND d.deleted_at IS NULL)" };
+
+const MATCH: &[(&str, Ty)] = &[("match", Ty::Text), ("matching_algorithm", Ty::Int), ("is_insensitive", Ty::Bool)];
+
+impl Entity {
+    fn columns(&self) -> impl Iterator<Item = &(&'static str, Ty)> { self.extra.iter().chain(MATCH.iter()) }
+    fn perm(&self, action: &str) -> String { format!("{action}_{}", self.kind) }
+
+    async fn to_json(&self, st: &AppState, u: &AuthUser, r: &sqlx::sqlite::SqliteRow, full_perms: bool) -> ApiResult<Value> {
+        let id: i64 = r.get("id");
+        let name: String = r.get("name");
+        let owner: Option<i64> = r.get("owner_id");
+        let mut m = Map::new();
+        m.insert("id".into(), id.into());
+        m.insert("slug".into(), slugify(&name).into());
+        m.insert("name".into(), name.into());
+        for (c, ty) in self.columns() {
+            m.insert(c.to_string(), match ty { Ty::Text => row_str(r, c), Ty::Int => row_i(r, c), Ty::Bool => row_b(r, c) });
+        }
+        m.insert("document_count".into(), row_i(r, "document_count"));
+        if self.kind == "correspondent" { m.insert("last_correspondence".into(), row_str(r, "last_correspondence")); }
+        m.insert("owner".into(), owner.into());
+        let can_change = u.is_superuser || owner.is_none() || owner == Some(u.id)
+            || crate::sql::scalar::<i64>(&format!("SELECT count(*) FROM {} t WHERE t.id = ? AND {}", self.table, u.changeable(self.kind, "t")))
+                .bind(id).fetch_one(&st.pool).await? > 0;
+        m.insert("user_can_change".into(), can_change.into());
+        if full_perms { m.insert("permissions".into(), perms_json(&st.pool, self.kind, id).await?); }
+        Ok(Value::Object(m))
+    }
+
+    fn select(&self) -> String {
+        let extra = if self.kind == "correspondent" {
+            ", (SELECT max(d.created) FROM documents d WHERE d.correspondent_id = t.id AND d.deleted_at IS NULL) AS last_correspondence"
+        } else { "" };
+        format!("SELECT t.*, {} AS document_count{extra} FROM {} t", self.doc_count_sql, self.table)
+    }
+
+    fn filters(&self, u: &AuthUser, p: &Params) -> Qb {
+        let mut qb = Qb::default();
+        qb.push(u.visible(self.kind, "t"), vec![]);
+        for (k, v) in p {
+            if text_lookup(&mut qb, "t.name", "name", k, v) { continue; }
+            match k.as_str() {
+                "id" | "id__in" => { let ids: Vec<i64> = v.split(',').filter_map(|x| x.parse().ok()).collect(); qb.in_list("t.id", &ids, false) }
+                "id__none" => { let ids: Vec<i64> = v.split(',').filter_map(|x| x.parse().ok()).collect(); qb.in_list("t.id", &ids, true) }
+                "is_inbox_tag" if self.kind == "tag" => qb.push("t.is_inbox_tag = ?", vec![Bind::Int(matches!(v.as_str(), "true" | "1" | "True") as i64)]),
+                "owner__id" | "owner__id__in" => { let ids: Vec<i64> = v.split(',').filter_map(|x| x.parse().ok()).collect(); qb.in_list("t.owner_id", &ids, false) }
+                "owner__id__none" => { let ids: Vec<i64> = v.split(',').filter_map(|x| x.parse().ok()).collect(); qb.in_list("t.owner_id", &ids, true) }
+                "owner__isnull" => qb.push(format!("t.owner_id IS {}NULL", if v == "true" { "" } else { "NOT " }), vec![]),
+                "matching_algorithm" => qb.push("t.matching_algorithm = ?", vec![Bind::Int(v.parse().unwrap_or(-1))]),
+                "document_count__gt" => qb.push(format!("{} > ?", self.doc_count_sql), vec![Bind::Int(v.parse().unwrap_or(0))]),
+                "document_count__lt" => qb.push(format!("{} < ?", self.doc_count_sql), vec![Bind::Int(v.parse().unwrap_or(0))]),
+                _ => {}
+            }
+        }
+        qb
+    }
+
+    fn order(&self, p: &Params) -> String {
+        let spec = p.get1("ordering").unwrap_or("name");
+        let mut parts = vec![];
+        for f in spec.split(',').filter(|s| !s.is_empty()) {
+            let (desc, f) = f.strip_prefix('-').map(|x| (true, x)).unwrap_or((false, f));
+            let col = match f {
+                "name" => "t.name COLLATE NOCASE".to_string(),
+                "id" | "match" | "matching_algorithm" | "is_insensitive" | "color" | "path" | "is_inbox_tag" => format!("t.{f}"),
+                "document_count" => "document_count".to_string(),
+                "owner" => "t.owner_id".to_string(),
+                "last_correspondence" if self.kind == "correspondent" => "last_correspondence".to_string(),
+                _ => continue,
+            };
+            parts.push(format!("{col} {}", if desc { "DESC" } else { "ASC" }));
+        }
+        if parts.is_empty() { "t.name COLLATE NOCASE ASC".into() } else { parts.join(", ") }
+    }
+
+    pub async fn list(&self, st: &AppState, u: &AuthUser, headers: &HeaderMap, uri: &Uri, p: &Params) -> ApiResult<Value> {
+        u.require(&self.perm("view"))?;
+        let qb = self.filters(u, p);
+        let pg = page_params(p);
+        let w = qb.where_sql();
+        let count: i64 = bind_scalar(crate::sql::scalar(&format!("SELECT count(*) FROM {} t{w}", self.table)), &qb.binds).fetch_one(&st.pool).await?;
+        let all: Vec<i64> = bind_scalar(crate::sql::scalar(&format!("SELECT t.id FROM {} t{w} ORDER BY {}", self.table, self.order(p))), &qb.binds).fetch_all(&st.pool).await?;
+        let sql = format!("{}{w} ORDER BY {} LIMIT {} OFFSET {}", self.select(), self.order(p), pg.size, (pg.page - 1) * pg.size);
+        let rows = bind_all(crate::sql::query(&sql), &qb.binds).fetch_all(&st.pool).await?;
+        let full = p.flag("full_perms");
+        let mut out = vec![];
+        for r in &rows { out.push(self.to_json(st, u, r, full).await?); }
+        envelope(headers, uri, &pg, count, all, out)
+    }
+
+    pub async fn get(&self, st: &AppState, u: &AuthUser, id: i64, full: bool) -> ApiResult<Value> {
+        u.require(&self.perm("view"))?;
+        let sql = format!("{} WHERE t.id = ? AND {}", self.select(), u.visible(self.kind, "t"));
+        let r = crate::sql::query(&sql).bind(id).fetch_optional(&st.pool).await?.ok_or_else(ApiError::not_found)?;
+        self.to_json(st, u, &r, full).await
+    }
+
+    fn parse_body(&self, body: &Value, partial: bool) -> ApiResult<Vec<(&'static str, Bind)>> {
+        let o = obj(body)?;
+        let mut out = vec![];
+        if let Some(n) = o.get("name") {
+            let n = n.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ApiError::field("name", "This field may not be blank."))?;
+            out.push(("name", Bind::Text(n.to_string())));
+        } else if !partial {
+            return Err(ApiError::field("name", "This field is required."));
+        }
+        for (c, ty) in self.columns() {
+            let Some(v) = o.get(*c) else { continue };
+            let b = match ty {
+                Ty::Text => Bind::Text(if v.is_null() { String::new() } else { v.as_str().ok_or_else(|| ApiError::field(c, "Not a valid string."))?.to_string() }),
+                Ty::Int => Bind::Int(v.as_i64().ok_or_else(|| ApiError::field(c, "A valid integer is required."))?),
+                Ty::Bool => Bind::Int(v.as_bool().ok_or_else(|| ApiError::field(c, "Must be a valid boolean."))? as i64),
+            };
+            if *c == "matching_algorithm" {
+                if let Bind::Int(i) = b { if !(0..=6).contains(&i) { return Err(ApiError::field(c, &format!("\"{i}\" is not a valid choice."))); } }
+            }
+            if *c == "match" && o.get("matching_algorithm").and_then(|x| x.as_i64()) == Some(4) {
+                if let Bind::Text(re) = &b { if regex_lite_invalid(re) { return Err(ApiError::field("match", "Invalid regular expression.")); } }
+            }
+            out.push((c, b));
+        }
+        Ok(out)
+    }
+
+    async fn check_unique(&self, st: &AppState, name: &str, owner: Option<i64>, except: Option<i64>) -> ApiResult<()> {
+        let n: i64 = crate::sql::scalar(&format!("SELECT count(*) FROM {} WHERE name = ? COLLATE NOCASE AND owner_id IS ? AND id IS NOT ?", self.table))
+            .bind(name).bind(owner).bind(except).fetch_one(&st.pool).await?;
+        if n > 0 { return Err(ApiError::Fields(json!({"non_field_errors": ["Object violates owner / name unique constraint"]}))); }
+        Ok(())
+    }
+
+    pub async fn create(&self, st: &AppState, u: &AuthUser, body: Value) -> ApiResult<(StatusCode, Value)> {
+        u.require(&self.perm("add"))?;
+        let cols = self.parse_body(&body, false)?;
+        let owner = match body.get("owner") { Some(Value::Null) => None, Some(v) => v.as_i64(), None => Some(u.id) };
+        let name = body["name"].as_str().unwrap_or("").trim().to_string();
+        self.check_unique(st, &name, owner, None).await?;
+        let mut names: Vec<&str> = cols.iter().map(|(c, _)| *c).collect();
+        names.push("owner_id");
+        let mut binds: Vec<Bind> = cols.into_iter().map(|(_, b)| b).collect();
+        binds.push(owner.map(Bind::Int).unwrap_or(Bind::Text(String::new())));
+        // NULL owner requires a real NULL bind
+        let sql = format!("INSERT INTO {} ({}) VALUES ({})", self.table, names.iter().map(|n| if *n == "match" { "\"match\"".to_string() } else { n.to_string() }).collect::<Vec<_>>().join(","), vec!["?"; names.len()].join(","));
+        let mut q = crate::sql::query(&sql);
+        let last = binds.len() - 1;
+        for (i, b) in binds.iter().enumerate() {
+            q = if i == last && owner.is_none() { q.bind(None::<i64>) } else { match b { Bind::Text(s) => q.bind(s.as_str()), Bind::Int(n) => q.bind(*n), Bind::Real(f) => q.bind(*f) } };
+        }
+        let id = q.execute(&st.pool).await?.last_insert_rowid();
+        if let Some(sp) = body.get("set_permissions") { set_perms(&st.pool, self.kind, id, sp).await?; }
+        Ok((StatusCode::CREATED, self.get(st, u, id, false).await?))
+    }
+
+    pub async fn update(&self, st: &AppState, u: &AuthUser, id: i64, body: Value, partial: bool) -> ApiResult<Value> {
+        u.require(&self.perm("change"))?;
+        let can: i64 = crate::sql::scalar(&format!("SELECT count(*) FROM {} t WHERE t.id = ? AND {}", self.table, u.changeable(self.kind, "t")))
+            .bind(id).fetch_one(&st.pool).await?;
+        let exists: i64 = crate::sql::scalar(&format!("SELECT count(*) FROM {} t WHERE t.id = ? AND {}", self.table, u.visible(self.kind, "t")))
+            .bind(id).fetch_one(&st.pool).await?;
+        if exists == 0 { return Err(ApiError::not_found()); }
+        if can == 0 { return Err(ApiError::forbidden()); }
+        let cols = self.parse_body(&body, partial)?;
+        let cur_owner: Option<i64> = crate::sql::scalar(&format!("SELECT owner_id FROM {} WHERE id = ?", self.table)).bind(id).fetch_one(&st.pool).await?;
+        let owner = match body.get("owner") { Some(Value::Null) => None, Some(v) => v.as_i64(), None => cur_owner };
+        if let Some(n) = body.get("name").and_then(|n| n.as_str()) { self.check_unique(st, n.trim(), owner, Some(id)).await?; }
+        if !cols.is_empty() {
+            let sets = cols.iter().map(|(c, _)| if *c == "match" { "\"match\" = ?".to_string() } else { format!("{c} = ?") }).collect::<Vec<_>>().join(", ");
+            let binds: Vec<Bind> = cols.into_iter().map(|(_, b)| b).collect();
+            let sql = format!("UPDATE {} SET {sets} WHERE id = ?", self.table);
+            bind_all(crate::sql::query(&sql), &binds).bind(id).execute(&st.pool).await?;
+        }
+        if body.get("owner").is_some() {
+            crate::sql::query(&format!("UPDATE {} SET owner_id = ? WHERE id = ?", self.table)).bind(owner).bind(id).execute(&st.pool).await?;
+        }
+        if let Some(sp) = body.get("set_permissions") { set_perms(&st.pool, self.kind, id, sp).await?; }
+        crate::search::reindex_all_for_entity(&st.pool, self.table, id).await.ok();
+        self.get(st, u, id, false).await
+    }
+
+    pub async fn delete(&self, st: &AppState, u: &AuthUser, id: i64) -> ApiResult<StatusCode> {
+        u.require(&self.perm("delete"))?;
+        let exists: i64 = crate::sql::scalar(&format!("SELECT count(*) FROM {} t WHERE t.id = ? AND {}", self.table, u.visible(self.kind, "t")))
+            .bind(id).fetch_one(&st.pool).await?;
+        if exists == 0 { return Err(ApiError::not_found()); }
+        let can: i64 = crate::sql::scalar(&format!("SELECT count(*) FROM {} t WHERE t.id = ? AND {}", self.table, u.changeable(self.kind, "t")))
+            .bind(id).fetch_one(&st.pool).await?;
+        if can == 0 { return Err(ApiError::forbidden()); }
+        let affected: Vec<i64> = match self.table {
+            "tags" => crate::sql::scalar("SELECT document_id FROM document_tags WHERE tag_id = ?").bind(id).fetch_all(&st.pool).await?,
+            "correspondents" => crate::sql::scalar("SELECT id FROM documents WHERE correspondent_id = ?").bind(id).fetch_all(&st.pool).await?,
+            "document_types" => crate::sql::scalar("SELECT id FROM documents WHERE document_type_id = ?").bind(id).fetch_all(&st.pool).await?,
+            _ => crate::sql::scalar("SELECT id FROM documents WHERE storage_path_id = ?").bind(id).fetch_all(&st.pool).await?,
+        };
+        crate::sql::query(&format!("DELETE FROM {} WHERE id = ?", self.table)).bind(id).execute(&st.pool).await?;
+        crate::sql::query("DELETE FROM object_perms WHERE object_type = ? AND object_id = ?").bind(self.kind).bind(id).execute(&st.pool).await?;
+        for d in affected { crate::search::reindex_document(&st.pool, d).await.ok(); }
+        Ok(StatusCode::NO_CONTENT)
+    }
+}
+
+/// Cheap sanity check for user-supplied regexes (full engine validation happens in the matcher).
+fn regex_lite_invalid(re: &str) -> bool { crate::matching::compile_regex(re, true).is_err() }
+
+macro_rules! entity_routes {
+    ($modname:ident, $ent:expr) => {
+        pub mod $modname {
+            use super::*;
+            pub async fn list(State(st): State<AppState>, u: AuthUser, h: HeaderMap, uri: Uri, Query(p): Query<Params>) -> ApiResult<Json<Value>> {
+                Ok(Json($ent.list(&st, &u, &h, &uri, &p).await?))
+            }
+            pub async fn get(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>, Query(p): Query<Params>) -> ApiResult<Json<Value>> {
+                Ok(Json($ent.get(&st, &u, id, p.flag("full_perms")).await?))
+            }
+            pub async fn create(State(st): State<AppState>, u: AuthUser, Json(b): Json<Value>) -> ApiResult<(StatusCode, Json<Value>)> {
+                let (s, v) = $ent.create(&st, &u, b).await?; Ok((s, Json(v)))
+            }
+            pub async fn put(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
+                Ok(Json($ent.update(&st, &u, id, b, false).await?))
+            }
+            pub async fn patch(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
+                Ok(Json($ent.update(&st, &u, id, b, true).await?))
+            }
+            pub async fn delete(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+                $ent.delete(&st, &u, id).await
+            }
+        }
+    };
+}
+entity_routes!(tags, TAGS);
+entity_routes!(correspondents, CORRESPONDENTS);
+entity_routes!(document_types, DOCUMENT_TYPES);
+entity_routes!(storage_paths, STORAGE_PATHS);

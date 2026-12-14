@@ -1,0 +1,538 @@
+//! Ingestion: persistent task queue, extraction/OCR pipeline, matching, consume-directory watcher.
+use crate::{classifier, matching, ocr::{self, Engine}, pdfgen::{self, PdfPage}, state::AppState};
+use anyhow::{anyhow, bail, Context, Result};
+use image::{DynamicImage, ImageDecoder};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use std::{collections::HashSet, io::Cursor, path::{Path, PathBuf}, sync::{Arc, OnceLock}, time::Duration};
+
+static ENGINE: OnceLock<Result<Arc<Engine>, String>> = OnceLock::new();
+
+fn engine(st: &AppState) -> Option<Arc<Engine>> {
+    match ENGINE.get_or_init(|| Engine::load(&st.cfg.ocr_models_dir).map(Arc::new).map_err(|e| format!("{e:#}"))) {
+        Ok(e) => Some(e.clone()),
+        Err(msg) => { tracing::warn!("OCR unavailable: {msg}"); None }
+    }
+}
+
+// ---- queue -------------------------------------------------------------------------------------------------
+pub async fn enqueue_file(st: &AppState, path: &Path, original_name: &str, owner: Option<i64>, overrides: Value, delete_source: bool) -> Result<String> {
+    let task_id = uuid::Uuid::new_v4().to_string();
+    let payload = json!({"source": path.display().to_string(), "name": original_name, "overrides": overrides, "delete_source": delete_source});
+    crate::sql::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload, source_path) VALUES (?,?,?,?, 'file', 'PENDING', ?, ?, ?)")
+        .bind(&task_id).bind(original_name).bind("consume_file").bind(chrono::Utc::now().to_rfc3339()).bind(owner).bind(payload.to_string()).bind(path.display().to_string())
+        .execute(&st.pool).await?;
+    st.wake.notify_one();
+    Ok(task_id)
+}
+
+pub async fn enqueue_reprocess(st: &AppState, doc_id: i64, owner: Option<i64>) -> Result<String> {
+    let task_id = uuid::Uuid::new_v4().to_string();
+    let name: Option<String> = crate::sql::scalar("SELECT original_filename FROM documents WHERE id = ?").bind(doc_id).fetch_optional(&st.pool).await?.flatten();
+    crate::sql::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload) VALUES (?,?,?,?, 'reprocess', 'PENDING', ?, ?)")
+        .bind(&task_id).bind(name).bind("reprocess_document").bind(chrono::Utc::now().to_rfc3339()).bind(owner).bind(json!({"reprocess": doc_id}).to_string())
+        .execute(&st.pool).await?;
+    st.wake.notify_one();
+    Ok(task_id)
+}
+
+pub fn spawn_background(st: AppState) {
+    let pool = st.pool.clone();
+    tokio::spawn(async move {
+        // crash recovery: tasks interrupted mid-flight are retried, up to 3 attempts
+        let _ = crate::sql::query("UPDATE tasks SET status = 'PENDING' WHERE status = 'STARTED' AND attempts < 3").execute(&pool).await;
+        let _ = crate::sql::query("UPDATE tasks SET status = 'FAILURE', result = 'Interrupted too many times', date_done = ? WHERE status = 'STARTED'").bind(chrono::Utc::now().to_rfc3339()).execute(&pool).await;
+        let _ = classifier::load(&pool).await;
+    });
+    for _ in 0..st.cfg.task_workers { tokio::spawn(worker(st.clone())); }
+    tokio::spawn(consume_watcher(st.clone()));
+    tokio::spawn(maintenance(st));
+}
+
+async fn maintenance(st: AppState) {
+    loop {
+        if let Err(e) = classifier::maybe_train(&st.pool).await { tracing::warn!("classifier training failed: {e:#}"); }
+        let _ = crate::files::purge_expired_trash(&st).await;
+        tokio::time::sleep(Duration::from_secs(300)).await;
+    }
+}
+
+async fn worker(st: AppState) {
+    loop {
+        match claim(&st).await {
+            Ok(Some((id, payload, ttype))) => {
+                let res = if ttype == "reprocess" { reprocess(&st, &payload).await } else { consume(&st, &payload).await };
+                let (status, result, doc) = match res {
+                    Ok((msg, doc)) => ("SUCCESS", msg, doc),
+                    Err(e) => { tracing::warn!("task {id} failed: {e:#}"); ("FAILURE", format!("{e:#}"), None) }
+                };
+                let _ = crate::sql::query("UPDATE tasks SET status = ?, result = ?, related_document = ?, date_done = ? WHERE id = ?")
+                    .bind(status).bind(result).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(id).execute(&st.pool).await;
+            }
+            Ok(None) => { tokio::select! { _ = st.wake.notified() => {}, _ = tokio::time::sleep(Duration::from_secs(5)) => {} } }
+            Err(e) => { tracing::error!("task queue error: {e:#}"); tokio::time::sleep(Duration::from_secs(5)).await; }
+        }
+    }
+}
+
+async fn claim(st: &AppState) -> Result<Option<(i64, Value, String)>> {
+    let r = crate::sql::query("UPDATE tasks SET status = 'STARTED', date_started = ?, attempts = attempts + 1 WHERE id = (SELECT id FROM tasks WHERE status = 'PENDING' ORDER BY id LIMIT 1) RETURNING id, payload, type, owner_id")
+        .bind(chrono::Utc::now().to_rfc3339()).fetch_optional(&st.pool).await?;
+    Ok(r.map(|r| { let mut p: Value = serde_json::from_str(r.get::<&str, _>("payload")).unwrap_or(Value::Null); p["owner"] = r.get::<Option<i64>, _>("owner_id").into(); (r.get("id"), p, r.get("type")) }))
+}
+
+// ---- format sniffing -------------------------------------------------------------------------------------------
+pub fn sniff_mime(b: &[u8], name: &str) -> Option<&'static str> {
+    if b.starts_with(b"%PDF") { return Some("application/pdf"); }
+    if b.starts_with(&[0x89, b'P', b'N', b'G']) { return Some("image/png"); }
+    if b.starts_with(&[0xFF, 0xD8, 0xFF]) { return Some("image/jpeg"); }
+    if b.starts_with(b"GIF8") { return Some("image/gif"); }
+    if b.starts_with(b"II*\0") || b.starts_with(b"MM\0*") { return Some("image/tiff"); }
+    if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" { return Some("image/webp"); }
+    if b.starts_with(b"BM") { return Some("image/bmp"); }
+    let lower = name.to_lowercase();
+    if lower.ends_with(".txt") { return Some("text/plain"); }
+    if lower.ends_with(".md") || lower.ends_with(".markdown") { return Some("text/markdown"); }
+    if lower.ends_with(".csv") { return Some("text/csv"); }
+    None
+}
+
+fn ext_for(mime: &str, name: &str) -> String {
+    match mime {
+        "application/pdf" => ".pdf".into(), "image/png" => ".png".into(), "image/jpeg" => ".jpg".into(), "image/gif" => ".gif".into(),
+        "image/tiff" => ".tiff".into(), "image/webp" => ".webp".into(), "image/bmp" => ".bmp".into(), "text/markdown" => ".md".into(), "text/csv" => ".csv".into(),
+        _ => Path::new(name).extension().and_then(|e| e.to_str()).map(|e| format!(".{}", e.to_lowercase())).unwrap_or_else(|| ".txt".into()),
+    }
+}
+
+// ---- extraction -----------------------------------------------------------------------------------------------------
+pub struct Extracted {
+    pub content: String,
+    pub pages: i64,
+    pub archive: Option<Vec<u8>>,
+    pub thumb: Option<DynamicImage>,
+    pub confidence: Option<f32>,
+    pub notes: Vec<String>,
+}
+
+struct Src { img: DynamicImage, jpeg: Option<Vec<u8>>, size_pt: Option<(f32, f32)> }
+
+fn dpi_for(img: &DynamicImage) -> f32 { (img.width().max(img.height()) as f32 / 11.69).max(72.0) }
+
+fn decode_image(bytes: &[u8]) -> Result<Src> {
+    let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let is_jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let mut dec = reader.into_decoder()?;
+    let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(dec)?;
+    let untouched = orientation == image::metadata::Orientation::NoTransforms;
+    img.apply_orientation(orientation);
+    let color_ok = matches!(img.color(), image::ColorType::Rgb8 | image::ColorType::L8);
+    Ok(Src { jpeg: (is_jpeg && untouched && color_ok).then(|| bytes.to_vec()), img, size_pt: None })
+}
+
+fn decode_tiff_pages(bytes: &[u8]) -> Result<Vec<Src>> {
+    use tiff::decoder::{Decoder, DecodingResult};
+    let mut d = Decoder::new(Cursor::new(bytes))?;
+    let mut out = vec![];
+    loop {
+        let (w, h) = d.dimensions()?;
+        let ct = d.colortype()?;
+        let res = d.read_image()?;
+        let img = match (res, ct) {
+            (DecodingResult::U8(v), tiff::ColorType::Gray(8)) => image::GrayImage::from_raw(w, h, v).map(DynamicImage::ImageLuma8),
+            (DecodingResult::U8(v), tiff::ColorType::RGB(8)) => image::RgbImage::from_raw(w, h, v).map(DynamicImage::ImageRgb8),
+            (DecodingResult::U8(v), tiff::ColorType::RGBA(8)) => image::RgbaImage::from_raw(w, h, v).map(DynamicImage::ImageRgba8),
+            _ => None,
+        };
+        match img { Some(i) => out.push(Src { img: i, jpeg: None, size_pt: None }), None => bail!("unsupported TIFF page format") }
+        if !d.more_images() { break; }
+        d.next_image()?;
+    }
+    Ok(out)
+}
+
+fn pdf_mediabox(doc: &lopdf::Document, page: lopdf::ObjectId) -> Option<(f32, f32)> {
+    let mut cur = page;
+    for _ in 0..16 {
+        let d = doc.get_dictionary(cur).ok()?;
+        if let Ok(mb) = d.get(b"MediaBox").and_then(|o| o.as_array()) {
+            let v: Vec<f32> = mb.iter().filter_map(|o| o.as_float().ok().or_else(|| o.as_i64().ok().map(|i| i as f32))).collect();
+            if v.len() == 4 { return Some(((v[2] - v[0]).abs(), (v[3] - v[1]).abs())); }
+        }
+        cur = d.get(b"Parent").ok()?.as_reference().ok()?;
+    }
+    None
+}
+
+fn pdf_page_image(doc: &lopdf::Document, page: lopdf::ObjectId) -> Result<Src> {
+    let imgs = doc.get_page_images(page)?;
+    let best = imgs.iter().max_by_key(|i| i.width * i.height).ok_or_else(|| anyhow!("page has no embedded image"))?;
+    let filters = best.filters.clone().unwrap_or_default();
+    let size_pt = pdf_mediabox(doc, page);
+    if filters.last().map(String::as_str) == Some("DCTDecode") && filters.len() == 1 {
+        let mut s = decode_image(best.content)?;
+        s.size_pt = size_pt;
+        return Ok(s);
+    }
+    let stream = doc.get_object(best.id)?.as_stream()?;
+    let raw = stream.decompressed_content().map_err(|e| anyhow!("unsupported image encoding {filters:?}: {e}"))?;
+    let (w, h) = (best.width as u32, best.height as u32);
+    if best.bits_per_component.unwrap_or(8) != 8 { bail!("unsupported bit depth in scanned PDF page"); }
+    let img = match best.color_space.as_deref() {
+        Some("DeviceGray") => image::GrayImage::from_raw(w, h, raw).map(DynamicImage::ImageLuma8),
+        Some("DeviceRGB") => image::RgbImage::from_raw(w, h, raw).map(DynamicImage::ImageRgb8),
+        other => bail!("unsupported colour space {other:?} in scanned PDF page"),
+    }.ok_or_else(|| anyhow!("image data does not match its dimensions"))?;
+    Ok(Src { img, jpeg: None, size_pt })
+}
+
+fn make_thumb(img: &DynamicImage) -> DynamicImage {
+    let (w, h) = (img.width(), img.height());
+    let tw = 500u32.min(w);
+    let th = ((h as f32) * tw as f32 / w as f32).round().max(1.0) as u32;
+    DynamicImage::ImageRgb8(image::imageops::resize(&img.to_rgb8(), tw, th.min(1400), image::imageops::FilterType::Triangle))
+}
+
+/// Placeholder thumbnail for documents we cannot rasterise: a page with grey "text lines".
+fn placeholder_thumb(text: &str) -> DynamicImage {
+    let (w, h) = (500u32, 700u32);
+    let mut img = image::RgbImage::from_pixel(w, h, image::Rgb([255, 255, 255]));
+    let mut y = 40u32;
+    for line in text.lines().filter(|l| !l.trim().is_empty()).take(36) {
+        let len = (line.trim().chars().count() as u32 * 6).clamp(20, w - 80);
+        for yy in y..(y + 7).min(h) { for x in 40..40 + len { img.put_pixel(x, yy, image::Rgb([185, 190, 198])); } }
+        y += 18;
+        if y + 10 > h { break; }
+    }
+    for x in 0..w { img.put_pixel(x, 0, image::Rgb([220, 220, 220])); img.put_pixel(x, h - 1, image::Rgb([220, 220, 220])); }
+    DynamicImage::ImageRgb8(img)
+}
+
+pub fn extract(st: &AppState, bytes: &[u8], mime: &str, name: &str) -> Result<Extracted> {
+    let mode = st.cfg.ocr_mode;
+    let mut notes = vec![];
+    let eng = if mode == crate::config::OcrMode::Off { None } else { engine(st) };
+    let ocr_page = |s: &Src, notes: &mut Vec<String>| -> (ocr::PageOcr, DynamicImage, Option<Vec<u8>>) {
+        match &eng {
+            Some(e) => match e.recognize(&s.img) {
+                Ok((o, turns)) if turns == 0 => (o, s.img.clone(), s.jpeg.clone()),
+                Ok((o, turns)) => {
+                    let rotated = match turns { 1 => s.img.rotate90(), 2 => s.img.rotate180(), _ => s.img.rotate270() };
+                    (o, rotated, None)
+                }
+                Err(err) => { notes.push(format!("OCR failed: {err:#}")); (ocr::PageOcr::default(), s.img.clone(), s.jpeg.clone()) }
+            },
+            None => { if mode != crate::config::OcrMode::Off && notes.is_empty() { notes.push("OCR models unavailable: text not extracted".into()); } (ocr::PageOcr::default(), s.img.clone(), s.jpeg.clone()) }
+        }
+    };
+    let build_archive = |pages: Vec<(ocr::PageOcr, DynamicImage, Option<Vec<u8>>, Option<(f32, f32)>)>, title: &str| -> Result<(Vec<u8>, String, f32)> {
+        let mut content = String::new();
+        let mut conf = 0.0;
+        let mut out = vec![];
+        for (o, img, jpeg, size) in &pages {
+            content.push_str(&o.text);
+            content.push('\n');
+            conf += o.confidence;
+            out.push(PdfPage { dpi: dpi_for(img), img: img.clone(), jpeg: jpeg.clone(), words: o.words.clone(), size_pt: *size });
+        }
+        let n = pages.len().max(1) as f32;
+        Ok((pdfgen::build(&out, title)?, content.trim().to_string(), conf / n))
+    };
+    match mime {
+        "application/pdf" => {
+            let doc = lopdf::Document::load_mem(bytes).context("reading PDF")?;
+            let pages = doc.get_pages();
+            let n = pages.len() as i64;
+            let mut per_page: Vec<String> = vec![];
+            for (num, _) in &pages { per_page.push(doc.extract_text(&[*num]).unwrap_or_default()); }
+            let has_text = |t: &String| t.chars().filter(|c| !c.is_whitespace()).count() >= 20;
+            let all_text = per_page.iter().all(has_text);
+            let thumb_from_img = pages.values().next().and_then(|p| pdf_page_image(&doc, *p).ok()).map(|s| make_thumb(&s.img));
+            use crate::config::OcrMode::*;
+            if (all_text && mode != Force) || mode == Off || (mode == Skip && per_page.iter().any(has_text)) {
+                let text = per_page.join("\n").trim().to_string();
+                return Ok(Extracted { thumb: Some(thumb_from_img.unwrap_or_else(|| placeholder_thumb(&text))), content: text, pages: n, archive: None, confidence: None, notes });
+            }
+            // scanned: OCR the embedded page images and write a searchable archive PDF
+            let mut ocred = vec![];
+            for (_, pid) in &pages {
+                match pdf_page_image(&doc, *pid) {
+                    Ok(src) => { let (o, img, jpeg) = ocr_page(&src, &mut notes); ocred.push((o, img, jpeg, src.size_pt)); }
+                    Err(e) => { notes.push(format!("page not OCR'd: {e:#}")); return Ok(Extracted { content: per_page.join("\n").trim().to_string(), pages: n, archive: None, thumb: Some(placeholder_thumb("")), confidence: None, notes }); }
+                }
+            }
+            let thumb = ocred.first().map(|p| make_thumb(&p.1));
+            if eng.is_none() { return Ok(Extracted { content: String::new(), pages: n, archive: None, thumb, confidence: None, notes }); }
+            let (archive, content, conf) = build_archive(ocred, name)?;
+            Ok(Extracted { content, pages: n, archive: Some(archive), thumb, confidence: Some(conf), notes })
+        }
+        m if m.starts_with("image/") => {
+            let srcs = if m == "image/tiff" { decode_tiff_pages(bytes).or_else(|_| decode_image(bytes).map(|s| vec![s]))? } else { vec![decode_image(bytes)?] };
+            let n = srcs.len() as i64;
+            let mut ocred = vec![];
+            for s in &srcs { let (o, img, jpeg) = ocr_page(s, &mut notes); ocred.push((o, img, jpeg, None)); }
+            let thumb = ocred.first().map(|p| make_thumb(&p.1));
+            let (archive, content, conf) = build_archive(ocred, name)?;
+            Ok(Extracted { content, pages: n, archive: Some(archive), thumb, confidence: eng.as_ref().map(|_| conf), notes })
+        }
+        _ => {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            Ok(Extracted { thumb: Some(placeholder_thumb(&text)), content: text, pages: 1, archive: None, confidence: None, notes })
+        }
+    }
+}
+
+// ---- date detection ----------------------------------------------------------------------------------------------------
+pub fn find_dates(text: &str) -> Vec<chrono::NaiveDate> {
+    use regex::Regex;
+    static RES: OnceLock<Vec<Regex>> = OnceLock::new();
+    let res = RES.get_or_init(|| vec![
+        Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").unwrap(),
+        Regex::new(r"\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b").unwrap(),
+        Regex::new(r"(?i)\b(\d{1,2})\.?\s+(jan|feb|m[aä]r|apr|may|mai|jun|jul|aug|sep|o[ck]t|nov|de[cz])[a-zä]*\.?,?\s+(\d{4})\b").unwrap(),
+        Regex::new(r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b").unwrap(),
+    ]);
+    let month = |s: &str| -> Option<u32> {
+        let s = s.to_lowercase();
+        ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| s.starts_with(m)).map(|i| i as u32 + 1)
+            .or(match &s[..3.min(s.len())] { "mär" => Some(3), "mai" => Some(5), "okt" => Some(10), "dez" => Some(12), _ => None })
+    };
+    let today = chrono::Utc::now().date_naive();
+    let mut found: Vec<(usize, chrono::NaiveDate)> = vec![];
+    for (i, re) in res.iter().enumerate() {
+        for c in re.captures_iter(text) {
+            let pos = c.get(0).unwrap().start();
+            let d = match i {
+                0 => chrono::NaiveDate::from_ymd_opt(c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(0), c[3].parse().unwrap_or(0)),
+                1 => chrono::NaiveDate::from_ymd_opt(c[3].parse().unwrap_or(0), c[2].parse().unwrap_or(0), c[1].parse().unwrap_or(0)),
+                2 => month(&c[2]).and_then(|m| chrono::NaiveDate::from_ymd_opt(c[3].parse().unwrap_or(0), m, c[1].parse().unwrap_or(0))),
+                _ => month(&c[1]).and_then(|m| chrono::NaiveDate::from_ymd_opt(c[3].parse().unwrap_or(0), m, c[2].parse().unwrap_or(0))),
+            };
+            if let Some(d) = d { if d.year_ok() && d <= today + chrono::Duration::days(366) { found.push((pos, d)); } }
+        }
+    }
+    found.sort_by_key(|(p, _)| *p);
+    found.into_iter().map(|(_, d)| d).collect()
+}
+trait YearOk { fn year_ok(&self) -> bool; }
+impl YearOk for chrono::NaiveDate { fn year_ok(&self) -> bool { use chrono::Datelike; (1970..=2100).contains(&self.year()) } }
+
+// ---- matching ------------------------------------------------------------------------------------------------------------------
+async fn match_ids(st: &AppState, table: &str, text: &str) -> Result<Vec<i64>> {
+    let rows = crate::sql::query(&format!("SELECT id, \"match\", matching_algorithm, is_insensitive FROM {table} WHERE matching_algorithm BETWEEN 1 AND 5")).fetch_all(&st.pool).await?;
+    let sample: String = text.chars().take(200_000).collect();
+    Ok(rows.iter().filter(|r| {
+        let alg: i64 = r.get("matching_algorithm");
+        let t = if alg == matching::FUZZY { &sample[..sample.char_indices().nth(8000).map(|(i, _)| i).unwrap_or(sample.len())] } else { &sample[..] };
+        matching::matches(alg, r.get::<&str, _>("match"), r.get::<i64, _>("is_insensitive") != 0, t)
+    }).map(|r| r.get("id")).collect())
+}
+
+pub struct Assigned { pub correspondent: Option<i64>, pub document_type: Option<i64>, pub storage_path: Option<i64>, pub tags: Vec<i64> }
+
+pub async fn assign(st: &AppState, text: &str) -> Result<Assigned> {
+    let pred = classifier::predict(text);
+    let single = |mut v: Vec<i64>, p: Option<i64>| { v.extend(p); v.sort_unstable(); v.dedup(); if v.len() == 1 { Some(v[0]) } else { None } };
+    let mut tags = match_ids(st, "tags", text).await?;
+    tags.extend(pred.tags);
+    tags.extend(crate::sql::scalar::<i64>("SELECT id FROM tags WHERE is_inbox_tag = 1").fetch_all(&st.pool).await?);
+    tags.sort_unstable();
+    tags.dedup();
+    Ok(Assigned {
+        correspondent: single(match_ids(st, "correspondents", text).await?, pred.correspondent),
+        document_type: single(match_ids(st, "document_types", text).await?, pred.document_type),
+        storage_path: single(match_ids(st, "storage_paths", text).await?, pred.storage_path),
+        tags,
+    })
+}
+
+pub async fn suggest(st: &AppState, text: &str) -> Result<Value> {
+    let pred = classifier::predict(text);
+    let mut c = match_ids(st, "correspondents", text).await?; c.extend(pred.correspondent);
+    let mut d = match_ids(st, "document_types", text).await?; d.extend(pred.document_type);
+    let mut s = match_ids(st, "storage_paths", text).await?; s.extend(pred.storage_path);
+    let mut t = match_ids(st, "tags", text).await?; t.extend(pred.tags);
+    for v in [&mut c, &mut d, &mut s, &mut t] { v.sort_unstable(); v.dedup(); }
+    let mut dates: Vec<String> = find_dates(text).into_iter().map(|d| d.to_string()).collect();
+    dates.dedup();
+    dates.truncate(5);
+    Ok(json!({"correspondents": c, "tags": t, "document_types": d, "storage_paths": s, "dates": dates}))
+}
+
+// ---- consume --------------------------------------------------------------------------------------------------------------------
+async fn consume(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)> {
+    let source = PathBuf::from(payload["source"].as_str().ok_or_else(|| anyhow!("task has no source"))?);
+    let name = payload["name"].as_str().unwrap_or("document").to_string();
+    let ov = payload["overrides"].clone();
+    let bytes = tokio::fs::read(&source).await.with_context(|| format!("reading {}", source.display()))?;
+    if bytes.is_empty() { bail!("{name}: file is empty"); }
+    let checksum = hex::encode(Sha256::digest(&bytes));
+    if let Some(r) = crate::sql::query("SELECT id, title FROM documents WHERE (checksum = ? OR archive_checksum = ?) AND deleted_at IS NULL").bind(&checksum).bind(&checksum).fetch_optional(&st.pool).await? {
+        bail!("{name}: Not consuming {name}: It is a duplicate of {} (#{})", r.get::<String, _>("title"), r.get::<i64, _>("id"));
+    }
+    let mime = sniff_mime(&bytes, &name).ok_or_else(|| anyhow!("{name}: Unsupported mime type for this file (no converter installed)"))?;
+    let (st2, b2, n2) = (st.clone(), bytes.clone(), name.clone());
+    let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, mime, &n2)).await??;
+    let owner: Option<i64> = payload["owner"].as_i64();
+    let id = store_document(st, &bytes, &checksum, mime, &name, ex, &ov, owner, payload["source"].as_str()).await?;
+    if payload["delete_source"].as_bool().unwrap_or(false) || st.cfg.consumption_dir.as_path() != Path::new("") && source.starts_with(&st.cfg.consumption_dir) {
+        let _ = tokio::fs::remove_file(&source).await;
+    }
+    Ok((format!("Success. New document id {id} created"), Some(id)))
+}
+
+async fn store_document(st: &AppState, bytes: &[u8], checksum: &str, mime: &str, name: &str, ex: Extracted, ov: &Value, owner: Option<i64>, source: Option<&str>) -> Result<i64> {
+    let mut a = assign(st, &ex.content).await?;
+    let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name).to_string();
+    let title: String = ov["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(&stem).chars().take(128).collect();
+    let created = ov["created"].as_str().map(|s| s.chars().take(10).collect::<String>()).filter(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
+        .or_else(|| find_dates(&ex.content).first().map(|d| d.to_string())).unwrap_or_else(|| chrono::Utc::now().date_naive().to_string());
+    for (k, slot) in [("correspondent", &mut a.correspondent), ("document_type", &mut a.document_type), ("storage_path", &mut a.storage_path)] {
+        if let Some(v) = ov.get(k).and_then(|v| v.as_i64()) { *slot = Some(v); }
+    }
+    if let Some(t) = ov["tags"].as_array() { a.tags = t.iter().filter_map(|x| x.as_i64()).collect(); }
+    if let Some(src) = source {
+        if st.cfg.consumer_subdirs_as_tags {
+            if let Ok(rel) = Path::new(src).strip_prefix(&st.cfg.consumption_dir) {
+                let comps: Vec<_> = rel.parent().map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect()).unwrap_or_default();
+                for c in comps {
+                    let id: i64 = match crate::sql::scalar("SELECT id FROM tags WHERE name = ? COLLATE NOCASE").bind(&c).fetch_optional(&st.pool).await? {
+                        Some(i) => i, None => crate::sql::query("INSERT INTO tags (name, owner_id) VALUES (?, ?)").bind(&c).bind(owner).execute(&st.pool).await?.last_insert_rowid() };
+                    a.tags.push(id);
+                }
+            }
+        }
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let has_archive = ex.archive.is_some();
+    let archive_checksum = ex.archive.as_ref().map(|a| hex::encode(Sha256::digest(a)));
+    let mut tx = st.pool.begin().await?;
+    let asn = ov["archive_serial_number"].as_i64();
+    let id = crate::sql::query("INSERT INTO documents (title, content, mime_type, checksum, archive_checksum, created, modified, added, filename, original_filename, archive_serial_number, correspondent_id, document_type_id, storage_path_id, owner_id, page_count, ocr_confidence) VALUES (?,?,?,?,?,?,?,?, '', ?,?,?,?,?,?,?,?)")
+        .bind(&title).bind(&ex.content).bind(mime).bind(checksum).bind(&archive_checksum).bind(&created).bind(&now).bind(&now).bind(name)
+        .bind(asn).bind(a.correspondent).bind(a.document_type).bind(a.storage_path).bind(owner).bind(ex.pages).bind(ex.confidence)
+        .execute(&mut *tx).await.map_err(|e| anyhow!("could not store document (duplicate archive serial number?): {e}"))?.last_insert_rowid();
+    for t in &a.tags { crate::sql::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?,?)").bind(id).bind(t).execute(&mut *tx).await?; }
+    if let Some(cf) = ov.get("custom_fields") {
+        let pairs: Vec<(i64, Value)> = match cf {
+            Value::Array(l) => l.iter().filter_map(|x| x.as_i64().map(|i| (i, Value::Null))).collect(),
+            Value::Object(o) => o.iter().filter_map(|(k, v)| k.parse::<i64>().ok().map(|i| (i, v.clone()))).collect(),
+            _ => vec![],
+        };
+        for (f, v) in pairs { crate::sql::query("INSERT OR IGNORE INTO custom_field_instances (document_id, field_id, value) VALUES (?,?,?)").bind(id).bind(f).bind(serde_json::to_string(&v)?).execute(&mut *tx).await?; }
+    }
+    tx.commit().await?;
+    // write files, then record names; undo on failure
+    let ext = ext_for(mime, name);
+    let write = async {
+        let (orig_name, arch_name) = crate::files::initial_names(st, id, &ext, has_archive).await?;
+        let (op, ap) = (st.cfg.originals_dir().join(&orig_name), arch_name.as_ref().map(|a| st.cfg.archive_dir().join(a)));
+        if let Some(p) = op.parent() { tokio::fs::create_dir_all(p).await?; }
+        tokio::fs::write(&op, bytes).await?;
+        if let (Some(p), Some(data)) = (&ap, &ex.archive) { if let Some(d) = p.parent() { tokio::fs::create_dir_all(d).await?; } tokio::fs::write(p, data).await?; }
+        if let Some(t) = &ex.thumb {
+            tokio::fs::create_dir_all(st.cfg.thumbs_dir()).await?;
+            let tp = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
+            let img = t.to_rgb8();
+            let mut buf = vec![];
+            image::codecs::webp::WebPEncoder::new_lossless(&mut buf).encode(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)?;
+            tokio::fs::write(tp, buf).await?;
+        }
+        crate::sql::query("UPDATE documents SET filename = ?, archive_filename = ? WHERE id = ?").bind(&orig_name).bind(&arch_name).bind(id).execute(&st.pool).await?;
+        crate::search::reindex_document(&st.pool, id).await?;
+        anyhow::Ok(())
+    };
+    if let Err(e) = write.await { let _ = crate::files::purge_document(st, id).await; return Err(e); }
+    for n in &ex.notes { tracing::info!("document {id}: {n}"); }
+    Ok(id)
+}
+
+async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)> {
+    let id = payload["reprocess"].as_i64().ok_or_else(|| anyhow!("no document"))?;
+    let r = crate::sql::query("SELECT filename, mime_type, original_filename, archive_filename FROM documents WHERE id = ?").bind(id).fetch_optional(&st.pool).await?.ok_or_else(|| anyhow!("document {id} not found"))?;
+    let path = st.cfg.originals_dir().join(r.get::<String, _>("filename"));
+    let bytes = tokio::fs::read(&path).await?;
+    let mime: String = r.get("mime_type");
+    let name: String = r.get::<Option<String>, _>("original_filename").unwrap_or_default();
+    let (st2, b2, n2, m2) = (st.clone(), bytes.clone(), name.clone(), mime.clone());
+    let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, &m2, &n2)).await??;
+    let checksum = hex::encode(Sha256::digest(&bytes));
+    crate::sql::query("UPDATE documents SET content = ?, page_count = ?, ocr_confidence = ?, checksum = ?, modified = ? WHERE id = ?")
+        .bind(&ex.content).bind(ex.pages).bind(ex.confidence).bind(&checksum).bind(chrono::Utc::now().to_rfc3339()).bind(id).execute(&st.pool).await?;
+    if let Some(data) = &ex.archive {
+        let an = match r.get::<Option<String>, _>("archive_filename") { Some(a) => a, None => { let (_, a) = crate::files::initial_names(st, id, ".pdf", true).await?; a.unwrap() } };
+        let ap = st.cfg.archive_dir().join(&an);
+        if let Some(d) = ap.parent() { tokio::fs::create_dir_all(d).await?; }
+        tokio::fs::write(&ap, data).await?;
+        crate::sql::query("UPDATE documents SET archive_filename = ?, archive_checksum = ? WHERE id = ?").bind(&an).bind(hex::encode(Sha256::digest(data))).bind(id).execute(&st.pool).await?;
+    }
+    if let Some(t) = &ex.thumb {
+        let img = t.to_rgb8();
+        let mut buf = vec![];
+        image::codecs::webp::WebPEncoder::new_lossless(&mut buf).encode(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)?;
+        tokio::fs::create_dir_all(st.cfg.thumbs_dir()).await?;
+        tokio::fs::write(st.cfg.thumbs_dir().join(format!("{id:07}.webp")), buf).await?;
+    }
+    crate::search::reindex_document(&st.pool, id).await?;
+    Ok((format!("Success. Document {id} reprocessed"), Some(id)))
+}
+
+// ---- consume directory watcher ----------------------------------------------------------------------------------------------------------
+fn glob_match(pat: &str, s: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    fn go(p: &[char], t: &[char]) -> bool {
+        match p.split_first() {
+            None => t.is_empty(),
+            Some(('*', rest)) => (0..=t.len()).any(|i| go(rest, &t[i..])),
+            Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
+        }
+    }
+    go(&p, &t)
+}
+
+fn ignored(st: &AppState, rel: &Path) -> bool {
+    let s = rel.to_string_lossy();
+    let base = rel.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    st.cfg.consumer_ignore.iter().any(|pat| glob_match(pat, &s) || glob_match(pat, &base))
+}
+
+fn scan(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() { if recursive { scan(&p, true, out); } } else { out.push(p); }
+    }
+}
+
+async fn consume_watcher(st: AppState) {
+    if std::fs::create_dir_all(&st.cfg.consumption_dir).is_err() { return; }
+    let mut seen: std::collections::HashMap<PathBuf, (u64, std::time::SystemTime)> = Default::default();
+    let mut failed: HashSet<(PathBuf, std::time::SystemTime)> = HashSet::new();
+    loop {
+        let mut files = vec![];
+        scan(&st.cfg.consumption_dir, st.cfg.consumer_recursive, &mut files);
+        let mut present: HashSet<PathBuf> = HashSet::new();
+        for p in files {
+            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            let Ok(mtime) = meta.modified() else { continue };
+            let rel = p.strip_prefix(&st.cfg.consumption_dir).unwrap_or(&p).to_path_buf();
+            if ignored(&st, &rel) || failed.contains(&(p.clone(), mtime)) { continue; }
+            present.insert(p.clone());
+            let cur = (meta.len(), mtime);
+            let stable = seen.get(&p) == Some(&cur);
+            seen.insert(p.clone(), cur);
+            if !stable || meta.len() == 0 { continue; } // wait until size/mtime unchanged across two polls
+            let active: i64 = crate::sql::scalar("SELECT count(*) FROM tasks WHERE source_path = ? AND status IN ('PENDING','STARTED')").bind(p.display().to_string()).fetch_one(&st.pool).await.unwrap_or(1);
+            if active > 0 { continue; }
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            match enqueue_file(&st, &p, &name, None, json!({}), false).await {
+                Ok(_) => { failed.insert((p.clone(), mtime)); } // never re-enqueue the same version of a file
+                Err(e) => tracing::warn!("could not enqueue {}: {e:#}", p.display()),
+            }
+        }
+        seen.retain(|k, _| present.contains(k));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}

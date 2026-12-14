@@ -1,0 +1,41 @@
+import { useEffect, useState } from "preact/hooks";
+import { api, type Page, type User } from "../api";
+import { Modal, errMsg, toast } from "../ui";
+
+interface Group { id: number; name: string }
+
+export default function Admin() {
+  const [users, setUsers] = useState<User[]>([]);
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [edit, setEdit] = useState<(Partial<User> & { password?: string }) | null>(null);
+  const load = () => { api<Page<User>>("/api/users/").then((r) => setUsers(r.results)).catch((e) => toast(errMsg(e), true)); api<Page<Group>>("/api/groups/").then((r) => setGroups(r.results)).catch(() => {}); };
+  useEffect(load, []);
+  const save = async () => {
+    if (!edit) return;
+    try { await api(edit.id ? `/api/users/${edit.id}/` : "/api/users/", { method: edit.id ? "PATCH" : "POST", json: edit }); setEdit(null); load(); } catch (e) { toast(errMsg(e), true); }
+  };
+  const del = async (u: User) => { if (confirm(`Delete user ${u.username}?`)) { await api(`/api/users/${u.id}/`, { method: "DELETE" }); load(); } };
+  const addGroup = async () => { const name = prompt("Group name"); if (name) { try { await api("/api/groups/", { method: "POST", json: { name } }); load(); } catch (e) { toast(errMsg(e), true); } } };
+  return (
+    <>
+      <h1>Users &amp; groups</h1>
+      <div class="row"><button class="primary" onClick={() => setEdit({ username: "", password: "", is_active: true })}>New user</button><button onClick={addGroup}>New group</button></div>
+      <table><thead><tr><th>User</th><th>Name</th><th>Role</th><th></th></tr></thead>
+        <tbody>{users.map((u) => <tr key={u.id}><td>{u.username}</td><td>{u.first_name} {u.last_name}</td><td>{u.is_superuser ? "Superuser" : u.is_staff ? "Staff" : "User"}{!u.is_active && " (disabled)"}</td>
+          <td class="right"><button onClick={() => setEdit({ ...u, password: "" })}>Edit</button> <button class="danger" onClick={() => del(u)}>Delete</button></td></tr>)}</tbody></table>
+      <h2>Groups</h2>
+      <ul>{groups.map((g) => <li key={g.id}>{g.name}</li>)}{!groups.length && <li class="muted">No groups.</li>}</ul>
+      {edit && (
+        <Modal title={edit.id ? "Edit user" : "New user"} onClose={() => setEdit(null)}>
+          <form onSubmit={(e) => { e.preventDefault(); void save(); }}>
+            <label>Username<input value={edit.username ?? ""} required onInput={(e) => setEdit({ ...edit, username: (e.target as HTMLInputElement).value })} /></label>
+            <label>Password{edit.id && " (leave empty to keep)"}<input type="password" autocomplete="new-password" value={edit.password ?? ""} required={!edit.id} onInput={(e) => setEdit({ ...edit, password: (e.target as HTMLInputElement).value })} /></label>
+            <label class="inline"><input type="checkbox" checked={!!edit.is_superuser} onChange={(e) => setEdit({ ...edit, is_superuser: (e.target as HTMLInputElement).checked })} />Superuser</label>
+            <label class="inline"><input type="checkbox" checked={!!edit.is_active} onChange={(e) => setEdit({ ...edit, is_active: (e.target as HTMLInputElement).checked })} />Active</label>
+            <div class="row"><button class="primary">Save</button><button type="button" onClick={() => setEdit(null)}>Cancel</button></div>
+          </form>
+        </Modal>
+      )}
+    </>
+  );
+}
