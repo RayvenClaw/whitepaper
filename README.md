@@ -25,7 +25,7 @@ docker compose up -d        # http://localhost:8000  (admin / the password from 
 
 `PAPERLESS_*` environment variables (`WHITEPAPER_*` aliases): `DATA_DIR`, `MEDIA_ROOT`, `CONSUMPTION_DIR`, `PORT`,
 `ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_MODELS_DIR`, `FILENAME_FORMAT`, `TASK_WORKERS`,
-`CONSUMER_RECURSIVE`, `CONSUMER_SUBDIRS_AS_TAGS`, `CONSUMER_IGNORE_PATTERNS`, `EMPTY_TRASH_DELAY`. Invalid values fail startup with a precise message.
+`PDFIUM_LIB`, `CONSUMER_RECURSIVE`, `CONSUMER_SUBDIRS_AS_TAGS`, `CONSUMER_IGNORE_PATTERNS`, `EMPTY_TRASH_DELAY`. Invalid values fail startup with a precise message.
 
 ## Development
 

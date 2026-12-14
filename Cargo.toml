@@ -18,6 +18,7 @@ mimalloc = "0.1.52"
 mime_guess = "2.0.5"
 ocrs = "0.14.0"
 pbkdf2 = { version = "0.13.0", features = ["hmac"] }
+pdfium-render = "0.9.7"
 regex = "1.13.2"
 rten = "0.28.0"
 rust-embed = "8.14.0"

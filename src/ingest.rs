@@ -525,7 +525,11 @@ pub fn extract(st: &AppState, bytes: &[u8], mime: &str, name: &str) -> Result<Ex
             {
                 let text = per_page.join("\n").trim().to_string();
                 return Ok(Extracted {
-                    thumb: Some(thumb_from_img.unwrap_or_else(|| placeholder_thumb(&text))),
+                    thumb: Some(
+                        thumb_from_img
+                            .or_else(|| crate::render::render_page(bytes, 0, 500).ok())
+                            .unwrap_or_else(|| placeholder_thumb(&text)),
+                    ),
                     content: text,
                     pages: n,
                     archive: None,
@@ -535,8 +539,18 @@ pub fn extract(st: &AppState, bytes: &[u8], mime: &str, name: &str) -> Result<Ex
             }
             // scanned: OCR the embedded page images and write a searchable archive PDF
             let mut ocred = vec![];
-            for pid in pages.values() {
-                match pdf_page_image(&doc, *pid) {
+            for (idx, pid) in pages.values().enumerate() {
+                // prefer the embedded scan (lossless reuse); rasterise only pages that have none
+                let src = pdf_page_image(&doc, *pid).or_else(|e| {
+                    crate::render::render_page(bytes, idx as i32, 2480)
+                        .map(|img| Src {
+                            img,
+                            jpeg: None,
+                            size_pt: pdf_mediabox(&doc, *pid),
+                        })
+                        .map_err(|r| anyhow!("{e:#}; rasterising failed: {r:#}"))
+                });
+                match src {
                     Ok(src) => {
                         let (o, img, jpeg) = ocr_page(&src, &mut notes);
                         ocred.push((o, img, jpeg, src.size_pt));

@@ -14,6 +14,7 @@ mod migrate;
 mod ocr;
 mod pdfgen;
 mod pdfops;
+mod render;
 mod search;
 mod sql;
 mod state;

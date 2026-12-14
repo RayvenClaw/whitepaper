@@ -581,6 +581,24 @@ pub async fn groups_delete(
 }
 
 // ---- custom fields ---------------------------------------------------------------------------
+/// Select options are `{id, label}` objects (API v7+); options sent without an id get a generated one.
+fn normalize_extra(data_type: &str, extra: &Value) -> Value {
+    let mut e = extra.clone();
+    if data_type == "select" {
+        if let Some(opts) = e.get_mut("select_options").and_then(|o| o.as_array_mut()) {
+            for o in opts.iter_mut() {
+                if let Value::String(label) = o {
+                    *o = json!({"label": label.clone()});
+                }
+                if o.get("id").is_none_or(|i| i.is_null()) {
+                    o["id"] = uuid::Uuid::new_v4().simple().to_string()[..22].into();
+                }
+            }
+        }
+    }
+    e
+}
+
 const CF_TYPES: &[&str] = &[
     "string",
     "url",
@@ -678,7 +696,7 @@ pub async fn cf_create(
     let extra = b
         .get("extra_data")
         .filter(|e| !e.is_null())
-        .map(|e| e.to_string());
+        .map(|e| normalize_extra(dt, e).to_string());
     let id = crate::sql::query(
         "INSERT INTO custom_fields (name, data_type, extra_data, created) VALUES (?,?,?,?)",
     )
@@ -709,11 +727,15 @@ pub async fn cf_patch(
             .await?;
     }
     if let Some(e) = b.get("extra_data") {
+        let dt: String = crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await?;
         crate::sql::query("UPDATE custom_fields SET extra_data = ? WHERE id = ?")
             .bind(if e.is_null() {
                 None
             } else {
-                Some(e.to_string())
+                Some(normalize_extra(&dt, e).to_string())
             })
             .bind(id)
             .execute(&st.pool)
