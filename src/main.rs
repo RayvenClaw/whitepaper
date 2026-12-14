@@ -24,6 +24,7 @@ mod serve;
 mod sql;
 mod state;
 mod ui;
+mod version;
 mod zipw;
 
 use anyhow::Result;
@@ -36,7 +37,7 @@ use tower::Layer;
 #[derive(Parser)]
 #[command(
     name = "whitepaper",
-    version,
+    version = version::VERSION,
     about = "Lean paperless-ngx compatible document archive"
 )]
 struct Cli {
@@ -210,7 +211,14 @@ async fn main() -> Result<()> {
                 .layer(tower_http::trace::TraceLayer::new_for_http());
             let app = tower::util::MapRequestLayer::new(rewrite_slash).layer(app);
             let listener = tokio::net::TcpListener::bind(&st.cfg.bind).await?;
-            tracing::info!("whitepaper {} listening on {}", st.cfg.version, st.cfg.bind);
+            tracing::info!(
+                "whitepaper {}{} listening on {}",
+                st.cfg.version,
+                version::short_commit()
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default(),
+                st.cfg.bind
+            );
             axum::serve(
                 listener,
                 axum::ServiceExt::<Request>::into_make_service(app),

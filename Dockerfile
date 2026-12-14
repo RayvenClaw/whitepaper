@@ -15,7 +15,10 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY migrations ./migrations
 COPY src ./src
 COPY --from=web /web/dist ./frontend/dist
-RUN cargo build --release --locked
+# What this build is, shown by `--version`, the log and the X-Whitepaper-Version header (src/version.rs).
+ARG VERSION=
+ARG COMMIT=
+RUN WHITEPAPER_VERSION="$VERSION" WHITEPAPER_COMMIT="$COMMIT" cargo build --release --locked
 
 # ---- pdfium (rasterising: thumbnails of text PDFs, scanned pages without an embedded image) ----
 FROM debian:trixie-slim AS pdfium

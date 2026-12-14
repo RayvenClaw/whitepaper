@@ -109,7 +109,7 @@ impl Config {
             empty_trash_delay_days: var("PAPERLESS_EMPTY_TRASH_DELAY")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),
-            version: env!("CARGO_PKG_VERSION"),
+            version: crate::version::VERSION,
             compat_version: var("PAPERLESS_COMPAT_VERSION").unwrap_or_else(|| "3.6.0".into()),
         })
     }

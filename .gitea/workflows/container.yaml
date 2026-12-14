@@ -6,7 +6,7 @@
 # The image is published as :<tag> (e.g. :v1.0.0), :latest and :sha-<commit> for linux/amd64 only
 # (no QEMU on the runner), with an SBOM and a provenance attestation, only after the Rust and web
 # gates and the smoke test pass; the image is built and smoke-tested while the gates run. The tag
-# (without its v) and the commit become the image's version and revision labels.
+# (without its v) and the commit are built into the binary (`whitepaper --version`, the log, X-Whitepaper-Version) and set as the image's version and revision labels.
 #
 # Jobs run against the runner host's Docker daemon. Nothing is bind-mounted
 # from the workspace (it does not exist on the host): sources reach
