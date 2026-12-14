@@ -51,6 +51,6 @@ Dropped features still keep their **API routes** so clients don't 404; they retu
 | Risk | Mitigation |
 |---|---|
 | Undocumented client expectations | Real-client smoke tests; log unknown routes at WARN to find gaps |
-| OCR quality/speed vs. ocrmypdf | Bench on a corpus; allow `PAPERLESS_OCR_MODE=skip` |
+| Neural OCR (rten/ocrs) weaker than Tesseract/ocrmypdf on multilingual, handwriting or low-quality scans | Spike + benchmark corpus in task 4.3b before building on it; `Ocr` trait allows swapping the engine; `PAPERLESS_OCR_MODE=skip` |
 | Permissions model complexity (`set_permissions`, owner, view/change per user/group) | Implement fully in `auth` early; it shapes every query |
 | Schema drift as upstream evolves | Scheduled CI job diffing upstream schema |
