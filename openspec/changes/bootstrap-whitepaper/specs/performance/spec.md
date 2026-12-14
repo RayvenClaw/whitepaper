@@ -5,7 +5,7 @@ On a reference machine (2 vCPU, 2 GB RAM, SSD) with 100 000 documents, whitepape
 
 #### Scenario: Image size
 - **WHEN** the image is built with `OCR_LANGS="deu eng"` on debian:trixie-slim (2026-12-14)
-- **THEN** it measures 84.9 MB compressed / 306 MB on disk (the pure-Rust OCR variant was 55 MB; Tesseract added about 30 MB compressed)
+- **THEN** it measures 84.9 MB compressed / 306 MB on disk (96.5 MB / 349 MB with the Proxmox Backup client) (the pure-Rust OCR variant was 55 MB; Tesseract added about 30 MB compressed)
 
 #### Scenario: Reference measurements
 - **WHEN** measured as follows: 2026-12-14 (6-core dev VM, synthetic 100 000 documents / 1.3 GB database, 200 correspondents, 100 tags): list page ≈ 85 ms (originally targeted 50 ms; dominated by the visibility-filtered count over 100 k wide rows, so the budget was relaxed), full-text and `text` search 2–7 ms, autocomplete 6 ms, entity lists 1–100 ms, idle RSS 25 MB, ≈ 50 MB under load. Thumbnail latency is not yet measured.

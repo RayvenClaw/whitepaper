@@ -786,13 +786,21 @@ fn run(mut c: Command) -> Result<String> {
         String::from_utf8_lossy(&out.stderr)
     );
     if !out.status.success() {
-        let tail: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .rev()
-            .take(4)
+        // prefer the client's own error lines over the progress chatter before them
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let errors: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| {
+                l.starts_with("Error") || l.contains("fingerprint") || l.contains("certificate")
+            })
             .collect();
-        bail!("{}", tail.into_iter().rev().collect::<Vec<_>>().join(" / "));
+        let pick: Vec<&str> = if errors.is_empty() {
+            lines.iter().rev().take(4).rev().copied().collect()
+        } else {
+            errors
+        };
+        bail!("{}", pick.join(" / "));
     }
     Ok(text)
 }
