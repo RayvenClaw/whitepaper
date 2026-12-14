@@ -33,11 +33,14 @@ Document notes (`/notes/`), audit history (`/history/`), and share links (`/api/
 - **THEN** the file is served without exposing other documents
 
 ### Requirement: Bulk operations
-`/api/documents/bulk_edit/` SHALL support all upstream methods (`set_correspondent, set_document_type, set_storage_path, add_tag, remove_tag, modify_tags, delete, reprocess, set_permissions, modify_custom_fields, merge, split, rotate, delete_pages`) and `bulk_download/` SHALL stream a ZIP. `selection_data/` SHALL return counts per entity for a selection. `merge`, `split`, `rotate`, and `delete_pages` SHALL be fully implemented (pure-Rust PDF handling), producing new files/documents and preserving originals unless the request specifies deletion of sources.
+`/api/documents/bulk_edit/` SHALL support all upstream methods (`set_correspondent, set_document_type, set_storage_path, add_tag, remove_tag, modify_tags, delete, reprocess, set_permissions, modify_custom_fields, merge, split, rotate, delete_pages`) and `bulk_download/` SHALL stream a ZIP. `selection_data/` SHALL return counts per entity for a selection.
 
 #### Scenario: Bulk tag
 - **WHEN** bulk_edit `add_tag` is called with documents [1,2,3] and tag 9
 - **THEN** all three gain tag 9 in one transaction
+
+### Requirement: PDF page operations
+`merge`, `split`, `rotate`, and `delete_pages` SHALL be fully implemented with pure-Rust PDF handling, producing new files/documents and preserving originals unless the request specifies deletion of sources.
 
 #### Scenario: Merge
 - **WHEN** bulk_edit `merge` is called with documents [1,2] in that order
