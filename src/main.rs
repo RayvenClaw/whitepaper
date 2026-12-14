@@ -23,6 +23,7 @@ mod search;
 mod sql;
 mod state;
 mod ui;
+mod zipw;
 
 use anyhow::Result;
 use axum::{Router, extract::Request};

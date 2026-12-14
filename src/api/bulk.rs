@@ -13,7 +13,6 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sqlx::Row;
-use std::io::Write;
 
 fn ints(v: &Value) -> Vec<i64> {
     match v {
@@ -433,14 +432,8 @@ pub async fn bulk_download(
         }
     }
     let data = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let mut buf = std::io::Cursor::new(Vec::new());
-        let mut zip = zip::ZipWriter::new(&mut buf);
-        let method = if compression == "deflated" {
-            zip::CompressionMethod::Deflated
-        } else {
-            zip::CompressionMethod::Stored
-        };
-        let opts = zip::write::SimpleFileOptions::default().compression_method(method);
+        let deflate = compression == "deflated";
+        let mut zip = crate::zipw::ZipWriter::new(Vec::new());
         let mut used = std::collections::HashSet::new();
         for (name, path) in files {
             // entries must stay inside the archive: keep only the last path component(s) without `..`
@@ -457,11 +450,9 @@ pub async fn bulk_download(
                 n += 1;
                 name = format!("{n}_{name}");
             }
-            zip.start_file(name, opts)?;
-            zip.write_all(&std::fs::read(path)?)?;
+            zip.add_file(&name, &std::fs::read(path)?, deflate)?;
         }
-        zip.finish()?;
-        Ok(buf.into_inner())
+        zip.finish()
     })
     .await
     .map_err(|e| anyhow::anyhow!("{e}"))??;
