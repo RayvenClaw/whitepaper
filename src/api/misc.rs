@@ -30,7 +30,15 @@ pub async fn token(
         }
         return Err(ApiError::Fields(Value::Object(m)));
     };
-    let Some(uid) = auth::authenticate_password(&st.pool, un, pw).await? else {
+    if auth::throttled(un) {
+        return Err(ApiError::Detail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Request was throttled. Try again in a minute.".into(),
+        ));
+    }
+    let uid = auth::authenticate_password(&st.pool, un, pw).await?;
+    auth::record_login(un, uid.is_some());
+    let Some(uid) = uid else {
         return Err(ApiError::Fields(
             json!({"non_field_errors": ["Unable to log in with provided credentials."]}),
         ));

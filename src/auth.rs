@@ -275,6 +275,33 @@ pub async fn create_user(
     Ok(id)
 }
 
+/// Login throttling: after 8 failed attempts for a username, further attempts are refused for 60 s.
+static FAILURES: std::sync::Mutex<
+    Option<std::collections::HashMap<String, (u32, std::time::Instant)>>,
+> = std::sync::Mutex::new(None);
+
+pub fn throttled(username: &str) -> bool {
+    let mut g = FAILURES.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    m.retain(|_, (_, t)| t.elapsed() < std::time::Duration::from_secs(60));
+    m.get(&username.to_lowercase())
+        .is_some_and(|(n, _)| *n >= 8)
+}
+
+pub fn record_login(username: &str, ok: bool) {
+    let mut g = FAILURES.lock().unwrap();
+    let m = g.get_or_insert_with(Default::default);
+    if ok {
+        m.remove(&username.to_lowercase());
+    } else {
+        let e = m
+            .entry(username.to_lowercase())
+            .or_insert((0, std::time::Instant::now()));
+        e.0 += 1;
+        e.1 = std::time::Instant::now();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
