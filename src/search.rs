@@ -269,3 +269,104 @@ mod tests {
         assert!(to_fts_query("   ").is_none());
     }
 }
+
+/// A `created:[-1 week to now]` style range pulled out of a user query.
+#[derive(Debug, PartialEq)]
+pub struct DateRange {
+    pub field: &'static str, // "created" | "added" | "modified"
+    pub from: Option<chrono::NaiveDate>,
+    pub to: Option<chrono::NaiveDate>,
+}
+
+fn parse_bound(s: &str, today: chrono::NaiveDate) -> Option<Option<chrono::NaiveDate>> {
+    let s = s.trim();
+    if s == "*" {
+        return Some(None);
+    }
+    if s == "now" || s == "today" {
+        return Some(Some(today));
+    }
+    if let Some(rel) = s.strip_prefix('-') {
+        let mut it = rel.split_whitespace();
+        let n: u32 = it.next()?.parse().ok()?;
+        let unit = it.next()?.trim_end_matches('s');
+        let d = match unit {
+            "day" => today.checked_sub_days(chrono::Days::new(n as u64))?,
+            "week" => today.checked_sub_days(chrono::Days::new(n as u64 * 7))?,
+            "month" => today.checked_sub_months(chrono::Months::new(n))?,
+            "year" => today.checked_sub_months(chrono::Months::new(n * 12))?,
+            _ => return None,
+        };
+        return Some(Some(d));
+    }
+    chrono::NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d")
+        .ok()
+        .map(Some)
+}
+
+/// Remove `created|added|modified:[A to B]` clauses (also `field:today`/`yesterday`) from a query and
+/// return them as date ranges; the remainder is a plain text query.
+pub fn extract_date_ranges(q: &str, today: chrono::NaiveDate) -> (String, Vec<DateRange>) {
+    use regex::Regex;
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)\b(created|added|modified):(?:\[\s*([^\]]*?)\s+to\s+([^\]]*?)\s*\]|(today|yesterday|\d{4}-\d{2}-\d{2}))").unwrap());
+    let mut ranges = vec![];
+    let rest = re.replace_all(q, |c: &regex::Captures| {
+        let field = match c[1].to_lowercase().as_str() {
+            "created" => "created",
+            "added" => "added",
+            _ => "modified",
+        };
+        let range = if let Some(single) = c.get(4) {
+            let d = match single.as_str().to_lowercase().as_str() {
+                "today" => Some(today),
+                "yesterday" => today.pred_opt(),
+                iso => chrono::NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok(),
+            };
+            d.map(|d| DateRange {
+                field,
+                from: Some(d),
+                to: Some(d),
+            })
+        } else {
+            match (parse_bound(&c[2], today), parse_bound(&c[3], today)) {
+                (Some(from), Some(to)) => Some(DateRange { field, from, to }),
+                _ => None,
+            }
+        };
+        match range {
+            Some(r) => {
+                ranges.push(r);
+                String::new()
+            }
+            None => c[0].to_string(),
+        }
+    });
+    (rest.trim().to_string(), ranges)
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+    #[test]
+    fn date_ranges_are_extracted() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let (rest, r) = extract_date_ranges("invoice created:[-1 week to now] acme", today);
+        assert_eq!(rest, "invoice  acme");
+        assert_eq!(
+            r,
+            vec![DateRange {
+                field: "created",
+                from: chrono::NaiveDate::from_ymd_opt(2026, 12, 7),
+                to: Some(today)
+            }]
+        );
+        let (_, r) = extract_date_ranges("added:[2020-01-01 to *]", today);
+        assert_eq!(r[0].to, None);
+        let (rest, r) = extract_date_ranges("modified:yesterday", today);
+        assert!(rest.is_empty() && r[0].from == today.pred_opt());
+        // unparsable ranges stay in the text query instead of silently matching everything
+        let (rest, r) = extract_date_ranges("created:[foo to bar]", today);
+        assert!(r.is_empty() && rest.contains("created"));
+    }
+}

@@ -199,6 +199,14 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
                 fts = Some(match fts { Some(prev) => format!("({prev}) AND ({expr})"), None => expr });
             }
             "query" | "search" => {
+                let (text, ranges) = crate::search::extract_date_ranges(v, chrono::Utc::now().date_naive());
+                for r in &ranges {
+                    let col = format!("date(d.{})", r.field);
+                    if let Some(f) = r.from { qb.push(format!("{col} >= ?"), vec![Bind::Text(f.to_string())]); }
+                    if let Some(t) = r.to { qb.push(format!("{col} <= ?"), vec![Bind::Text(t.to_string())]); }
+                }
+                let v = &text;
+                if v.trim().is_empty() && !ranges.is_empty() { continue; }
                 if let Some(q) = crate::search::to_fts_query(v) {
                     fts = Some(match fts { Some(prev) => format!("({prev}) AND ({q})"), None => q });
                 } else if !v.trim().is_empty() {

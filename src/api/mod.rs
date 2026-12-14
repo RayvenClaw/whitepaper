@@ -682,6 +682,13 @@ mod tests {
         )
         .await;
         assert_eq!(tc["results"][0]["id"], 2);
+        // queries as sent by Paperless Mobile
+        let (_, _, r1) = call(&app, "GET", "/api/documents/?query=created%3A%5B2024-01-01%20to%202024-12-31%5D&fields=id", Some(&t), None, None).await;
+        assert_eq!(r1["count"], 1);
+        let (_, _, r2) = call(&app, "GET", "/api/documents/?query=created%3A%5B-1%20week%20to%20now%5D&fields=id", Some(&t), None, None).await;
+        assert_eq!(r2["count"], 0);
+        let (_, _, r3) = call(&app, "GET", "/api/documents/?is_tagged=0&document_type__isnull=1&correspondent__isnull=1&title__icontains=inv&fields=id", Some(&t), None, None).await;
+        assert_eq!(r3["count"], 1);
         // a second user only sees documents shared with them
         crate::auth::create_user(&st.pool, "bob", "pw2", false)
             .await
