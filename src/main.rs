@@ -78,6 +78,8 @@ enum UserCmd {
         #[arg(long, env = "WHITEPAPER_PASSWORD")]
         password: String,
     },
+    /// Turn off a user's two-factor authentication (lost authenticator)
+    ResetMfa { username: String },
     /// Set a user's password
     Passwd {
         username: String,
@@ -176,6 +178,17 @@ async fn main() -> Result<()> {
                     auth::create_user(&st.pool, &username, &password, true).await?;
                     println!("created {username}");
                 }
+                UserCmd::ResetMfa { username } => {
+                    let n = sqlx::query("DELETE FROM mfa_totp WHERE user_id = (SELECT id FROM users WHERE username = ?)").bind(&username).execute(&st.pool).await?.rows_affected();
+                    println!(
+                        "{}",
+                        if n > 0 {
+                            "two-factor authentication turned off"
+                        } else {
+                            "user has no two-factor authentication"
+                        }
+                    );
+                }
                 UserCmd::Passwd { username, password } => {
                     let n =
                         crate::sql::query("UPDATE users SET password_hash = ? WHERE username = ?")
@@ -185,6 +198,11 @@ async fn main() -> Result<()> {
                             .await?
                             .rows_affected();
                     anyhow::ensure!(n > 0, "no such user");
+                    // the old password is gone: end every session of that user
+                    sqlx::query("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)")
+                        .bind(&username)
+                        .execute(&st.pool)
+                        .await?;
                     println!("password updated");
                 }
             }

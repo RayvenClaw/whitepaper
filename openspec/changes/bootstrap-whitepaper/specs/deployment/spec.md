@@ -15,7 +15,7 @@ Configuration SHALL be via environment variables (`PAPERLESS_*` accepted, `WHITE
 - **THEN** startup exits non-zero naming the variable and allowed values
 
 ### Requirement: Health and operations
-The server SHALL expose `/api/status/` (paperless-compatible), a lightweight `/healthz`, plain-text logs (`tracing`), graceful shutdown, and exactly these CLI subcommands: `serve`, `import <dir>`, `export <dir>`, `reindex`, and `user create|passwd`. `import` SHALL read a paperless-ngx exporter bundle (also whitepaper's own export format).
+The server SHALL expose `/api/status/` (paperless-compatible), a lightweight `/healthz`, plain-text logs (`tracing`), graceful shutdown, and exactly these CLI subcommands: `serve`, `import <dir>`, `export <dir>`, `reindex`, and `user create|passwd|reset-mfa`. `import` SHALL read a paperless-ngx exporter bundle (also whitepaper's own export format).
 
 #### Scenario: Graceful stop
 - **WHEN** SIGTERM is received during an ingestion

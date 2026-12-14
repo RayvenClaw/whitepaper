@@ -20,7 +20,7 @@ docker compose up -d        # http://localhost:8000  (admin / the password from 
 
 ## CLI
 
-`serve` · `import <dir>` · `export <dir>` · `reindex` · `user create|passwd`
+`serve` · `import <dir>` · `export <dir>` · `reindex` · `user create|passwd|reset-mfa`
 
 ## Configuration
 

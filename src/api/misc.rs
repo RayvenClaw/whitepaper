@@ -17,10 +17,11 @@ use sqlx::Row;
 // ---- token / profile --------------------------------------------------------------------
 pub async fn token(
     State(st): State<AppState>,
+    headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
     let b = body.map(|j| j.0).unwrap_or(Value::Null);
-    let uid = super::account::check_credentials(&st, &b).await?;
+    let uid = super::account::check_credentials(&st, &headers, &b).await?;
     let key = issue_token(&st, uid).await?;
     Ok(Json(json!({"token": key})))
 }

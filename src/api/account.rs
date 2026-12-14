@@ -60,7 +60,7 @@ fn cookie_header(key: &str, max_age: i64, headers: &HeaderMap) -> HeaderValue {
 }
 
 /// Shared credential check for `/api/token/` and `/api/auth/login/`: password, throttling and second factor.
-pub async fn check_credentials(st: &AppState, b: &Value) -> ApiResult<i64> {
+pub async fn check_credentials(st: &AppState, headers: &HeaderMap, b: &Value) -> ApiResult<i64> {
     let (Some(un), Some(pw)) = (b["username"].as_str(), b["password"].as_str()) else {
         let mut m = serde_json::Map::new();
         for f in ["username", "password"] {
@@ -79,6 +79,8 @@ pub async fn check_credentials(st: &AppState, b: &Value) -> ApiResult<i64> {
     let uid = auth::authenticate_password(&st.pool, un, pw).await?;
     let Some(uid) = uid else {
         auth::record_login(un, false);
+        // one parseable line per failure, for fail2ban-style tooling
+        tracing::warn!(target: "whitepaper::auth", "failed login for user {un:?} from {}", client_ip(headers));
         return Err(ApiError::Fields(
             json!({"non_field_errors": ["Unable to log in with provided credentials."]}),
         ));
@@ -91,6 +93,7 @@ pub async fn check_credentials(st: &AppState, b: &Value) -> ApiResult<i64> {
         };
         if !mfa::verify_login(&st.pool, uid, code).await? {
             auth::record_login(un, false);
+            tracing::warn!(target: "whitepaper::auth", "failed second factor for user {un:?} from {}", client_ip(headers));
             return Err(ApiError::Fields(
                 json!({"non_field_errors": ["Invalid MFA code"]}),
             ));
@@ -105,7 +108,7 @@ pub async fn login(
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
-    let uid = check_credentials(&st, &b).await?;
+    let uid = check_credentials(&st, &headers, &b).await?;
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
