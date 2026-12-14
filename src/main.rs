@@ -10,6 +10,7 @@ mod error;
 mod files;
 mod ingest;
 mod matching;
+mod mfa;
 mod migrate;
 mod ocr;
 mod pdfgen;

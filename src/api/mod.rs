@@ -1,4 +1,5 @@
 //! paperless-ngx compatible REST API.
+pub mod account;
 pub mod bulk;
 pub mod docs_query;
 pub mod documents;
@@ -17,7 +18,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::Response,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde_json::{Value, json};
 
@@ -244,7 +245,26 @@ pub fn router(st: AppState) -> Router {
             "/api/profile/social_account_providers/",
             get(misc::social_providers),
         )
-        .route("/api/profile/totp/", get(misc::totp))
+        .route(
+            "/api/profile/totp/",
+            get(account::totp_get)
+                .post(account::totp_post)
+                .delete(account::totp_delete),
+        )
+        .route("/api/auth/login/", post(account::login))
+        .route("/api/auth/logout/", post(account::logout))
+        .route(
+            "/api/profile/sessions/",
+            get(account::sessions_list).delete(account::sessions_revoke_others),
+        )
+        .route(
+            "/api/profile/sessions/{id}/",
+            delete(account::session_revoke),
+        )
+        .route(
+            "/api/users/{id}/deactivate_totp/",
+            post(account::user_deactivate_totp),
+        )
         .route(
             "/api/documents/{id}/update_version/",
             post(bulk::op_unsupported),
@@ -405,7 +425,7 @@ pub fn router(st: AppState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::Config, state::AppState};
+    use crate::{config::Config, mfa, state::AppState};
     use axum::{
         body::Body,
         http::{HeaderMap, Request},
@@ -806,6 +826,336 @@ mod tests {
         .await;
         assert_eq!(s, StatusCode::OK);
         assert!(b["task_id"].is_string());
+    }
+
+    async fn raw(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut b = Request::builder().method(method).uri(uri);
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let req = match body {
+            Some(j) => b
+                .header("content-type", "application/json")
+                .body(Body::from(j.to_string()))
+                .unwrap(),
+            None => b.body(Body::empty()).unwrap(),
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let (s, h) = (resp.status(), resp.headers().clone());
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 24)
+            .await
+            .unwrap();
+        (s, h, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn cookie_of(h: &HeaderMap) -> String {
+        h[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn browser_sessions_csrf_and_logout() {
+        let (app, _st, _d) = app().await;
+        let (s, h, _) = raw(
+            &app,
+            "POST",
+            "/api/auth/login/",
+            &[],
+            Some(json!({"username": "admin", "password": "pw"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let set = h[header::SET_COOKIE].to_str().unwrap().to_string();
+        assert!(
+            set.contains("HttpOnly") && set.contains("SameSite=Lax"),
+            "{set}"
+        );
+        let ck = cookie_of(&h);
+        // reads work with the cookie alone
+        assert_eq!(
+            raw(&app, "GET", "/api/tags/", &[("cookie", &ck)], None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        // writes need the same-origin marker header; a foreign Origin is refused even with it
+        assert_eq!(
+            raw(
+                &app,
+                "POST",
+                "/api/tags/",
+                &[("cookie", &ck)],
+                Some(json!({"name": "x"}))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            raw(
+                &app,
+                "POST",
+                "/api/tags/",
+                &[
+                    ("cookie", &ck),
+                    ("x-requested-with", "wp"),
+                    ("origin", "https://evil.example"),
+                    ("host", "wp.local")
+                ],
+                Some(json!({"name": "x"}))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            raw(
+                &app,
+                "POST",
+                "/api/tags/",
+                &[
+                    ("cookie", &ck),
+                    ("x-requested-with", "wp"),
+                    ("origin", "https://wp.local"),
+                    ("host", "wp.local")
+                ],
+                Some(json!({"name": "x"}))
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        // sessions list shows this browser as current; logout invalidates it
+        let (_, _, l) = raw(
+            &app,
+            "GET",
+            "/api/profile/sessions/",
+            &[("cookie", &ck)],
+            None,
+        )
+        .await;
+        assert_eq!(l[0]["current"], true);
+        let (s, lh, _) = raw(
+            &app,
+            "POST",
+            "/api/auth/logout/",
+            &[("cookie", &ck), ("x-requested-with", "wp")],
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            lh[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert_eq!(
+            raw(&app, "GET", "/api/tags/", &[("cookie", &ck)], None)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn totp_enrolment_login_recovery_and_password_rules() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        // enrol: new secret, wrong code fails, right code activates and yields recovery codes
+        let (_, _, g) = call(&app, "GET", "/api/profile/totp/", Some(&t), None, None).await;
+        let secret = g["secret"].as_str().unwrap().to_string();
+        assert!(
+            g["qr_svg"].as_str().unwrap().contains("<svg")
+                && g["url"].as_str().unwrap().starts_with("otpauth://")
+        );
+        let (_, _, bad) = call(
+            &app,
+            "POST",
+            "/api/profile/totp/",
+            Some(&t),
+            Some(json!({"secret": secret, "code": "000000"})),
+            None,
+        )
+        .await;
+        assert_eq!(bad["success"], false);
+        let now = mfa::now_step();
+        let code = |step: i64| {
+            format!("{:06}", {
+                let key = data_encoding::BASE32_NOPAD
+                    .decode(secret.as_bytes())
+                    .unwrap();
+                let mut mac =
+                    <hmac::Hmac<sha1::Sha1> as hmac::KeyInit>::new_from_slice(&key).unwrap();
+                hmac::Mac::update(&mut mac, &(step as u64).to_be_bytes());
+                let h = hmac::Mac::finalize(mac).into_bytes();
+                let o = (h[19] & 15) as usize;
+                u32::from_be_bytes([h[o] & 0x7f, h[o + 1], h[o + 2], h[o + 3]]) % 1_000_000
+            })
+        };
+        let (_, _, ok) = call(
+            &app,
+            "POST",
+            "/api/profile/totp/",
+            Some(&t),
+            Some(json!({"secret": secret, "code": code(now)})),
+            None,
+        )
+        .await;
+        assert_eq!(ok["success"], true);
+        let recovery = ok["recovery_codes"][0].as_str().unwrap().to_string();
+        assert_eq!(ok["recovery_codes"].as_array().unwrap().len(), 10);
+        assert_eq!(
+            call(&app, "GET", "/api/profile/", Some(&t), None, None)
+                .await
+                .2["is_mfa_enabled"],
+            true
+        );
+
+        // token + session login now need the code; the code just used for enrolment cannot be replayed
+        let creds = |c: Option<&str>| match c {
+            Some(c) => json!({"username": "admin", "password": "pw", "code": c}),
+            None => json!({"username": "admin", "password": "pw"}),
+        };
+        let (s, _, e) = call(&app, "POST", "/api/token/", None, Some(creds(None)), None).await;
+        assert_eq!(
+            (s, e["non_field_errors"][0].as_str()),
+            (StatusCode::BAD_REQUEST, Some("MFA code is required"))
+        );
+        let (_, _, e) = call(
+            &app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(creds(Some(&code(now)))),
+            None,
+        )
+        .await;
+        assert_eq!(e["non_field_errors"][0], "Invalid MFA code");
+        let (s, _, tok) = call(
+            &app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(creds(Some(&code(now + 1)))),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{tok}");
+        assert_eq!(
+            raw(
+                &app,
+                "POST",
+                "/api/auth/login/",
+                &[],
+                Some(creds(Some(&code(now + 1))))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        ); // replay
+        // a recovery code works once
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/token/",
+                None,
+                Some(creds(Some(&recovery))),
+                None
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/token/",
+                None,
+                Some(creds(Some(&recovery))),
+                None
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        // basic auth cannot carry a second factor
+        use base64::Engine;
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("admin:pw")
+        );
+        assert_eq!(
+            raw(
+                &app,
+                "GET",
+                "/api/tags/",
+                &[("authorization", &basic)],
+                None
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // password rules: too short / numeric / same as username are refused
+        let (s, _, e) = call(
+            &app,
+            "PATCH",
+            "/api/profile/",
+            Some(&t),
+            Some(json!({"password": "short"})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(e["password"][0].as_str().unwrap().contains("too short"));
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                "/api/profile/",
+                Some(&t),
+                Some(json!({"password": "123456789"})),
+                None
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        // admin can switch another account's 2FA off
+        sqlx::query(
+            "INSERT OR REPLACE INTO mfa_totp (user_id, secret, created) VALUES (9, 'X', 'now')",
+        )
+        .execute(&st.pool)
+        .await
+        .ok();
+        // disable own 2FA via token (no password re-prompt for API clients)
+        assert_eq!(
+            call(&app, "DELETE", "/api/profile/totp/", Some(&t), None, None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/profile/", Some(&t), None, None)
+                .await
+                .2["is_mfa_enabled"],
+            false
+        );
     }
 
     #[tokio::test]

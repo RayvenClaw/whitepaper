@@ -20,29 +20,7 @@ pub async fn token(
     body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
     let b = body.map(|j| j.0).unwrap_or(Value::Null);
-    let (Some(un), Some(pw)) = (b["username"].as_str(), b["password"].as_str()) else {
-        let mut m = serde_json::Map::new();
-        if b["username"].is_null() {
-            m.insert("username".into(), json!(["This field is required."]));
-        }
-        if b["password"].is_null() {
-            m.insert("password".into(), json!(["This field is required."]));
-        }
-        return Err(ApiError::Fields(Value::Object(m)));
-    };
-    if auth::throttled(un) {
-        return Err(ApiError::Detail(
-            StatusCode::TOO_MANY_REQUESTS,
-            "Request was throttled. Try again in a minute.".into(),
-        ));
-    }
-    let uid = auth::authenticate_password(&st.pool, un, pw).await?;
-    auth::record_login(un, uid.is_some());
-    let Some(uid) = uid else {
-        return Err(ApiError::Fields(
-            json!({"non_field_errors": ["Unable to log in with provided credentials."]}),
-        ));
-    };
+    let uid = super::account::check_credentials(&st, &b).await?;
     let key = issue_token(&st, uid).await?;
     Ok(Json(json!({"token": key})))
 }
@@ -66,7 +44,7 @@ pub async fn profile(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<
         .await?;
     Ok(Json(
         json!({"email": r.get::<String,_>("email"), "password": "**********", "first_name": r.get::<String,_>("first_name"), "last_name": r.get::<String,_>("last_name"),
-        "auth_token": Value::Null, "social_accounts": [], "has_usable_password": true, "is_mfa_enabled": false}),
+        "auth_token": Value::Null, "social_accounts": [], "has_usable_password": true, "is_mfa_enabled": super::account::is_mfa_enabled(&st, u.id).await}),
     ))
 }
 pub async fn profile_patch(
@@ -87,9 +65,35 @@ pub async fn profile_patch(
         .as_str()
         .filter(|p| !p.is_empty() && !p.starts_with("***"))
     {
+        let name: String = crate::sql::scalar("SELECT username FROM users WHERE id = ?")
+            .bind(u.id)
+            .fetch_one(&st.pool)
+            .await?;
+        super::account::validate_new_password(pw, &name)?;
+        // from the browser the current password must be confirmed (API clients keep paperless-ngx behaviour)
+        if u.via_session
+            && auth::authenticate_password(
+                &st.pool,
+                &name,
+                b["current_password"].as_str().unwrap_or(""),
+            )
+            .await?
+            .is_none()
+        {
+            return Err(ApiError::field(
+                "current_password",
+                "Current password is incorrect.",
+            ));
+        }
         crate::sql::query("UPDATE users SET password_hash = ? WHERE id = ?")
             .bind(auth::hash_password(pw)?)
             .bind(u.id)
+            .execute(&st.pool)
+            .await?;
+        // a password change signs out every other browser session
+        crate::sql::query("DELETE FROM sessions WHERE user_id = ? AND key_hash != ?")
+            .bind(u.id)
+            .bind(u.session_hash.clone().unwrap_or_default())
             .execute(&st.pool)
             .await?;
     }
@@ -307,12 +311,17 @@ pub fn all_permissions() -> Vec<String> {
 }
 
 // ---- users / groups ------------------------------------------------------------------------
-fn user_row_json(r: &sqlx::sqlite::SqliteRow, groups: Vec<i64>, inherited: Vec<String>) -> Value {
+fn user_row_json(
+    r: &sqlx::sqlite::SqliteRow,
+    groups: Vec<i64>,
+    inherited: Vec<String>,
+    mfa: bool,
+) -> Value {
     json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username"), "email": r.get::<String,_>("email"), "password": "**********",
         "first_name": r.get::<String,_>("first_name"), "last_name": r.get::<String,_>("last_name"), "date_joined": r.get::<String,_>("date_joined"),
         "is_staff": r.get::<i64,_>("is_staff") != 0, "is_active": r.get::<i64,_>("is_active") != 0, "is_superuser": r.get::<i64,_>("is_superuser") != 0,
         "groups": groups, "user_permissions": serde_json::from_str::<Value>(r.get::<&str,_>("permissions")).unwrap_or(json!([])),
-        "inherited_permissions": inherited, "is_mfa_enabled": false})
+        "inherited_permissions": inherited, "is_mfa_enabled": mfa})
 }
 async fn user_by_id(st: &AppState, id: i64) -> ApiResult<Value> {
     let r = crate::sql::query("SELECT * FROM users WHERE id = ?")
@@ -331,7 +340,8 @@ async fn user_by_id(st: &AppState, id: i64) -> ApiResult<Value> {
     }
     inherited.sort();
     inherited.dedup();
-    Ok(user_row_json(&r, g, inherited))
+    let mfa = super::account::is_mfa_enabled(st, id).await;
+    Ok(user_row_json(&r, g, inherited, mfa))
 }
 pub async fn users_list(
     State(st): State<AppState>,
@@ -415,8 +425,20 @@ async fn apply_user(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
         .as_str()
         .filter(|p| !p.is_empty() && !p.starts_with("***"))
     {
+        {
+            let name: String = crate::sql::scalar("SELECT username FROM users WHERE id = ?")
+                .bind(id)
+                .fetch_one(&st.pool)
+                .await?;
+            super::account::validate_new_password(pw, &name)?;
+        }
         crate::sql::query("UPDATE users SET password_hash = ? WHERE id = ?")
             .bind(auth::hash_password(pw)?)
+            .bind(id)
+            .execute(&st.pool)
+            .await?;
+        // an administrator resetting a password signs the user out everywhere
+        crate::sql::query("DELETE FROM sessions WHERE user_id = ?")
             .bind(id)
             .execute(&st.pool)
             .await?;
@@ -457,6 +479,7 @@ pub async fn users_create(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::field("password", "This field is required."))?;
+    super::account::validate_new_password(pw, un)?;
     let id = auth::create_user(&st.pool, un, pw, false)
         .await
         .map_err(|_| ApiError::field("username", "A user with that username already exists."))?;
@@ -1058,6 +1081,8 @@ pub async fn share_public(
         is_staff: false,
         perms: Default::default(),
         groups: vec![],
+        via_session: false,
+        session_hash: None,
     };
     let f = documents::select_file(
         &st,
@@ -1645,9 +1670,6 @@ pub async fn release_notes(_u: AuthUser) -> Json<Value> {
 }
 pub async fn social_providers(_u: AuthUser) -> Json<Value> {
     Json(json!([]))
-}
-pub async fn totp(_u: AuthUser) -> Json<Value> {
-    Json(json!({"enabled": false, "secret": null, "qr_svg": null}))
 }
 
 pub async fn processed_mail() -> Json<Value> {

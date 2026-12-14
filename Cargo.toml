@@ -10,7 +10,9 @@ axum = { version = "0.8.9", features = ["multipart", "macros"] }
 base64 = "0.23.1"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+data-encoding = "2.11.1"
 hex = "0.4.3"
+hmac = "0.13.0"
 image = "0.25.10"
 lopdf = "0.48.0"
 md-5 = "0.11.0"
@@ -19,11 +21,13 @@ mime_guess = "2.0.5"
 ocrs = "0.14.0"
 pbkdf2 = { version = "0.13.0", features = ["hmac"] }
 pdfium-render = "0.9.7"
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 regex = "1.13.2"
 rten = "0.28.0"
 rust-embed = "8.14.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha1 = "0.11.0"
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "chrono"] }
 thiserror = "2.0.21"

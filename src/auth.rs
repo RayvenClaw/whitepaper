@@ -19,6 +19,10 @@ pub struct AuthUser {
     pub is_staff: bool,
     pub perms: HashSet<String>,
     pub groups: Vec<i64>,
+    /// Authenticated with a browser session cookie (vs. API token / basic auth).
+    pub via_session: bool,
+    /// Hash of the session cookie in use, to tell "this" session from others.
+    pub session_hash: Option<String>,
 }
 
 pub fn hash_password(pw: &str) -> anyhow::Result<String> {
@@ -142,6 +146,8 @@ async fn load_user(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<AuthUser
         is_staff: row.get::<i64, _>("is_staff") != 0,
         perms,
         groups,
+        via_session: false,
+        session_hash: None,
     }))
 }
 
@@ -206,14 +212,75 @@ impl FromRequestParts<AppState> for AuthUser {
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok());
             match decoded.as_deref().and_then(|s| s.split_once(':')) {
-                Some((u, p)) => authenticate_password(&state.pool, u, p).await?,
+                Some((u, p)) => {
+                    if throttled(u) {
+                        return Err(ApiError::Detail(
+                            axum::http::StatusCode::TOO_MANY_REQUESTS,
+                            "Request was throttled.".into(),
+                        ));
+                    }
+                    let uid = authenticate_password(&state.pool, u, p).await?;
+                    record_login(u, uid.is_some());
+                    // basic auth cannot carry a second factor: accounts with 2FA must use a token
+                    match uid {
+                        Some(id) if crate::mfa::is_enabled(&state.pool, id).await? => {
+                            return Err(ApiError::Detail(axum::http::StatusCode::UNAUTHORIZED, "Two-factor authentication is enabled for this account; use an API token.".into()));
+                        }
+                        other => other,
+                    }
+                }
                 None => None,
             }
         } else if let Some(key) = cookie(parts, "wp_session") {
-            crate::sql::scalar::<i64>("SELECT user_id FROM tokens WHERE key_hash = ?")
-                .bind(token_hash(&key))
-                .fetch_optional(&state.pool)
-                .await?
+            let h = token_hash(&key);
+            let now = chrono::Utc::now();
+            let row =
+                sqlx::query("SELECT user_id, last_used, expires FROM sessions WHERE key_hash = ?")
+                    .bind(&h)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            match row {
+                Some(r)
+                    if chrono::DateTime::parse_from_rfc3339(r.get::<&str, _>("expires"))
+                        .is_ok_and(|e| e > now) =>
+                {
+                    // browsers only: state-changing requests must prove they come from our own pages
+                    if !matches!(
+                        parts.method,
+                        axum::http::Method::GET
+                            | axum::http::Method::HEAD
+                            | axum::http::Method::OPTIONS
+                    ) && !same_origin_request(parts)
+                    {
+                        return Err(ApiError::Detail(
+                            axum::http::StatusCode::FORBIDDEN,
+                            "CSRF check failed.".into(),
+                        ));
+                    }
+                    // sliding expiry, written at most every 5 minutes
+                    let stale = chrono::DateTime::parse_from_rfc3339(r.get::<&str, _>("last_used"))
+                        .map(|t| now - t.to_utc() > chrono::Duration::minutes(5))
+                        .unwrap_or(true);
+                    if stale {
+                        sqlx::query(
+                            "UPDATE sessions SET last_used = ?, expires = ? WHERE key_hash = ?",
+                        )
+                        .bind(now.to_rfc3339())
+                        .bind((now + chrono::Duration::days(SESSION_DAYS)).to_rfc3339())
+                        .bind(&h)
+                        .execute(&state.pool)
+                        .await?;
+                    }
+                    let uid: i64 = r.get("user_id");
+                    let Some(mut u) = load_user(&state.pool, uid).await? else {
+                        return Err(ApiError::unauthorized());
+                    };
+                    u.via_session = true;
+                    u.session_hash = Some(h);
+                    return Ok(u);
+                }
+                _ => None,
+            }
         } else {
             None
         };
@@ -227,6 +294,49 @@ impl FromRequestParts<AppState> for AuthUser {
             .await?
             .ok_or_else(ApiError::unauthorized)
     }
+}
+
+pub const SESSION_DAYS: i64 = 14;
+
+/// CSRF defence for cookie-authenticated writes: a custom header (which cross-site pages cannot add
+/// without a CORS preflight, and we send no CORS headers) and, when present, an `Origin` on our host.
+fn same_origin_request(parts: &Parts) -> bool {
+    if parts.headers.get("x-requested-with").is_none() {
+        return false;
+    }
+    match (
+        parts
+            .headers
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        parts
+            .headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok()),
+    ) {
+        (Some(origin), Some(host)) => origin.split("://").nth(1).is_some_and(|h| h == host),
+        _ => true,
+    }
+}
+
+pub async fn create_session(
+    pool: &SqlitePool,
+    user_id: i64,
+    user_agent: &str,
+    ip: &str,
+) -> anyhow::Result<String> {
+    let key = new_token();
+    let now = chrono::Utc::now();
+    sqlx::query("INSERT INTO sessions (key_hash, user_id, created, last_used, expires, user_agent, ip) VALUES (?,?,?,?,?,?,?)")
+        .bind(token_hash(&key)).bind(user_id).bind(now.to_rfc3339()).bind(now.to_rfc3339()).bind((now + chrono::Duration::days(SESSION_DAYS)).to_rfc3339())
+        .bind(user_agent.chars().take(200).collect::<String>()).bind(ip)
+        .execute(pool).await?;
+    // forget expired sessions opportunistically
+    sqlx::query("DELETE FROM sessions WHERE expires < ?")
+        .bind(now.to_rfc3339())
+        .execute(pool)
+        .await?;
+    Ok(key)
 }
 
 fn cookie(parts: &Parts, name: &str) -> Option<String> {
@@ -298,6 +408,21 @@ pub fn record_login(username: &str, ok: bool) {
             .or_insert((0, std::time::Instant::now()));
         e.0 += 1;
         e.1 = std::time::Instant::now();
+    }
+}
+
+impl axum::extract::OptionalFromRequestParts<AppState> for AuthUser {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Option<Self>, ApiError> {
+        match <AuthUser as FromRequestParts<AppState>>::from_request_parts(parts, state).await {
+            Ok(u) => Ok(Some(u)),
+            Err(ApiError::Internal(e)) => Err(ApiError::Internal(e)),
+            Err(_) => Ok(None),
+        }
     }
 }
 
