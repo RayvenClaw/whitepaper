@@ -1,0 +1,47 @@
+# Container-level test: the runtime image starts read-only, with no capabilities and
+# no-new-privileges, creates the admin from its environment, turns healthy, and enforces auth.
+#   docker compose -f compose.test.yaml run --rm smoke
+# Clean up afterwards:
+#   docker compose -f compose.test.yaml down -v
+name: whitepaper-test
+
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  whitepaper:
+    build: .
+    image: whitepaper:smoke
+    read_only: true
+    <<: *hardened
+    environment:
+      PAPERLESS_ADMIN_USER: admin
+      PAPERLESS_ADMIN_PASSWORD: smoke-test-password # throwaway: this stack only lives for the test
+    tmpfs: [/tmp]
+    volumes:
+      - smoke-data:/usr/src/paperless/data
+      - smoke-media:/usr/src/paperless/media
+      - smoke-consume:/usr/src/paperless/consume
+    healthcheck:
+      test: ["CMD", "whitepaper", "healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+
+  smoke:
+    image: alpine:3.24
+    user: "65532:65532"
+    read_only: true
+    <<: *hardened
+    volumes:
+      - ./docker/smoke.sh:/smoke.sh:ro
+    command: ["sh", "/smoke.sh"]
+    depends_on:
+      whitepaper:
+        condition: service_healthy
+
+volumes:
+  smoke-data:
+  smoke-media:
+  smoke-consume:

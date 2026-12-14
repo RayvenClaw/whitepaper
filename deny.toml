@@ -1,0 +1,43 @@
+# `cargo deny check` (supply chain): advisories, licences, sources.
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # Both are "unmaintained" notices, not vulnerabilities, and neither has a drop-in successor yet.
+    # chrono is used throughout for timestamps; moving to jiff/time is a separate change.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; no vulnerability, migration to jiff/time pending" },
+    # reached only through age -> i18n-config (parsing its own bundled translation config).
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml unmaintained notice via age; no vulnerability" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[licenses.private]
+# whitepaper itself (publish = false): only dependencies are checked.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

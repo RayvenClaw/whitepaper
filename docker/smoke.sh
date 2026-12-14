@@ -1,0 +1,35 @@
+#!/bin/sh
+# Runs inside the `smoke` service of compose.test.yaml against a healthy server.
+set -eu
+base=http://whitepaper:8000
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# status <wget args...>: print the HTTP status code of a request.
+status() { wget -S -q -O /dev/null "$@" 2>&1 | awk '/^  HTTP\//{code=$2} END{print code}'; }
+
+[ "$(status "$base/api/tags/")" = 401 ] || fail "unauthenticated /api/tags/ is not 401"
+echo "ok   GET /api/tags/ without credentials -> 401"
+
+token=$(wget -q -O- --header "Content-Type: application/json" \
+  --post-data '{"username":"admin","password":"smoke-test-password"}' "$base/api/token/" \
+  | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+[ -n "$token" ] || fail "token login with the bootstrap admin failed"
+echo "ok   POST /api/token/ with the bootstrap password"
+
+for p in documents tags correspondents document_types statistics status; do
+  [ "$(status --header "Authorization: Token $token" "$base/api/$p/")" = 200 ] || fail "GET /api/$p/"
+done
+echo "ok   authenticated API routes -> 200"
+
+[ "$(status --header "Authorization: Token $token" --header "Accept: application/json; version=99" "$base/api/status/")" = 406 ] \
+  || fail "an unknown API version is not 406"
+echo "ok   unknown API version -> 406"
+
+page=$(wget -q -O- "$base/")
+echo "$page" | grep -q '<div id="app"' || fail "GUI index not served"
+entry=$(echo "$page" | grep -o 'assets/index-[A-Za-z0-9_-]*\.js' | head -n 1)
+[ -n "$entry" ] || fail "no entry chunk in the page"
+[ "$(status "$base/$entry")" = 200 ] || fail "$entry not served"
+echo "ok   GET / serves the GUI and its entry chunk"
+
+echo "smoke: all checks passed"
