@@ -14,8 +14,8 @@ Ingestion SHALL stream uploads to disk (no full-file buffering), cap OCR concurr
 - **WHEN** a 500 MB PDF is uploaded
 - **THEN** server RSS grows by < 50 MB
 
-### Requirement: Observability
-The server SHALL expose optional Prometheus metrics (`/metrics`, off by default) and trace spans per request and task stage.
+### Requirement: Slow request logging
+The server SHALL log a WARN with route and query shape for any request exceeding 500 ms.
 
 #### Scenario: Slow query
 - **WHEN** a request exceeds 500 ms

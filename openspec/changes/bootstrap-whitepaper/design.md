@@ -28,6 +28,8 @@
 
 ## Deliberately dropped (bloat)
 Redis/Celery/Flower, Postgres/MariaDB, ASN barcode & separator-page splitting (maybe later), mail-rule engine (v1: none; Mail endpoints return empty/compatible stubs), workflows engine beyond simple consumption-time rules (endpoints exist, return stored objects), social login, 2FA/WebAuthn (v1), PDF/A archive guarantees, translations beyond English (UI), AI/LLM features, tour/dashboard widgets.
+
+**Deferred (later change, on request):** Prometheus `/metrics` and per-stage tracing spans, JSON logging, `cargo audit`/`cargo deny`/`npm audit` CI gates, signed/reproducible images, direct database import, extra CLI commands (`check`, standalone `backup`, separate importer aliases), remote-user and auto-login auth.
 Dropped features still keep their **API routes** so clients don't 404; they return valid empty/neutral data.
 
 ## Compatibility strategy

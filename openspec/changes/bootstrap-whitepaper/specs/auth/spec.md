@@ -12,7 +12,7 @@
 - **THEN** the server returns 400 with `{"non_field_errors": [...]}`
 
 ### Requirement: Alternate schemes
-The server SHALL also accept HTTP Basic auth, cookie sessions (with CSRF for unsafe methods from the SPA), and `PAPERLESS_AUTO_LOGIN_USERNAME` / remote-user header auth when configured.
+The server SHALL also accept HTTP Basic auth, cookie sessions (with CSRF for unsafe methods from the SPA).
 
 #### Scenario: Basic auth
 - **WHEN** a script sends `Authorization: Basic …`

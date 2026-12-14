@@ -15,22 +15,22 @@ Configuration SHALL be via environment variables (`PAPERLESS_*` accepted, `WHITE
 - **THEN** startup exits non-zero naming the variable and allowed values
 
 ### Requirement: Health and operations
-The server SHALL expose `/api/status/` (paperless-compatible), a lightweight `/healthz`, structured logs (`tracing`, JSON optional), graceful shutdown, and CLI subcommands: `serve`, `createsuperuser`, `document_index reindex`, `document_exporter`, `document_importer`, `import-paperless`, `check`.
+The server SHALL expose `/api/status/` (paperless-compatible), a lightweight `/healthz`, plain-text logs (`tracing`), graceful shutdown, and exactly these CLI subcommands: `serve`, `import <dir>`, `export <dir>`, `reindex`, and `user create|passwd`. `import` SHALL read a paperless-ngx exporter bundle (also whitepaper's own export format).
 
 #### Scenario: Graceful stop
 - **WHEN** SIGTERM is received during an ingestion
 - **THEN** in-flight work finishes or is safely re-queued within 30 s
 
 ### Requirement: Data safety
-SQLite SHALL run in WAL with periodic checkpoint; a `backup` command SHALL produce a consistent snapshot; schema migrations SHALL be forward-only, versioned, and run automatically with a pre-migration backup.
+SQLite SHALL run in WAL with periodic checkpoint; schema migrations SHALL be forward-only, versioned, and run automatically after an automatic pre-migration snapshot of the database. Users wanting a backup use `export`.
 
 #### Scenario: Upgrade
 - **WHEN** a newer image starts on an older database
 - **THEN** a backup is taken, migrations apply, and the app starts
 
-### Requirement: Supply chain
-Dependencies SHALL be pinned to latest stable; CI SHALL run `cargo audit`/`cargo deny` and `npm audit`; images SHALL be reproducibly built and signed.
+### Requirement: Dependency freshness
+Dependencies SHALL be pinned to the latest stable release when added.
 
-#### Scenario: Vulnerable dependency
-- **WHEN** an advisory affects a dependency
-- **THEN** CI fails
+#### Scenario: New dependency
+- **WHEN** a dependency is added
+- **THEN** its version is the latest stable at that time

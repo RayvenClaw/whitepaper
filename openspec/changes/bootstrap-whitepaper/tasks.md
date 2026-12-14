@@ -8,12 +8,12 @@
 ## 1. Scaffold
 - [ ] 1.1 Cargo workspace: `whitepaper-server`, `-core`, `-db`, `-ingest`, `-cli`
 - [ ] 1.2 `frontend/` Vite + Preact + TS; embed build via rust-embed
-- [ ] 1.3 CI: fmt, clippy, test, audit/deny, frontend typecheck/build/size budget
+- [ ] 1.3 CI: fmt, clippy, test, frontend typecheck/build/size budget
 - [ ] 1.4 Dockerfile (multi-stage, trixie-slim, tesseract-eng), compose example
 
 ## 2. Core
 - [ ] 2.1 SQLite schema + migrations (ID-preserving), WAL, pool
-- [ ] 2.2 Config (`PAPERLESS_*`), logging, graceful shutdown
+- [ ] 2.2 Config (`PAPERLESS_*`), logging, graceful shutdown, CLI (`serve`, `import`, `export`, `reindex`, `user`), pre-migration snapshot
 - [ ] 2.3 Auth: users/groups/tokens/sessions/permissions, query-level permission filtering
 
 ## 3. API (drive by conformance suite)
@@ -41,7 +41,7 @@
 - [ ] 6.3 a11y, themes, bundle budget
 
 ## 7. Migration
-- [ ] 7.1 Exporter/importer; 7.2 token + password continuity; 7.3 direct-DB import (optional)
+- [ ] 7.1 `export` / `import` commands; 7.2 token + password continuity
 
 ## 8. Verification
 - [ ] 8.1 Conformance suite green; 8.2 real-client smoke tests (Paperless Mobile, Swift Paperless, HA)

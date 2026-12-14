@@ -31,8 +31,7 @@ shipped as one small Docker image.
 | Spec tooling | OpenSpec CLI | 2.4.1 |
 | Container base | Debian trixie-slim (needs tesseract) | latest |
 
-Rule: every dependency is pinned to the latest stable release when added; a CI job
-(`cargo outdated`/`npm outdated`) fails on stale majors.
+Rule: every dependency is pinned to the latest stable release when added.
 
 ## Conventions
 - Spec-driven: behavior changes go through `openspec/changes/<id>/` (proposal → design → tasks → spec deltas), then are archived into `openspec/specs/`.
