@@ -13,7 +13,6 @@ pub struct Config {
     pub consumer_ignore: Vec<String>,
     pub ocr_mode: OcrMode,
     pub ocr_language: String,
-    pub ocr_models_dir: PathBuf,
     pub task_workers: usize,
     pub filename_format: Option<String>,
     pub admin_user: Option<String>,
@@ -78,9 +77,6 @@ impl Config {
         .max(1);
         Ok(Self {
             bind: format!("{bind}:{port}"),
-            ocr_models_dir: var("PAPERLESS_OCR_MODELS_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| data_dir.join("models")),
             data_dir,
             media_root,
             consumption_dir,

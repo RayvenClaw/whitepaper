@@ -9,7 +9,7 @@
 - [x] 1.1 Cargo workspace: `whitepaper-server`, `-core`, `-db`, `-ingest`, `-cli` — deviation: single crate with modules (split into a workspace only if build times demand it)
 - [x] 1.2 `frontend/` Vite + Preact + TS; embed build via rust-embed
 - [x] 1.3 CI: fmt, clippy, test, frontend typecheck/build/size budget — workflow in .github/workflows/ci.yml (not yet run: no remote)
-- [x] 1.4 Dockerfile (multi-stage, trixie-slim, bundled OCR models, pdfium), compose example; measure compressed size, compare Debian vs Alpine, update the budget in `performance` from data — Dockerfile + compose written; measured: 55.3 MB compressed, 188 MB on disk (with pdfium) (Debian trixie-slim); idle RSS 25 MB, ~52 MB after ingesting a document (MIMALLOC_PURGE_DELAY=0); Alpine not compared because the budget is met
+- [x] 1.4 Dockerfile (multi-stage, trixie-slim, Tesseract with deu/eng data, pdfium), compose example; measure compressed size, compare Debian vs Alpine, update the budget in `performance` from data — Dockerfile + compose written; measured: 84.9 MB compressed, 306 MB on disk (Tesseract deu+eng + pdfium) (Debian trixie-slim); idle RSS 25 MB, ~52 MB after ingesting a document (MIMALLOC_PURGE_DELAY=0); Alpine not compared because the budget is met
 
 ## 2. Core
 - [x] 2.1 SQLite schema + migrations (ID-preserving), WAL, pool
@@ -28,7 +28,7 @@
 - [x] 4.1 Job queue + tasks API + crash recovery
 - [x] 4.2 post_document streaming upload, hashing, duplicates
 - [x] 4.3a PDF text-layer extraction, thumbnails, page count — thumbnails are rendered with pdfium (bundled shared library, loaded at runtime); a drawn placeholder is used only when the library is missing
-- [ ] 4.3b Neural OCR: rten + ocrs models, orientation/skew, confidence, `Ocr` trait; benchmark corpus (CER, s/page) and language-pack coverage; spike to confirm handwriting/multilingual limits — engine, orientation (0/90/180/270) and heuristic confidence done; skew correction, benchmark corpus (CER, s/page), language packs and the handwriting spike are still open
+- [ ] 4.3b OCR with Tesseract (`deu+eng`): word boxes, OSD-based rotation fix (90°/180° verified), confidence, startup language check — still open: skew correction and a benchmark corpus (CER, s/page) on real documents
 - [x] 4.3c Searchable-PDF writer (image + invisible text layer via lopdf); scanned-PDF embedded-image reuse; pdfium fallback for non-image pages — writer, embedded-image reuse and pdfium rasterising for pages without an embedded image (verified with `PAPERLESS_OCR_MODE=force` on a text PDF)
 - [x] 4.4 Consume-dir watcher — polling watcher (3 s, size/mtime stable check) instead of inotify
 - [x] 4.5 Matching engine incl. pure-Rust auto classifier (TF-IDF + linear/NB, persisted, background retrain)

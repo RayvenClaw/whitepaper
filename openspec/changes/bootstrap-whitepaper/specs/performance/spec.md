@@ -1,7 +1,11 @@
 ## ADDED Requirements
 
 ### Requirement: Resource budgets
-On a reference machine (2 vCPU, 2 GB RAM, SSD) with 100 000 documents, whitepaper SHALL meet: idle RSS ≤ 60 MB (excl. the on-demand OCR worker, which exits when idle), cold start ≤ 1 s to serving, Docker image ≤ 80 MB compressed (including OCR models; measured 55.3 MB compressed / 188 MB on disk on 2026-12-14 with debian:trixie-slim, including pdfium, so the original 250 MB target was tightened), document list page (25) p95 ≤ 150 ms, full-text search p95 ≤ 150 ms, thumbnail fetch p95 ≤ 10 ms.
+On a reference machine (2 vCPU, 2 GB RAM, SSD) with 100 000 documents, whitepaper SHALL meet: idle RSS ≤ 60 MB (excl. Tesseract subprocesses, which exist only while a page is being recognised), cold start ≤ 1 s to serving, Docker image ≤ 120 MB compressed (with Tesseract German and English data and pdfium), document list page (25) p95 ≤ 150 ms, full-text search p95 ≤ 150 ms, thumbnail fetch p95 ≤ 10 ms.
+
+#### Scenario: Image size
+- **WHEN** the image is built with `OCR_LANGS="deu eng"` on debian:trixie-slim (2026-12-14)
+- **THEN** it measures 84.9 MB compressed / 306 MB on disk (the pure-Rust OCR variant was 55 MB; Tesseract added about 30 MB compressed)
 
 #### Scenario: Reference measurements
 - **WHEN** measured as follows: 2026-12-14 (6-core dev VM, synthetic 100 000 documents / 1.3 GB database, 200 correspondents, 100 tags): list page ≈ 85 ms (originally targeted 50 ms; dominated by the visibility-filtered count over 100 k wide rows, so the budget was relaxed), full-text and `text` search 2–7 ms, autocomplete 6 ms, entity lists 1–100 ms, idle RSS 25 MB, ≈ 50 MB under load. Thumbnail latency is not yet measured.
@@ -12,7 +16,7 @@ On a reference machine (2 vCPU, 2 GB RAM, SSD) with 100 000 documents, whitepape
 - **THEN** CI fails and reports the regression
 
 ### Requirement: OCR throughput and accuracy
-On the reference machine, neural OCR of an A4 300-dpi page SHALL complete in ≤ 5 s CPU time, and a benchmark corpus of clean scans, photos and receipts SHALL reach a character error rate ≤ 3% on the default language pack; both are CI-tracked and revised from the first measurement.
+On the reference machine, Tesseract OCR of an A4 300-dpi page SHALL complete in ≤ 10 s wall time on 2 vCPUs, and a benchmark corpus of clean German and English scans, photos and receipts SHALL reach a character error rate ≤ 3%; both are CI-tracked and revised from the first measurement.
 
 #### Scenario: Accuracy regression
 - **WHEN** a model or pipeline change raises the corpus error rate by more than 0.5 points

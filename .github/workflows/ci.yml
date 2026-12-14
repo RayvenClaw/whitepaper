@@ -9,6 +9,7 @@ jobs:
         with: { components: "clippy, rustfmt" }
       - uses: actions/setup-node@v4
         with: { node-version: 26 }
+      - run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-deu tesseract-ocr-eng tesseract-ocr-osd
       - run: cd frontend && npm ci && npm run build
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings

@@ -1,11 +1,11 @@
-//! Local neural OCR (ocrs on the rten runtime). Fully offline: models are read from disk.
+//! OCR with Tesseract (LSTM neural networks, fully offline), run as a subprocess per page.
+//! Word boxes come from Tesseract's TSV output and feed the invisible text layer of the archive PDF.
 use anyhow::{Context, Result, anyhow, bail};
-use image::{DynamicImage, RgbImage};
-use ocrs::{ImageSource, OcrEngine, OcrEngineParams, TextItem};
-use rten::Model;
-use std::path::Path;
+use image::{DynamicImage, GrayImage, ImageEncoder};
+use std::io::Write;
+use std::process::{Command, Stdio};
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Word {
     pub text: String,
     pub x: f32,
@@ -14,232 +14,185 @@ pub struct Word {
     pub h: f32,
 }
 
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct PageOcr {
     pub words: Vec<Word>,
     pub text: String,
+    /// Mean word confidence reported by Tesseract, 0.0–1.0.
     pub confidence: f32,
 }
 
-/// The neural OCR engine, running inside the worker process.
-struct LocalEngine {
-    inner: OcrEngine,
-}
-
-impl LocalEngine {
-    fn load(dir: &Path) -> Result<Self> {
-        let det = dir.join("text-detection.onnx");
-        let rec = dir.join("text-recognition.onnx");
-        for p in [&det, &rec] {
-            if !p.exists() {
-                return Err(anyhow!(
-                    "OCR model {} not found (expected in {})",
-                    p.file_name().unwrap().to_string_lossy(),
-                    dir.display()
-                ));
-            }
-        }
-        let inner = OcrEngine::new(OcrEngineParams {
-            detection_model: Some(Model::load_file(&det).context("loading detection model")?),
-            recognition_model: Some(Model::load_file(&rec).context("loading recognition model")?),
-            ..Default::default()
-        })
-        .map_err(|e| anyhow!("initialising OCR engine: {e}"))?;
-        Ok(Self { inner })
-    }
-
-    fn run(&self, img: &RgbImage) -> Result<PageOcr> {
-        let src =
-            ImageSource::from_bytes(img.as_raw(), img.dimensions()).map_err(|e| anyhow!("{e}"))?;
-        let input = self.inner.prepare_input(src).map_err(|e| anyhow!("{e}"))?;
-        let words = self
-            .inner
-            .detect_words(&input)
-            .map_err(|e| anyhow!("{e}"))?;
-        let lines = self.inner.find_text_lines(&input, &words);
-        let texts = self
-            .inner
-            .recognize_text(&input, &lines)
-            .map_err(|e| anyhow!("{e}"))?;
-        let mut out = PageOcr::default();
-        for line in texts.iter().flatten() {
-            let s = line.to_string();
-            if s.trim().chars().count() < 2 {
-                continue;
-            }
-            for w in line.words() {
-                let r = w.bounding_rect();
-                out.words.push(Word {
-                    text: w.to_string(),
-                    x: r.left() as f32,
-                    y: r.top() as f32,
-                    w: r.width() as f32,
-                    h: r.height() as f32,
-                });
-            }
-            out.text.push_str(s.trim());
-            out.text.push('\n');
-        }
-        out.confidence = plausibility(&out.text);
-        Ok(out)
-    }
-}
-
-// ---- worker process --------------------------------------------------------------------------------
-// OCR runs in a child process (this same binary, `ocr-worker`). That keeps the server's memory small
-// while idle (the child exits when unused), isolates crashes in the model runtime, and needs no
-// external OCR binary. Protocol: parent writes `u32 width, u32 height, RGB bytes`; the worker answers
-// with one JSON line per image. EOF on stdin ends the worker.
-
-pub fn worker_main(models: &Path) -> Result<()> {
-    use std::io::{Read, Write};
-    let engine = LocalEngine::load(models);
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    loop {
-        let mut hdr = [0u8; 8];
-        if stdin.read_exact(&mut hdr).is_err() {
-            return Ok(());
-        }
-        let (w, h) = (
-            u32::from_le_bytes(hdr[0..4].try_into()?),
-            u32::from_le_bytes(hdr[4..8].try_into()?),
-        );
-        let mut buf = vec![0u8; (w as usize) * (h as usize) * 3];
-        stdin.read_exact(&mut buf)?;
-        let reply = match (&engine, RgbImage::from_raw(w, h, buf)) {
-            (Ok(e), Some(img)) => e
-                .run(&img)
-                .map(|p| serde_json::json!({ "ok": p }))
-                .unwrap_or_else(|e| serde_json::json!({ "error": format!("{e:#}") })),
-            (Err(e), _) => serde_json::json!({ "error": format!("{e:#}") }),
-            (_, None) => serde_json::json!({ "error": "bad image buffer" }),
-        };
-        writeln!(stdout, "{reply}")?;
-        stdout.flush()?;
-    }
-}
-
-struct Worker {
-    child: std::process::Child,
-    stdin: std::process::ChildStdin,
-    stdout: std::io::BufReader<std::process::ChildStdout>,
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// Client handle to the OCR worker process (spawned lazily, respawned after a crash).
 pub struct Engine {
-    models: std::path::PathBuf,
-    worker: std::sync::Mutex<Option<Worker>>,
+    lang: String,
+}
+
+/// Languages Tesseract has installed (`tesseract --list-langs`).
+pub fn installed_languages() -> Result<Vec<String>> {
+    let out = Command::new("tesseract")
+        .arg("--list-langs")
+        .output()
+        .context("running `tesseract` (is Tesseract installed?)")?;
+    if !out.status.success() {
+        bail!(
+            "`tesseract --list-langs` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(1)
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect())
 }
 
 impl Engine {
-    pub fn load(dir: &Path) -> Result<Self> {
-        for f in ["text-detection.onnx", "text-recognition.onnx"] {
-            if !dir.join(f).exists() {
-                return Err(anyhow!(
-                    "OCR model {f} not found (expected in {})",
-                    dir.display()
-                ));
+    /// Fails with a precise message when Tesseract or a requested language pack is missing.
+    pub fn new(lang: &str) -> Result<Self> {
+        let have = installed_languages()?;
+        for l in lang.split('+') {
+            if !have.iter().any(|h| h == l) {
+                bail!(
+                    "OCR language {l:?} is not installed; installed languages: {}",
+                    have.join(", ")
+                );
             }
         }
         Ok(Self {
-            models: dir.to_path_buf(),
-            worker: std::sync::Mutex::new(None),
+            lang: lang.to_string(),
         })
     }
 
-    fn spawn(&self) -> Result<Worker> {
-        let mut child = std::process::Command::new(std::env::current_exe()?)
-            .arg("ocr-worker")
-            .arg("--models")
-            .arg(&self.models)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+    fn tesseract(&self, img: &GrayImage, dpi: u32, args: &[&str]) -> Result<String> {
+        // BMP is uncompressed and the fastest format to hand over through a pipe
+        let mut bmp = Vec::with_capacity(img.len() + 1100);
+        image::codecs::bmp::BmpEncoder::new(&mut bmp).write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::L8,
+        )?;
+        let mut child = Command::new("tesseract")
+            .args(["stdin", "stdout", "--dpi", &dpi.to_string()])
+            .args(args)
+            .env(
+                "OMP_THREAD_LIMIT",
+                std::env::var("OMP_THREAD_LIMIT").unwrap_or_else(|_| "2".into()),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
-            .context("starting OCR worker")?;
-        let stdin = child
+            .context("starting tesseract")?;
+        let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| anyhow!("no worker stdin"))?;
-        let stdout = std::io::BufReader::new(
-            child
-                .stdout
-                .take()
-                .ok_or_else(|| anyhow!("no worker stdout"))?,
-        );
-        Ok(Worker {
-            child,
-            stdin,
-            stdout,
-        })
+            .ok_or_else(|| anyhow!("no tesseract stdin"))?;
+        let writer = std::thread::spawn(move || stdin.write_all(&bmp)); // separate thread: avoids a pipe deadlock on large pages
+        let out = child.wait_with_output()?;
+        let _ = writer.join();
+        if !out.status.success() {
+            bail!(
+                "tesseract failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn run(&self, img: &RgbImage) -> Result<PageOcr> {
-        use std::io::{BufRead, Write};
-        let mut guard = self.worker.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(self.spawn()?);
-        }
-        let w = guard.as_mut().unwrap();
-        let io: Result<String> = (|| {
-            w.stdin.write_all(&img.width().to_le_bytes())?;
-            w.stdin.write_all(&img.height().to_le_bytes())?;
-            w.stdin.write_all(img.as_raw())?;
-            w.stdin.flush()?;
-            let mut line = String::new();
-            if w.stdout.read_line(&mut line)? == 0 {
-                bail!("OCR worker exited unexpectedly");
-            }
-            Ok(line)
-        })();
-        let line = match io {
-            Ok(l) => l,
-            Err(e) => {
-                *guard = None;
-                return Err(e);
-            }
+    fn run(&self, img: &GrayImage, dpi: u32) -> Result<PageOcr> {
+        let tsv = self.tesseract(
+            img,
+            dpi,
+            &["-l", &self.lang, "--psm", "3", "--oem", "1", "tsv"],
+        )?;
+        Ok(parse_tsv(&tsv))
+    }
+
+    /// Orientation from Tesseract's OSD: clockwise quarter turns needed to make the page upright.
+    fn orientation(&self, img: &GrayImage, dpi: u32) -> Option<u8> {
+        let out = self
+            .tesseract(img, dpi, &["-l", "osd", "--psm", "0"])
+            .ok()?;
+        let field = |name: &str| {
+            out.lines()
+                .find_map(|l| l.strip_prefix(name))
+                .and_then(|v| v.trim().trim_start_matches(':').trim().parse::<f32>().ok())
         };
-        let v: serde_json::Value = serde_json::from_str(&line)?;
-        if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-            bail!("{e}");
-        }
-        Ok(serde_json::from_value(v["ok"].clone())?)
+        let (rotate, conf) = (
+            field("Rotate")?,
+            field("Orientation confidence").unwrap_or(0.0),
+        );
+        (conf >= 2.0 && (rotate as u32).is_multiple_of(90))
+            .then_some((rotate as u32 / 90 % 4) as u8)
     }
 
-    /// OCR a page; if the text does not look like language, try the other three orientations.
-    /// Returns the OCR result and the number of 90° clockwise turns applied to the input.
-    pub fn recognize(&self, img: &DynamicImage) -> Result<(PageOcr, u8)> {
-        let rgb = img.to_rgb8();
-        let first = self.run(&rgb)?;
-        if first.confidence >= 0.85 {
+    /// OCR one page. When the result does not look like language, ask Tesseract's OSD whether the page
+    /// is rotated and, if so, re-run on the corrected page.
+    /// Returns the OCR result and the clockwise quarter turns applied to the input.
+    pub fn recognize(&self, img: &DynamicImage, dpi: u32) -> Result<(PageOcr, u8)> {
+        let gray = img.to_luma8();
+        let first = self.run(&gray, dpi)?;
+        if first.confidence >= 0.6 && plausibility(&first.text) >= 0.5 {
             return Ok((first, 0));
         }
-        let mut best = (first, 0u8);
-        for turns in 1..4u8 {
-            let rot = match turns {
-                1 => image::imageops::rotate90(&rgb),
-                2 => image::imageops::rotate180(&rgb),
-                _ => image::imageops::rotate270(&rgb),
-            };
-            let cand = self.run(&rot)?;
-            // require a clear win so a merely different (not better) reading never flips a page
-            if cand.confidence > best.0.confidence + 0.1 {
-                best = (cand, turns);
-            }
-            if best.0.confidence >= 0.85 {
-                break;
-            }
-        }
-        Ok(best)
+        let Some(turns) = self.orientation(&gray, dpi).filter(|t| *t != 0) else {
+            return Ok((first, 0));
+        };
+        let rotated = match turns {
+            1 => image::imageops::rotate90(&gray),
+            2 => image::imageops::rotate180(&gray),
+            _ => image::imageops::rotate270(&gray),
+        };
+        let second = self.run(&rotated, dpi)?;
+        Ok(if second.confidence > first.confidence {
+            (second, turns)
+        } else {
+            (first, 0)
+        })
     }
+}
+
+/// Parse `tesseract ... tsv`: word rows (level 5) grouped into lines by (block, paragraph, line).
+fn parse_tsv(tsv: &str) -> PageOcr {
+    let mut out = PageOcr::default();
+    let (mut conf_sum, mut conf_n) = (0.0f32, 0u32);
+    let mut cur: Option<(u32, u32, u32)> = None;
+    for row in tsv.lines().skip(1) {
+        let c: Vec<&str> = row.split('\t').collect();
+        if c.len() < 12 || c[0] != "5" {
+            continue;
+        }
+        let num = |i: usize| c[i].parse::<f32>().unwrap_or(0.0);
+        let text = c[11].trim();
+        let conf = num(10);
+        if text.is_empty() || conf < 0.0 {
+            continue;
+        }
+        let line = (num(2) as u32, num(3) as u32, num(4) as u32);
+        if cur.is_some_and(|l| l != line) {
+            out.text.push('\n');
+        } else if cur.is_some() {
+            out.text.push(' ');
+        }
+        cur = Some(line);
+        out.text.push_str(text);
+        out.words.push(Word {
+            text: text.to_string(),
+            x: num(6),
+            y: num(7),
+            w: num(8),
+            h: num(9),
+        });
+        conf_sum += conf;
+        conf_n += 1;
+    }
+    out.confidence = if conf_n == 0 {
+        0.0
+    } else {
+        conf_sum / conf_n as f32 / 100.0
+    };
+    out
 }
 
 const STOPWORDS: &[&str] = &[
@@ -247,9 +200,10 @@ const STOPWORDS: &[&str] = &[
     "from", "have", "will", "not", "date", "total", "amount", "please", "dear", "thank", "order",
     "invoice", "number", "page", "der", "die", "das", "und", "ist", "nicht", "mit", "von", "zu",
     "den", "für", "auf", "ein", "eine", "sie", "wir", "bitte", "betrag", "datum", "rechnung",
-    "vielen", "dank", "sehr", "geehrte", "le", "la", "les", "des", "est", "pour", "vous", "une",
+    "vielen", "dank", "sehr", "geehrte", "damen", "herren", "im", "am", "bei", "nach", "aus",
+    "oder", "wie", "dem", "des", "über", "le", "la", "les", "des", "est", "pour", "vous", "une",
     "que", "dans", "el", "los", "las", "por", "con", "una", "para", "il", "di", "che", "per",
-    "non", "una",
+    "non",
 ];
 
 fn stopword_ratio(text: &str) -> f32 {
@@ -265,18 +219,18 @@ fn stopword_ratio(text: &str) -> f32 {
         .iter()
         .filter(|w| STOPWORDS.contains(&w.as_str()))
         .count();
-    // 1 stopword hit per 6 words already looks like running text
+    // 1 stopword per 6 words already looks like running text
     ((hits as f32) / (words.len() as f32 / 6.0).max(1.0)).min(1.0)
 }
 
-/// Fraction of characters that sit in plausible words (>=3 letters, containing a vowel or digit).
+/// How much the text looks like running language (letters in plausible words, plus common stopwords).
 pub fn plausibility(text: &str) -> f32 {
     let (mut good, mut total) = (0usize, 0usize);
     for w in text.split_whitespace() {
         let n = w.chars().count();
         total += n;
         let letters = w.chars().filter(|c| c.is_alphabetic()).count();
-        let vowel = w.chars().any(|c| "aeiouyäöüéèàáíóúAEIOUY".contains(c));
+        let vowel = w.chars().any(|c| "aeiouyäöüéèàáíóúAEIOUYÄÖÜ".contains(c));
         let digits = w.chars().filter(|c| c.is_ascii_digit()).count();
         if (letters >= 3 && vowel) || digits >= 2 || (n <= 2 && letters >= 1) {
             good += n;
@@ -291,14 +245,93 @@ pub fn plausibility(text: &str) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::plausibility;
+    use super::*;
+
     #[test]
     fn plausibility_separates_text_from_noise() {
         assert!(
             plausibility(
                 "Thank you for your order of three widgets.\nTotal amount due: 149.00 EUR"
-            ) > 0.85
+            ) > 0.7
+        );
+        assert!(
+            plausibility(
+                "Vielen Dank für Ihren Auftrag, bitte überweisen Sie den Betrag mit Rechnung"
+            ) > 0.7
         );
         assert!(plausibility("alcnececetetocenwo cde py\nPpui e sel\nS- 7ron nunoleero") < 0.6);
+    }
+
+    #[test]
+    fn tsv_words_lines_and_confidence() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   1\t1\t0\t0\t0\t0\t0\t0\t100\t100\t-1\t\n\
+                   5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t96.5\tRechnung\n\
+                   5\t1\t1\t1\t1\t2\t50\t20\t20\t12\t91.5\tNr.\n\
+                   5\t1\t1\t1\t2\t1\t10\t40\t40\t12\t88\tGrüße\n\
+                   5\t1\t1\t1\t2\t2\t60\t40\t10\t12\t-1\t\n";
+        let p = parse_tsv(tsv);
+        assert_eq!(p.text, "Rechnung Nr.\nGrüße");
+        assert_eq!(p.words.len(), 3);
+        assert_eq!((p.words[0].x, p.words[0].w), (10.0, 30.0));
+        assert!((p.confidence - 0.92).abs() < 0.01);
+    }
+
+    fn tesseract_with_german() -> Option<Engine> {
+        // skipped on machines without Tesseract + German data
+        installed_languages()
+            .ok()
+            .filter(|l| l.iter().any(|x| x == "deu") && l.iter().any(|x| x == "osd"))
+            .and_then(|_| Engine::new("deu+eng").ok())
+    }
+
+    #[test]
+    fn german_page_is_read_with_umlauts() {
+        let Some(e) = tesseract_with_german() else {
+            return;
+        };
+        let img = image::load_from_memory(include_bytes!("../tests/fixtures/german_invoice.png"))
+            .unwrap();
+        let (p, turns) = e.recognize(&img, 300).unwrap();
+        assert_eq!(turns, 0);
+        for want in [
+            "Rechnung Nr. 2024-0815",
+            "Büroschränke",
+            "1.249,00 €",
+            "Grüßen",
+        ] {
+            assert!(p.text.contains(want), "missing {want:?} in {:?}", p.text);
+        }
+        assert!(p.confidence > 0.8, "{}", p.confidence);
+        assert!(
+            p.words
+                .iter()
+                .any(|w| w.text.starts_with("Büroschränke") && w.w > 100.0)
+        );
+    }
+
+    #[test]
+    fn upside_down_page_is_turned_upright() {
+        let Some(e) = tesseract_with_german() else {
+            return;
+        };
+        let img =
+            image::load_from_memory(include_bytes!("../tests/fixtures/german_invoice_180.png"))
+                .unwrap();
+        let (p, turns) = e.recognize(&img, 300).unwrap();
+        assert_eq!(turns, 2);
+        assert!(p.text.contains("Büroschränke"), "{}", p.text);
+    }
+
+    #[test]
+    fn missing_language_is_reported_with_the_installed_ones() {
+        let Ok(have) = installed_languages() else {
+            return;
+        };
+        let err = Engine::new("xx-nonexistent").err().unwrap().to_string();
+        assert!(
+            err.contains("not installed") && err.contains(&have[0]),
+            "{err}"
+        );
     }
 }

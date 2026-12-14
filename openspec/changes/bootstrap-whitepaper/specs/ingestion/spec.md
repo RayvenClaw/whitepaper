@@ -14,16 +14,24 @@ The server SHALL ingest PDF, PNG, JPEG, TIFF, WebP, GIF, BMP, plain text and Mar
 - **WHEN** a `.docx` is uploaded and no converter is installed
 - **THEN** the task ends in FAILURE with a message naming the missing converter
 
-### Requirement: Local neural OCR
-Text extraction from images and scanned pages SHALL use in-process neural text detection and recognition models running locally on CPU, with no network access and no external OCR binary. Models SHALL ship in the image, and `PAPERLESS_OCR_LANGUAGE` SHALL select the model pack(s).
+### Requirement: Local OCR with Tesseract
+Text extraction from images and scanned pages SHALL use Tesseract (LSTM engine) running locally with no network access. `PAPERLESS_OCR_LANGUAGE` SHALL select the languages (e.g. `deu+eng`); the container SHALL ship German and English data and allow more at build time. Word-level confidence SHALL be recorded per page.
+
+#### Scenario: German document
+- **WHEN** a scan of a German invoice containing "Büroschränke", "Grüßen" and "1.249,00 €" is uploaded with `deu+eng`
+- **THEN** the extracted text contains those words with their umlauts, ß and €, and a search for "buroschranke" finds the document
 
 #### Scenario: Offline operation
 - **WHEN** the container has no network access and a photo of a receipt is uploaded
 - **THEN** its text is extracted successfully and no outbound connection is attempted
 
 #### Scenario: Language pack missing
-- **WHEN** `PAPERLESS_OCR_LANGUAGE` names a language with no installed model pack
-- **THEN** startup fails with a message listing installed packs
+- **WHEN** `PAPERLESS_OCR_LANGUAGE` names a language Tesseract does not have installed
+- **THEN** startup fails with a message listing the installed languages
+
+#### Scenario: Tesseract missing
+- **WHEN** the `tesseract` binary is not installed
+- **THEN** documents are still stored, text extraction is skipped and a warning is logged
 
 ### Requirement: Every image becomes a searchable PDF
 Every ingested image, and every scanned PDF page lacking a text layer, SHALL be turned into a searchable PDF archive copy consisting of the page image plus an invisible text layer positioned from detected word boxes. The original file SHALL be kept unmodified and remain downloadable via `?original=true`.

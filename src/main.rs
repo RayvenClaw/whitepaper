@@ -57,12 +57,6 @@ enum Cmd {
     Healthcheck,
     /// Rebuild the full-text index
     Reindex,
-    /// Internal: OCR worker process (spawned by the server)
-    #[command(hide = true)]
-    OcrWorker {
-        #[arg(long)]
-        models: std::path::PathBuf,
-    },
     /// Manage users
     User {
         #[command(subcommand)]
@@ -134,6 +128,7 @@ async fn main() -> Result<()> {
     match cli.cmd.unwrap_or(Cmd::Serve) {
         Cmd::Serve => {
             let st = state_from_env().await?;
+            check_ocr(&st.cfg)?;
             auth::ensure_admin(&st.pool, &st.cfg).await?;
             ingest::spawn_background(st.clone());
             let app: Router = api::router(st.clone())
@@ -163,7 +158,6 @@ async fn main() -> Result<()> {
                 buf.lines().next().unwrap_or("")
             );
         }
-        Cmd::OcrWorker { models } => ocr::worker_main(&models)?,
         Cmd::Reindex => {
             let st = state_from_env().await?;
             println!(
@@ -214,6 +208,29 @@ async fn main() -> Result<()> {
         Cmd::Import { dir, force } => {
             let st = state_from_env().await?;
             migrate::import(&st, &dir, force).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A misspelt or missing OCR language is a configuration error worth failing fast on; a missing
+/// Tesseract only disables text extraction (documents are still stored).
+fn check_ocr(cfg: &config::Config) -> Result<()> {
+    if cfg.ocr_mode == config::OcrMode::Off {
+        return Ok(());
+    }
+    match ocr::installed_languages() {
+        Err(e) => tracing::warn!("OCR disabled: {e:#}"),
+        Ok(have) => {
+            for l in cfg.ocr_language.split('+') {
+                anyhow::ensure!(
+                    have.iter().any(|h| h == l),
+                    "PAPERLESS_OCR_LANGUAGE={:?}: language {l:?} is not installed; installed: {}",
+                    cfg.ocr_language,
+                    have.join(", ")
+                );
+            }
+            tracing::info!("OCR: Tesseract, languages {}", cfg.ocr_language);
         }
     }
     Ok(())

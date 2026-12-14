@@ -28,11 +28,11 @@ shipped as one small Docker image.
 | Passwords | argon2 | 0.6 |
 | Images | image | 0.25.x |
 | PDF page ops + searchable-PDF text layer | lopdf | 0.48.0 |
-| Neural OCR runtime / pipeline | rten / ocrs (no stable `ort`) | 0.28.0 / 0.14.0 |
+| OCR | Tesseract (system package, LSTM engine, `deu`+`eng` data) | 5.5.0 |
 | PDF rasterising (non-image pages only) | pdfium-render | 0.9.7 |
 | Frontend | Preact + TypeScript + Vite | 11.3.0 / 7.0.2 / 8.4.2 |
 | Spec tooling | OpenSpec CLI | 2.4.1 |
-| Container base | Debian trixie-slim (pdfium + bundled OCR models) | latest |
+| Container base | Debian trixie-slim (Tesseract + pdfium) | latest |
 
 Rule: every dependency is pinned to the latest stable release when added.
 

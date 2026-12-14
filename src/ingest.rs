@@ -14,53 +14,22 @@ use std::{
     collections::HashSet,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+    sync::{Arc, OnceLock},
+    time::Duration,
 };
 
-/// The OCR engine (~hundreds of MB while loaded) is created on demand and dropped after a period
-/// of inactivity, so an idle server stays small.
-static ENGINE: Mutex<Option<(Arc<Engine>, Instant)>> = Mutex::new(None);
-static ENGINE_FAILED: Mutex<Option<(String, Instant)>> = Mutex::new(None);
-const ENGINE_IDLE: Duration = Duration::from_secs(45);
-
+/// The OCR engine is a thin handle around Tesseract; availability and language packs are checked once.
 fn engine(st: &AppState) -> Option<Arc<Engine>> {
-    let mut slot = ENGINE.lock().unwrap();
-    if let Some((e, last)) = slot.as_mut() {
-        *last = Instant::now();
-        return Some(e.clone());
-    }
-    if let Some((msg, at)) = ENGINE_FAILED.lock().unwrap().as_ref()
-        && at.elapsed() < Duration::from_secs(60)
-    {
-        tracing::warn!("OCR unavailable: {msg}");
-        return None;
-    }
-    match Engine::load(&st.cfg.ocr_models_dir) {
-        Ok(e) => {
-            let e = Arc::new(e);
-            *slot = Some((e.clone(), Instant::now()));
-            Some(e)
-        }
-        Err(err) => {
-            let msg = format!("{err:#}");
-            tracing::warn!("OCR unavailable: {msg}");
-            *ENGINE_FAILED.lock().unwrap() = Some((msg, Instant::now()));
-            None
-        }
-    }
-}
-
-fn evict_idle_engine() {
-    let mut slot = ENGINE.lock().unwrap();
-    if slot
-        .as_ref()
-        .is_some_and(|(e, last)| last.elapsed() > ENGINE_IDLE && Arc::strong_count(e) == 1)
-    {
-        *slot = None;
-
-        tracing::debug!("OCR engine unloaded after idle period");
-    }
+    static ENGINE: OnceLock<Option<Arc<Engine>>> = OnceLock::new();
+    ENGINE
+        .get_or_init(|| match Engine::new(&st.cfg.ocr_language) {
+            Ok(e) => Some(Arc::new(e)),
+            Err(err) => {
+                tracing::warn!("OCR unavailable: {err:#}");
+                None
+            }
+        })
+        .clone()
 }
 
 // ---- queue -------------------------------------------------------------------------------------------------
@@ -144,12 +113,6 @@ pub fn spawn_background(st: AppState) {
         tokio::spawn(worker(st.clone()));
     }
     tokio::spawn(consume_watcher(st.clone()));
-    tokio::spawn(async {
-        loop {
-            tokio::time::sleep(Duration::from_secs(15)).await;
-            evict_idle_engine();
-        }
-    });
     tokio::spawn(maintenance(st));
 }
 
@@ -453,32 +416,33 @@ pub fn extract(st: &AppState, bytes: &[u8], mime: &str, name: &str) -> Result<Ex
     } else {
         engine(st)
     };
-    let ocr_page =
-        |s: &Src, notes: &mut Vec<String>| -> (ocr::PageOcr, DynamicImage, Option<Vec<u8>>) {
-            match &eng {
-                Some(e) => match e.recognize(&s.img) {
-                    Ok((o, 0)) => (o, s.img.clone(), s.jpeg.clone()),
-                    Ok((o, turns)) => {
-                        let rotated = match turns {
-                            1 => s.img.rotate90(),
-                            2 => s.img.rotate180(),
-                            _ => s.img.rotate270(),
-                        };
-                        (o, rotated, None)
-                    }
-                    Err(err) => {
-                        notes.push(format!("OCR failed: {err:#}"));
-                        (ocr::PageOcr::default(), s.img.clone(), s.jpeg.clone())
-                    }
-                },
-                None => {
-                    if mode != crate::config::OcrMode::Off && notes.is_empty() {
-                        notes.push("OCR models unavailable: text not extracted".into());
-                    }
+    let ocr_page = |s: &Src,
+                    notes: &mut Vec<String>|
+     -> (ocr::PageOcr, DynamicImage, Option<Vec<u8>>) {
+        match &eng {
+            Some(e) => match e.recognize(&s.img, dpi_for(&s.img) as u32) {
+                Ok((o, 0)) => (o, s.img.clone(), s.jpeg.clone()),
+                Ok((o, turns)) => {
+                    let rotated = match turns {
+                        1 => s.img.rotate90(),
+                        2 => s.img.rotate180(),
+                        _ => s.img.rotate270(),
+                    };
+                    (o, rotated, None)
+                }
+                Err(err) => {
+                    notes.push(format!("OCR failed: {err:#}"));
                     (ocr::PageOcr::default(), s.img.clone(), s.jpeg.clone())
                 }
+            },
+            None => {
+                if mode != crate::config::OcrMode::Off && notes.is_empty() {
+                    notes.push("OCR unavailable (Tesseract missing or language not installed): text not extracted".into());
+                }
+                (ocr::PageOcr::default(), s.img.clone(), s.jpeg.clone())
             }
-        };
+        }
+    };
     let build_archive = |pages: Vec<OcrPage>, title: &str| -> Result<(Vec<u8>, String, f32)> {
         let mut content = String::new();
         let mut conf = 0.0;

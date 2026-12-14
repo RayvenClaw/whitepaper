@@ -1,7 +1,7 @@
 # whitepaper
 
 A lean, drop-in replacement for [paperless-ngx](https://github.com/paperless-ngx/paperless-ngx): one Rust binary,
-an embedded Preact web UI, SQLite, and **local neural OCR** — no Redis, Celery, Postgres or Python.
+an embedded Preact web UI, SQLite, and **local OCR** — no Redis, Celery, Postgres or Python.
 It speaks the paperless-ngx REST API, so existing mobile apps, scanner scripts and integrations keep working.
 
 ```sh
@@ -10,8 +10,9 @@ docker compose up -d        # http://localhost:8000  (admin / the password from 
 
 * **API**: `/api/...` is paperless-ngx compatible (token / basic auth, pagination envelope, filters, API versions 1–9,
   `post_document`, bulk edit, share links, trash, tasks, custom fields, permissions). Deviations: [compat-exceptions.md](compat-exceptions.md).
-* **OCR**: every image and scanned PDF page is recognised by local neural models (ocrs on the pure-Rust `rten` runtime,
-  running in an on-demand worker process) and turned into a searchable PDF; the original is kept. Fully offline.
+* **OCR**: every image and scanned PDF page is recognised by Tesseract (LSTM engine, German + English in the image, more languages
+  via `--build-arg OCR_LANGS="deu eng fra"`) and turned into a searchable PDF; the original is kept. Rotated pages are fixed
+  automatically. Fully offline.
 * **Accounts**: HttpOnly cookie sessions with CSRF protection, TOTP two-factor authentication with recovery codes, session management, login throttling, light/dark/system theme.
 * **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this.
 * **Matching**: `any/all/literal/regex/fuzzy` plus a pure-Rust `auto` classifier (TF-IDF + naive Bayes).
@@ -25,7 +26,7 @@ docker compose up -d        # http://localhost:8000  (admin / the password from 
 ## Configuration
 
 `PAPERLESS_*` environment variables (`WHITEPAPER_*` aliases): `DATA_DIR`, `MEDIA_ROOT`, `CONSUMPTION_DIR`, `PORT`,
-`ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_MODELS_DIR`, `FILENAME_FORMAT`, `TASK_WORKERS`,
+`ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_LANGUAGE` (e.g. `deu+eng`), `FILENAME_FORMAT`, `TASK_WORKERS`,
 `PDFIUM_LIB`, `CONSUMER_RECURSIVE`, `CONSUMER_SUBDIRS_AS_TAGS`, `CONSUMER_IGNORE_PATTERNS`, `EMPTY_TRASH_DELAY`. Invalid values fail startup with a precise message.
 
 ## Development
