@@ -7,6 +7,7 @@ mod backup;
 mod classifier;
 mod config;
 mod db;
+mod enc;
 mod error;
 mod files;
 mod ingest;

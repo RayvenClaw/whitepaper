@@ -381,7 +381,7 @@ pub fn file_sha256(p: &Path) -> Result<String> {
         }
         h.update(&buf[..n]);
     }
-    Ok(hex::encode(h.finalize()))
+    Ok(crate::enc::hex(h.finalize()))
 }
 
 fn media_files(cfg: &Config, include_thumbnails: bool) -> Vec<(PathBuf, String)> {
@@ -555,7 +555,7 @@ pub fn write_archive(
     };
     hw.flush()?;
     hw.inner.get_ref().sync_all()?;
-    let (size, sha) = (hw.n, hex::encode(hw.sha.clone().finalize()));
+    let (size, sha) = (hw.n, crate::enc::hex(hw.sha.clone().finalize()));
     drop(hw);
     std::fs::rename(&tmp, &final_path)?;
     std::fs::write(
@@ -644,7 +644,7 @@ pub fn verify_archive(path: &Path, passphrase: Option<&str>) -> Result<VerifyRep
                 o.write_all(&buf[..r])?;
             }
         }
-        seen.insert(name, (n, hex::encode(h.finalize())));
+        seen.insert(name, (n, crate::enc::hex(h.finalize())));
     }
     let m = manifest.ok_or_else(|| {
         anyhow!("the archive has no manifest (incomplete or not a whitepaper backup)")

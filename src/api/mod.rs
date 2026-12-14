@@ -1166,11 +1166,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
         // basic auth cannot carry a second factor
-        use base64::Engine;
-        let basic = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("admin:pw")
-        );
+        let basic = format!("Basic {}", crate::enc::b64("admin:pw"));
         assert_eq!(
             raw(
                 &app,

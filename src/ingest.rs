@@ -785,7 +785,7 @@ async fn consume(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)
     if bytes.is_empty() {
         bail!("{name}: file is empty");
     }
-    let checksum = hex::encode(Sha256::digest(&bytes));
+    let checksum = crate::enc::hex(Sha256::digest(&bytes));
     let mime = sniff_mime(&bytes, &name).ok_or_else(|| {
         anyhow!("{name}: Unsupported mime type for this file (no converter installed)")
     })?;
@@ -895,7 +895,10 @@ async fn store_document(
     }
     let now = chrono::Utc::now().to_rfc3339();
     let has_archive = ex.archive.is_some();
-    let archive_checksum = ex.archive.as_ref().map(|a| hex::encode(Sha256::digest(a)));
+    let archive_checksum = ex
+        .archive
+        .as_ref()
+        .map(|a| crate::enc::hex(Sha256::digest(a)));
     let mut tx = st.pool.begin().await?;
     let asn = ov["archive_serial_number"].as_i64();
     let id = crate::sql::query("INSERT INTO documents (title, content, mime_type, checksum, archive_checksum, created, modified, added, filename, original_filename, archive_serial_number, correspondent_id, document_type_id, storage_path_id, owner_id, page_count, ocr_confidence) VALUES (?,?,?,?,?,?,?,?, '', ?,?,?,?,?,?,?,?)")
@@ -989,7 +992,7 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
         .unwrap_or_default();
     let (st2, b2, n2, m2) = (st.clone(), bytes.clone(), name.clone(), mime.clone());
     let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, &m2, &n2)).await??;
-    let checksum = hex::encode(Sha256::digest(&bytes));
+    let checksum = crate::enc::hex(Sha256::digest(&bytes));
     crate::sql::query("UPDATE documents SET content = ?, page_count = ?, ocr_confidence = ?, checksum = ?, modified = ? WHERE id = ?")
         .bind(&ex.content).bind(ex.pages).bind(ex.confidence).bind(&checksum).bind(chrono::Utc::now().to_rfc3339()).bind(id).execute(&st.pool).await?;
     if let Some(data) = &ex.archive {
@@ -1009,7 +1012,7 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
             "UPDATE documents SET archive_filename = ?, archive_checksum = ? WHERE id = ?",
         )
         .bind(&an)
-        .bind(hex::encode(Sha256::digest(data)))
+        .bind(crate::enc::hex(Sha256::digest(data)))
         .bind(id)
         .execute(&st.pool)
         .await?;

@@ -53,8 +53,8 @@ fn perms(
 
 fn checksum_ok(bytes: &[u8], expected: &str) -> bool {
     match expected.len() {
-        32 => hex::encode(Md5::digest(bytes)) == expected.to_lowercase(),
-        64 => hex::encode(Sha256::digest(bytes)) == expected.to_lowercase(),
+        32 => crate::enc::hex(Md5::digest(bytes)) == expected.to_lowercase(),
+        64 => crate::enc::hex(Sha256::digest(bytes)) == expected.to_lowercase(),
         _ => true,
     }
 }
@@ -251,7 +251,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
             .as_str()
             .context("document without exported file")?;
         let bytes = std::fs::read(dir.join(name))?;
-        let sum = hex::encode(Sha256::digest(&bytes));
+        let sum = crate::enc::hex(Sha256::digest(&bytes));
         let mime = os(sf, "mime_type").unwrap_or_else(|| "application/octet-stream".into());
         let orig_name = os(f, "original_filename")
             .or_else(|| os(sf, "original_filename"))
@@ -277,7 +277,7 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
         let (mut arch_rel, mut arch_sum) = (None, None);
         if let Some(a) = src["__exported_archive_name__"].as_str() {
             let data = std::fs::read(dir.join(a))?;
-            arch_sum = Some(hex::encode(Sha256::digest(&data)));
+            arch_sum = Some(crate::enc::hex(Sha256::digest(&data)));
             let ar = format!("{id:07}.pdf");
             std::fs::write(st.cfg.archive_dir().join(&ar), data)?;
             arch_rel = Some(ar);
@@ -570,13 +570,10 @@ mod tests {
         );
         std::fs::write(src.join("documents/1.txt"), &v1).unwrap();
         std::fs::write(src.join("documents/2.txt"), &v2).unwrap();
-        let md5 = |b: &[u8]| hex::encode(Md5::digest(b));
+        let md5 = |b: &[u8]| crate::enc::hex(Md5::digest(b));
         let mut django_hash = [0u8; 32];
         pbkdf2::pbkdf2_hmac::<Sha256>(b"secret", b"salt", 1000, &mut django_hash);
-        let django_hash = format!(
-            "pbkdf2_sha256$1000$salt${}",
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, django_hash)
-        );
+        let django_hash = format!("pbkdf2_sha256$1000$salt${}", crate::enc::b64(django_hash));
         let manifest = json!([
             {"model": "contenttypes.contenttype", "pk": 7, "fields": {"app_label": "documents", "model": "document"}},
             {"model": "auth.permission", "pk": 41, "fields": {"codename": "view_document", "content_type": 7}},

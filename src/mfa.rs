@@ -71,7 +71,7 @@ pub fn qr_svg(data: &str) -> Result<String> {
 }
 
 fn hash_recovery(code: &str) -> String {
-    hex::encode(Sha256::digest(code.trim().to_lowercase().as_bytes()))
+    crate::enc::hex(Sha256::digest(code.trim().to_lowercase().as_bytes()))
 }
 
 /// Ten single-use codes; only their hashes are stored.
