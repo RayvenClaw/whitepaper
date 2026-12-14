@@ -1,0 +1,49 @@
+# Tasks
+
+## 0. Spec & tooling
+- [ ] 0.1 Install OpenSpec CLI 2.4.1, `openspec init`, `openspec validate bootstrap-whitepaper --strict`
+- [ ] 0.2 Fetch paperless-ngx latest stable OpenAPI schema; record target API version; create `compat-exceptions.md`
+- [ ] 0.3 Verify all pinned versions in `project.md` against registries
+
+## 1. Scaffold
+- [ ] 1.1 Cargo workspace: `whitepaper-server`, `-core`, `-db`, `-ingest`, `-cli`
+- [ ] 1.2 `frontend/` Vite + Preact + TS; embed build via rust-embed
+- [ ] 1.3 CI: fmt, clippy, test, audit/deny, frontend typecheck/build/size budget
+- [ ] 1.4 Dockerfile (multi-stage, trixie-slim, tesseract-eng), compose example
+
+## 2. Core
+- [ ] 2.1 SQLite schema + migrations (ID-preserving), WAL, pool
+- [ ] 2.2 Config (`PAPERLESS_*`), logging, graceful shutdown
+- [ ] 2.3 Auth: users/groups/tokens/sessions/permissions, query-level permission filtering
+
+## 3. API (drive by conformance suite)
+- [ ] 3.1 Envelope, pagination, ordering, filter engine, versioning, error shapes
+- [ ] 3.2 Entities CRUD (tags, correspondents, types, paths, custom fields, saved views, ui_settings)
+- [ ] 3.3 Documents CRUD + files + metadata/notes/history/share/trash
+- [ ] 3.4 Bulk edit / bulk download / selection data
+- [ ] 3.5 Stub endpoints (mail, workflows, config, remote_version, status, statistics)
+- [ ] 3.6 `/api/schema/` serving own OpenAPI doc
+
+## 4. Ingestion
+- [ ] 4.1 Job queue + tasks API + crash recovery
+- [ ] 4.2 post_document streaming upload, hashing, duplicates
+- [ ] 4.3 Extraction (PDF text), OCR via tesseract, thumbnails, page count
+- [ ] 4.4 Consume-dir watcher
+- [ ] 4.5 Matching engine incl. auto classifier
+
+## 5. Search
+- [ ] 5.1 FTS5 schema + query parser (phrases, boolean, fields)
+- [ ] 5.2 Highlights, autocomplete, more-like-this
+
+## 6. Frontend
+- [ ] 6.1 Shell, router, API client (typed from schema), auth
+- [ ] 6.2 Dashboard, list, detail, upload, entities, settings, admin
+- [ ] 6.3 a11y, themes, bundle budget
+
+## 7. Migration
+- [ ] 7.1 Exporter/importer; 7.2 token + password continuity; 7.3 direct-DB import (optional)
+
+## 8. Verification
+- [ ] 8.1 Conformance suite green; 8.2 real-client smoke tests (Paperless Mobile, Swift Paperless, HA)
+- [ ] 8.3 Benchmarks vs. budgets on 100k-doc corpus; 8.4 security review
+- [ ] 8.5 `openspec archive bootstrap-whitepaper` once released
