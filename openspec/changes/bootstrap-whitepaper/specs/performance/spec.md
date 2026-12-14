@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Resource budgets
-On a reference machine (2 vCPU, 2 GB RAM, SSD) with 100 000 documents, whitepaper SHALL meet: idle RSS ≤ 60 MB (excl. OCR children), cold start ≤ 1 s to serving, Docker image ≤ 250 MB compressed (including tesseract + English data), document list page (25) p95 ≤ 50 ms, full-text search p95 ≤ 150 ms, thumbnail fetch p95 ≤ 10 ms.
+On a reference machine (2 vCPU, 2 GB RAM, SSD) with 100 000 documents, whitepaper SHALL meet: idle RSS ≤ 60 MB (excl. OCR children), cold start ≤ 1 s to serving, Docker image ≤ 250 MB compressed (including tesseract + English data; initial target, validated by the first Docker build and revised from measurement if unattainable), document list page (25) p95 ≤ 50 ms, full-text search p95 ≤ 150 ms, thumbnail fetch p95 ≤ 10 ms.
 
 #### Scenario: Benchmark gate
 - **WHEN** the nightly benchmark exceeds a budget by >10%

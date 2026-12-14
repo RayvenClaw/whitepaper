@@ -26,6 +26,12 @@
 8. **Auth**: argon2id hashes; tokens are random 40-hex like paperless; sessions via signed cookie for the SPA. Optional OIDC is a later change, not v1.
 9. **Config**: accept the commonly used `PAPERLESS_*` env vars (URL, SECRET_KEY, OCR_LANGUAGE, CONSUMPTION_DIR, DATA_DIR, MEDIA_ROOT, TIME_ZONE, ADMIN_USER/PASSWORD, FILENAME_FORMAT, CONSUMER_*, …) plus `WHITEPAPER_*` aliases. Unknown/unsupported vars log a warning, never crash.
 
+## Kept deliberately (looks like bloat, is needed)
+1. **Stub endpoints for dropped features.** Every upstream route stays, returning schema-valid empty/neutral data. Cost is accepted; each stub is covered by the conformance suite so clients never 404.
+2. **`auto` matching classifier.** Implemented in pure Rust (TF-IDF features + a small linear/naive-Bayes model), trained in-process from already-tagged documents, model persisted in SQLite, retrained in the background after relevant changes. No Python, sklearn, or external ML runtime.
+3. **PDF page operations** (`merge`, `split`, `rotate`, `delete_pages`) are fully implemented, not stubbed. Library: `lopdf` (pure Rust, 0.48.0). Originals are never overwritten in place; results are new files/documents, matching upstream semantics.
+4. **Tesseract in the image.** OCR is required. The image-size budget is treated as a measured target: it is verified in the first Docker build (task 1.4) and the number in `performance` is revised from measured data if Debian trixie-slim + tesseract cannot meet it. Base-image choice (Debian vs Alpine) is decided by that measurement, not assumed.
+
 ## Deliberately dropped (bloat)
 Redis/Celery/Flower, Postgres/MariaDB, ASN barcode & separator-page splitting (maybe later), mail-rule engine (v1: none; Mail endpoints return empty/compatible stubs), workflows engine beyond simple consumption-time rules (endpoints exist, return stored objects), social login, 2FA/WebAuthn (v1), PDF/A archive guarantees, translations beyond English (UI), AI/LLM features, tour/dashboard widgets.
 

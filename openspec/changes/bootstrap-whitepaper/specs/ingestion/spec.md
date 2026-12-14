@@ -36,7 +36,11 @@ A filesystem watcher SHALL ingest files dropped into `PAPERLESS_CONSUMPTION_DIR`
 - **THEN** after the file is stable it is ingested and removed (or kept if `CONSUMER_DELETE_DUPLICATES`/policy says so)
 
 ### Requirement: Automatic matching
-On ingest, tags, correspondent, document type, and storage path with matching algorithms (`none, any, all, literal, regex, fuzzy, auto`) SHALL be assigned; `auto` SHALL use a lightweight in-process classifier retrained incrementally.
+On ingest, tags, correspondent, document type, and storage path with matching algorithms (`none, any, all, literal, regex, fuzzy, auto`) SHALL be assigned; `auto` SHALL use a pure-Rust in-process classifier (no external ML runtime) trained from existing documents, persisted in the database, and retrained in the background after tag/correspondent/type/path changes.
+
+#### Scenario: Auto classification
+- **WHEN** 50 invoices from one correspondent are tagged and a similar new invoice is ingested with algorithm `auto`
+- **THEN** the same correspondent and tag are suggested/assigned without a literal or regex rule
 
 #### Scenario: Regex match
 - **WHEN** a correspondent has regex `ACME\s+GmbH` and content contains "ACME  GmbH"

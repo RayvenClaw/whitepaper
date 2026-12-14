@@ -11,6 +11,13 @@ The server SHALL expose every path and HTTP method present in the target paperle
 - **WHEN** a client calls a route for a dropped feature (e.g. `/api/mail_rules/`)
 - **THEN** the server returns a schema-valid response (e.g. an empty paginated list), not an error
 
+### Requirement: Stub conformance
+Every stubbed endpoint (dropped features such as mail accounts/rules and workflows) SHALL be covered by the conformance suite for status codes, pagination envelope, and response shape, and SHALL accept writes upstream accepts (storing them without acting on them).
+
+#### Scenario: Stub round trip
+- **WHEN** a client creates a workflow via `POST /api/workflows/` and lists workflows
+- **THEN** the stored object is returned with a schema-valid shape
+
 ### Requirement: API versioning headers
 Every `/api/` response SHALL include `X-Api-Version` (negotiated version) and `X-Version` (server version), and SHALL support API versions from 1 up to the target version.
 

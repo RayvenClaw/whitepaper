@@ -27,6 +27,7 @@ shipped as one small Docker image.
 | Logging | tracing | 0.1.x |
 | Passwords | argon2 | 0.6 |
 | Images | image | 0.25.x |
+| PDF page ops | lopdf | 0.48.0 |
 | Frontend | Preact + TypeScript + Vite | 11.3.0 / 7.0.2 / 8.4.2 |
 | Spec tooling | OpenSpec CLI | 2.4.1 |
 | Container base | Debian trixie-slim (needs tesseract) | latest |
