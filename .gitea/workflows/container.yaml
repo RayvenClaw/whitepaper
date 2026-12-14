@@ -92,16 +92,19 @@ jobs:
             --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777,size=2g \
             whitepaper-dev:ci-${{ gitea.run_id }} \
             sh -euc 'mkdir /tmp/src && tar -x -m -C /tmp/src && cd /tmp/src && sh docker/check-rust.sh build'
-      # The test executables are ~20 GB and relinked by every run anyway (the crate changes with
-      # each tag). Kept, they pushed the cache past the 10 GB trim above, so every run started over
-      # and compiled all dependencies again. Executables have no extension; proc macros are .so.
+      # The test executables are relinked by every run anyway (the crate changes with each tag), so
+      # keeping them only grows the cache past the 10 GB trim above and every run would start over.
+      # Cargo 1.100 keeps them under build/whitepaper/<hash>/out/ (older layouts: deps/); only this
+      # crate's are removed, never the build scripts of dependencies. Executables have no extension.
       - name: Drop the test executables from the build cache
         if: always()
         run: |
           docker run --rm --network none \
             --cap-drop ALL --security-opt no-new-privileges $RUST_CACHE \
             whitepaper-dev:ci-${{ gitea.run_id }} \
-            sh -euc 'find /target/debug/deps -maxdepth 1 -type f -perm -u+x ! -name "*.*" -delete
+            sh -euc 'for d in /target/debug/deps /target/debug/build/whitepaper; do
+                [ -d "$d" ] && find "$d" -type f -perm -u+x ! -name "*.*" -path "*whitepaper*" -delete
+              done
               echo "build cache: $(du -sm /target | cut -f1) MB"'
       - name: Remove the dev image
         if: always()
