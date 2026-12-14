@@ -46,6 +46,6 @@
 - [x] 7.1 `export` / `import` commands; 7.2 token + password continuity
 
 ## 8. Verification
-- [ ] 8.1 Conformance suite green; 8.2 real-client smoke tests (Paperless Mobile, Swift Paperless, HA)
+- [ ] 8.1 Conformance suite green (route parity via `scripts/routes_check.py` passes in the container; schema/field-level suite still open); 8.2 real-client smoke tests (Paperless Mobile, Swift Paperless, HA) — not possible in this environment
 - [x] 8.3 Benchmarks vs. budgets on 100k-doc corpus (synthetic corpus, numbers in the performance spec; not yet automated in CI); [ ] 8.4 security review
 - [ ] 8.5 `openspec archive bootstrap-whitepaper` once released
