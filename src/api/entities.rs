@@ -24,32 +24,37 @@ pub struct Entity {
     pub table: &'static str,
     pub kind: &'static str, // permission/object type, e.g. "tag"
     pub extra: &'static [(&'static str, Ty)],
-    pub doc_count_sql: &'static str, // uses {id}
+    pub doc_count_sql: &'static str, // expression over the `count_join` alias `c`
+    pub count_join: &'static str,
 }
 
 pub const TAGS: Entity = Entity {
     table: "tags",
     kind: "tag",
     extra: &[("color", Ty::Text), ("is_inbox_tag", Ty::Bool)],
-    doc_count_sql: "(SELECT count(*) FROM document_tags dt JOIN documents d ON d.id = dt.document_id WHERE dt.tag_id = t.id AND d.deleted_at IS NULL)",
+    doc_count_sql: "coalesce(c.n, 0)",
+    count_join: "LEFT JOIN (SELECT dt.tag_id AS k, count(*) AS n FROM document_tags dt JOIN documents d ON d.id = dt.document_id WHERE d.deleted_at IS NULL GROUP BY dt.tag_id) c ON c.k = t.id",
 };
 pub const CORRESPONDENTS: Entity = Entity {
     table: "correspondents",
     kind: "correspondent",
     extra: &[],
-    doc_count_sql: "(SELECT count(*) FROM documents d WHERE d.correspondent_id = t.id AND d.deleted_at IS NULL)",
+    doc_count_sql: "coalesce(c.n, 0)",
+    count_join: "LEFT JOIN (SELECT correspondent_id AS k, count(*) AS n, max(created) AS last FROM documents INDEXED BY documents_corr_created WHERE deleted_at IS NULL GROUP BY correspondent_id) c ON c.k = t.id",
 };
 pub const DOCUMENT_TYPES: Entity = Entity {
     table: "document_types",
     kind: "documenttype",
     extra: &[],
-    doc_count_sql: "(SELECT count(*) FROM documents d WHERE d.document_type_id = t.id AND d.deleted_at IS NULL)",
+    doc_count_sql: "coalesce(c.n, 0)",
+    count_join: "LEFT JOIN (SELECT document_type_id AS k, count(*) AS n FROM documents INDEXED BY documents_type_live WHERE deleted_at IS NULL GROUP BY document_type_id) c ON c.k = t.id",
 };
 pub const STORAGE_PATHS: Entity = Entity {
     table: "storage_paths",
     kind: "storagepath",
     extra: &[("path", Ty::Text)],
-    doc_count_sql: "(SELECT count(*) FROM documents d WHERE d.storage_path_id = t.id AND d.deleted_at IS NULL)",
+    doc_count_sql: "coalesce(c.n, 0)",
+    count_join: "LEFT JOIN (SELECT storage_path_id AS k, count(*) AS n FROM documents INDEXED BY documents_path_live WHERE deleted_at IS NULL GROUP BY storage_path_id) c ON c.k = t.id",
 };
 
 const MATCH: &[(&str, Ty)] = &[
@@ -128,13 +133,13 @@ impl Entity {
 
     fn select(&self) -> String {
         let extra = if self.kind == "correspondent" {
-            ", (SELECT max(d.created) FROM documents d WHERE d.correspondent_id = t.id AND d.deleted_at IS NULL) AS last_correspondence"
+            ", c.last AS last_correspondence"
         } else {
             ""
         };
         format!(
-            "SELECT t.*, {} AS document_count{extra} FROM {} t",
-            self.doc_count_sql, self.table
+            "SELECT t.*, {} AS document_count{extra} FROM {} t {}",
+            self.doc_count_sql, self.table, self.count_join
         )
     }
 
@@ -229,15 +234,19 @@ impl Entity {
         let pg = page_params(p);
         let w = qb.where_sql();
         let count: i64 = bind_scalar(
-            crate::sql::scalar(format!("SELECT count(*) FROM {} t{w}", self.table)),
+            crate::sql::scalar(format!(
+                "SELECT count(*) FROM {} t {}{w}",
+                self.table, self.count_join
+            )),
             &qb.binds,
         )
         .fetch_one(&st.pool)
         .await?;
         let all: Vec<i64> = bind_scalar(
             crate::sql::scalar(format!(
-                "SELECT t.id FROM {} t{w} ORDER BY {}",
+                "SELECT t.id FROM {} t {}{w} ORDER BY {}",
                 self.table,
+                self.count_join,
                 self.order(p)
             )),
             &qb.binds,

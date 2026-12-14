@@ -214,8 +214,16 @@ pub async fn autocomplete(
     if t.is_empty() {
         return Ok(vec![]);
     }
-    Ok(crate::sql::scalar("SELECT term FROM documents_vocab WHERE term LIKE ? AND length(term) > 2 ORDER BY doc DESC, term LIMIT ?")
-        .bind(format!("{t}%")).bind(limit.clamp(1, 100)).fetch_all(pool).await?)
+    // range seek on the (sorted) vocabulary, then rank only that small candidate set by document frequency
+    let upper = format!("{t}\u{10FFFF}");
+    Ok(sqlx::query_scalar(
+        "SELECT term FROM (SELECT term, doc FROM documents_vocab WHERE term >= ?1 AND term < ?2 LIMIT 300) WHERE length(term) > 2 ORDER BY doc DESC, term LIMIT ?3",
+    )
+    .bind(&t)
+    .bind(upper)
+    .bind(limit.clamp(1, 100))
+    .fetch_all(pool)
+    .await?)
 }
 
 /// Key terms of a document for "more like this" (most frequent non-trivial words).

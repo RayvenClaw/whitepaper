@@ -158,7 +158,28 @@ pub async fn statistics(State(st): State<AppState>, u: AuthUser) -> ApiResult<Js
         .fetch_all(&st.pool)
         .await?;
     let inbox: i64 = crate::sql::scalar(format!("SELECT count(*) FROM documents d WHERE d.deleted_at IS NULL AND {vis} AND EXISTS (SELECT 1 FROM document_tags x JOIN tags t ON t.id = x.tag_id WHERE x.document_id = d.id AND t.is_inbox_tag = 1)")).fetch_one(&st.pool).await?;
-    let chars: i64 = crate::sql::scalar(format!("SELECT coalesce(sum(length(d.content)),0) FROM documents d WHERE d.deleted_at IS NULL AND {vis}")).fetch_one(&st.pool).await?;
+    static CHARS: std::sync::Mutex<
+        Option<std::collections::HashMap<i64, (std::time::Instant, i64)>>,
+    > = std::sync::Mutex::new(None);
+    let cached = CHARS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&u.id))
+        .filter(|(t, _)| t.elapsed() < std::time::Duration::from_secs(60))
+        .map(|(_, v)| *v);
+    let chars: i64 = match cached {
+        Some(v) => v,
+        None => {
+            let v: i64 = crate::sql::scalar(format!("SELECT coalesce(sum(length(d.content)),0) FROM documents d WHERE d.deleted_at IS NULL AND {vis}")).fetch_one(&st.pool).await?;
+            CHARS
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Default::default)
+                .insert(u.id, (std::time::Instant::now(), v));
+            v
+        }
+    };
     let types: Vec<Value> = crate::sql::query(format!("SELECT mime_type, count(*) AS n FROM documents d WHERE d.deleted_at IS NULL AND {vis} GROUP BY mime_type ORDER BY n DESC")).fetch_all(&st.pool).await?
         .iter().map(|r| json!({"mime_type": r.get::<String,_>("mime_type"), "mime_type_count": r.get::<i64,_>("n")})).collect();
     let cnt = |t: &'static str| {

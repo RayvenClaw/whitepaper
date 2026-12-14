@@ -234,15 +234,22 @@ pub async fn list(
     )
     .fetch_one(&st.pool)
     .await?;
-    let all: Vec<i64> = bind_scalar(
-        crate::sql::scalar(format!(
-            "SELECT d.id FROM documents d{join}{where_sql} ORDER BY {}",
-            dq.order
-        )),
-        &binds,
-    )
-    .fetch_all(&st.pool)
-    .await?;
+    // `all` is deprecated in API v10; building it for huge result sets dominates the request time, so v10
+    // omits it above ALL_LIMIT results (see compat-exceptions.md). Older versions always get it.
+    const ALL_LIMIT: i64 = 10_000;
+    let all: Vec<i64> = if ver.0 >= 10 && count > ALL_LIMIT {
+        vec![]
+    } else {
+        bind_scalar(
+            crate::sql::scalar(format!(
+                "SELECT d.id FROM documents d{join}{where_sql} ORDER BY {}",
+                dq.order
+            )),
+            &binds,
+        )
+        .fetch_all(&st.pool)
+        .await?
+    };
     let sql = format!(
         "SELECT d.* FROM documents d{join}{where_sql} ORDER BY {} LIMIT {} OFFSET {}",
         dq.order,

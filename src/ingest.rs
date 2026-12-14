@@ -183,6 +183,12 @@ async fn worker(st: AppState) {
                         ("FAILURE", format!("{e:#}"), None, Some(data))
                     }
                 };
+                // uploaded temp files are ours to clean up (consume-dir files stay put on failure)
+                if payload["delete_source"].as_bool().unwrap_or(false)
+                    && let Some(src) = payload["source"].as_str()
+                {
+                    let _ = tokio::fs::remove_file(src).await;
+                }
                 let _ = sqlx::query("UPDATE tasks SET status = ?, result = ?, related_document = ?, date_done = ?, result_data = ? WHERE id = ?")
                     .bind(status).bind(result).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(data.map(|d| d.to_string())).bind(id).execute(&st.pool).await;
             }

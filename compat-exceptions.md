@@ -10,6 +10,7 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | `GET /api/documents/{id}/history/` | Always `[]` | No audit log in v1 |
 | Sessions | Cookie sessions (`wp_session`) are accepted but no endpoint issues them; the SPA uses token auth | SPA is token based |
 | `checksum` | SHA-256 (upstream: MD5) | Imports re-hash files; clients treat it as opaque |
+| `all` in document lists (API v10) | Omitted when more than 10 000 documents match; versions < 10 always include it | Upstream deprecated `all` in v10; building it for huge results dominated list latency |
 | `created` for API versions < 9 | `YYYY-MM-DDT00:00:00Z` | Documents carry a date, not a time |
 | Document versions (`update_version`, `merge_as_versions`, `versions/{id}`, `?version=`) | Every document has exactly one (root) version; the endpoints answer 400 | File versioning is out of v1 scope |
 | `run_zone_ocr`, OCR templates, share link bundles, `email` | Routes exist; actions answer 400 / objects are stored only | Dropped features |

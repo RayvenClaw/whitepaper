@@ -47,5 +47,5 @@
 
 ## 8. Verification
 - [ ] 8.1 Conformance suite green; 8.2 real-client smoke tests (Paperless Mobile, Swift Paperless, HA)
-- [ ] 8.3 Benchmarks vs. budgets on 100k-doc corpus; 8.4 security review
+- [x] 8.3 Benchmarks vs. budgets on 100k-doc corpus (synthetic corpus, numbers in the performance spec; not yet automated in CI); [ ] 8.4 security review
 - [ ] 8.5 `openspec archive bootstrap-whitepaper` once released
