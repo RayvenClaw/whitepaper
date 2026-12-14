@@ -10,16 +10,53 @@
 ### Requirement: Supported formats
 The server SHALL ingest PDF, PNG, JPEG, TIFF, WebP, GIF, BMP, plain text and Markdown natively, and Office/ODF/email formats only when optional converters are present (otherwise fail the task with a clear message).
 
-#### Scenario: Image to searchable PDF
-- **WHEN** a JPEG scan is uploaded
-- **THEN** text is OCR'd, content is indexed, and a PDF archive copy is produced
+#### Scenario: Unsupported format
+- **WHEN** a `.docx` is uploaded and no converter is installed
+- **THEN** the task ends in FAILURE with a message naming the missing converter
 
-### Requirement: Text extraction and OCR
-The pipeline SHALL use an embedded PDF text layer when sufficient, otherwise run OCR (`tesseract`) using `PAPERLESS_OCR_LANGUAGE`, honouring `PAPERLESS_OCR_MODE` (`skip`, `redo`, `force`, `off`), with bounded concurrency.
+### Requirement: Local neural OCR
+Text extraction from images and scanned pages SHALL use in-process neural text detection and recognition models running locally on CPU, with no network access and no external OCR binary. Models SHALL ship in the image, and `PAPERLESS_OCR_LANGUAGE` SHALL select the model pack(s).
 
-#### Scenario: Born-digital PDF
+#### Scenario: Offline operation
+- **WHEN** the container has no network access and a photo of a receipt is uploaded
+- **THEN** its text is extracted successfully and no outbound connection is attempted
+
+#### Scenario: Language pack missing
+- **WHEN** `PAPERLESS_OCR_LANGUAGE` names a language with no installed model pack
+- **THEN** startup fails with a message listing installed packs
+
+### Requirement: Every image becomes a searchable PDF
+Every ingested image, and every scanned PDF page lacking a text layer, SHALL be turned into a searchable PDF archive copy consisting of the page image plus an invisible text layer positioned from detected word boxes. The original file SHALL be kept unmodified and remain downloadable via `?original=true`.
+
+#### Scenario: JPEG photo
+- **WHEN** a JPEG of a letter is uploaded
+- **THEN** `?original=false` returns a PDF in which the text is selectable and searchable at the correct positions, `?original=true` returns the untouched JPEG, and `content` holds the recognised text
+
+#### Scenario: Multi-page TIFF
+- **WHEN** a 3-page TIFF is uploaded
+- **THEN** the archive PDF has 3 pages in order, each with its own text layer
+
+#### Scenario: Scanned PDF
+- **WHEN** a PDF containing only page images is uploaded
+- **THEN** the embedded images are reused (no re-encode loss) and a text layer is added; pages with no embedded image are rasterised before OCR
+
+### Requirement: Born-digital PDFs skip OCR
+PDFs whose text layer is sufficient SHALL use that text without running OCR, honouring `PAPERLESS_OCR_MODE` (`skip`, `redo`, `force`, `off`) with bounded concurrency.
+
+#### Scenario: Text-layer PDF
 - **WHEN** a PDF with a text layer is uploaded
-- **THEN** OCR is skipped and ingestion completes without invoking tesseract
+- **THEN** no OCR model is invoked and ingestion completes
+
+#### Scenario: Forced redo
+- **WHEN** `PAPERLESS_OCR_MODE=force` and a text-layer PDF is uploaded
+- **THEN** OCR runs and its text replaces the extracted text
+
+### Requirement: Orientation and quality handling
+The OCR pipeline SHALL correct page rotation (90/180/270 degrees) and moderate skew before recognition, and SHALL record per-page confidence so low-confidence pages can be found.
+
+#### Scenario: Upside-down scan
+- **WHEN** a scan is uploaded rotated 180 degrees
+- **THEN** the archive PDF is upright and the text is recognised correctly
 
 ### Requirement: Duplicate detection
 The server SHALL reject a file whose SHA-256 matches an existing (non-trashed) document, failing the task with the existing document's identifier.

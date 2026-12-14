@@ -9,7 +9,7 @@
 - [ ] 1.1 Cargo workspace: `whitepaper-server`, `-core`, `-db`, `-ingest`, `-cli`
 - [ ] 1.2 `frontend/` Vite + Preact + TS; embed build via rust-embed
 - [ ] 1.3 CI: fmt, clippy, test, frontend typecheck/build/size budget
-- [ ] 1.4 Dockerfile (multi-stage, trixie-slim, tesseract-eng), compose example; measure compressed size, compare Debian vs Alpine, update the budget in `performance` from data
+- [ ] 1.4 Dockerfile (multi-stage, trixie-slim, bundled OCR models, pdfium), compose example; measure compressed size, compare Debian vs Alpine, update the budget in `performance` from data
 
 ## 2. Core
 - [ ] 2.1 SQLite schema + migrations (ID-preserving), WAL, pool
@@ -27,7 +27,9 @@
 ## 4. Ingestion
 - [ ] 4.1 Job queue + tasks API + crash recovery
 - [ ] 4.2 post_document streaming upload, hashing, duplicates
-- [ ] 4.3 Extraction (PDF text), OCR via tesseract, thumbnails, page count
+- [ ] 4.3a PDF text-layer extraction, thumbnails, page count
+- [ ] 4.3b Neural OCR: rten + ocrs models, orientation/skew, confidence, `Ocr` trait; benchmark corpus (CER, s/page) and language-pack coverage; spike to confirm handwriting/multilingual limits
+- [ ] 4.3c Searchable-PDF writer (image + invisible text layer via lopdf); scanned-PDF embedded-image reuse; pdfium fallback for non-image pages
 - [ ] 4.4 Consume-dir watcher
 - [ ] 4.5 Matching engine incl. pure-Rust auto classifier (TF-IDF + linear/NB, persisted, background retrain)
 

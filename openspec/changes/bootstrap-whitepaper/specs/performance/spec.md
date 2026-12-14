@@ -1,11 +1,18 @@
 ## ADDED Requirements
 
 ### Requirement: Resource budgets
-On a reference machine (2 vCPU, 2 GB RAM, SSD) with 100 000 documents, whitepaper SHALL meet: idle RSS ≤ 60 MB (excl. OCR children), cold start ≤ 1 s to serving, Docker image ≤ 250 MB compressed (including tesseract + English data; initial target, validated by the first Docker build and revised from measurement if unattainable), document list page (25) p95 ≤ 50 ms, full-text search p95 ≤ 150 ms, thumbnail fetch p95 ≤ 10 ms.
+On a reference machine (2 vCPU, 2 GB RAM, SSD) with 100 000 documents, whitepaper SHALL meet: idle RSS ≤ 60 MB (excl. OCR children), cold start ≤ 1 s to serving, Docker image ≤ 250 MB compressed (including OCR models and pdfium; initial target, validated by the first Docker build and revised from measurement if unattainable), document list page (25) p95 ≤ 50 ms, full-text search p95 ≤ 150 ms, thumbnail fetch p95 ≤ 10 ms.
 
 #### Scenario: Benchmark gate
 - **WHEN** the nightly benchmark exceeds a budget by >10%
 - **THEN** CI fails and reports the regression
+
+### Requirement: OCR throughput and accuracy
+On the reference machine, neural OCR of an A4 300-dpi page SHALL complete in ≤ 5 s CPU time, and a benchmark corpus of clean scans, photos and receipts SHALL reach a character error rate ≤ 3% on the default language pack; both are CI-tracked and revised from the first measurement.
+
+#### Scenario: Accuracy regression
+- **WHEN** a model or pipeline change raises the corpus error rate by more than 0.5 points
+- **THEN** CI fails
 
 ### Requirement: Efficient ingestion
 Ingestion SHALL stream uploads to disk (no full-file buffering), cap OCR concurrency to `PAPERLESS_TASK_WORKERS`, and process a born-digital 10-page PDF in ≤ 1 s excluding OCR.
