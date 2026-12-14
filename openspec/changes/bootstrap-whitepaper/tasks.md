@@ -46,6 +46,6 @@
 - [x] 7.1 `export` / `import` commands; 7.2 token + password continuity
 
 ## 8. Verification
-- [ ] 8.1 Conformance suite green (route parity via `scripts/routes_check.py` passes in the container; schema/field-level suite still open); 8.2 real-client smoke tests (Paperless Mobile, Swift Paperless, HA) — not possible in this environment
+- [x] 8.1 Conformance: route parity against the real OpenAPI schema (100 paths) and a 205-observation side-by-side run against a real paperless-ngx 3.6.0 (`scripts/e2e_compare.py`): 180 identical, the rest documented in `compat-exceptions.md`; 8.2 real mobile-app smoke tests (Paperless Mobile, Swift Paperless, Home Assistant) are still not possible here
 - [x] 8.3 Benchmarks vs. budgets on 100k-doc corpus (synthetic corpus, numbers in the performance spec; not yet automated in CI); [x] 8.4 security review (manual pass: SQL is parameterised and identifiers whitelisted, FTS input quoted, regexes size-limited, uploads/zip entries/filenames sanitised, login throttling, argon2id, CSP + nosniff, non-root container; `cargo audit` not run, `npm audit` reports 5 moderate issues in dev-only build tooling)
 - [ ] 8.5 `openspec archive bootstrap-whitepaper` once released

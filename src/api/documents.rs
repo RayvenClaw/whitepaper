@@ -302,7 +302,7 @@ pub async fn list(
         let keep: Vec<&str> = f.split(',').map(str::trim).collect();
         for r in &mut results {
             if let Some(o) = r.as_object_mut() {
-                o.retain(|k, _| keep.contains(&k.as_str()) || k == "id" && false);
+                o.retain(|k, _| keep.contains(&k.as_str()) || k == "__search_hit__");
             }
         }
     }

@@ -22,3 +22,31 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | Storage path / filename templates | `{var}`, `{{ var }}` and un-nested `{% if var %}…{% else %}…{% endif %}`; no filters, loops or `elif` | Subset implemented |
 | `bulk_edit` `edit_pdf`, `remove_password`, `reprocess` of merged docs | Not implemented | Out of v1 scope |
 | Barcodes, ASN separator pages, mail fetching, OIDC, MFA | Not implemented | Deliberately dropped |
+
+## Verified against a real paperless-ngx 3.6.0
+
+`scripts/e2e_compare.py` runs one scenario (205 observations: auth, taxonomy, custom fields, uploads of images / scans / text
+PDFs / notes, tasks in API v9 and v10, 40 filter and search queries, edits, notes, share links, bulk and PDF operations,
+permissions for a second user, trash, statistics, config, stubs) against a real paperless-ngx 3.6.0 container and against
+whitepaper, then compares HTTP status codes, response shapes (every JSON key path and type) and selected values.
+`scripts/e2e_ui.cjs` drives the web UI in headless Chromium (20 checks). The real instance was started with
+`ghcr.io/paperless-ngx/paperless-ngx:3.6.0` + Redis; its OpenAPI schema (100 paths) was used for the route check, and its
+`document_exporter` output was imported into whitepaper (15/15 documents, files byte-identical, users, permissions, custom
+fields, saved views and share links matched, Django password hashes accepted).
+
+Result of the last run: **180 of 205 observations identical**. The remaining differences are deliberate or inherent:
+
+| Observation | paperless-ngx | whitepaper | Why |
+|---|---|---|---|
+| `created` found in text as ISO date (`2024-03-15`) | falls back to today | uses the date | upstream's DMY date order skips ISO dates; German `15.03.2024` is detected by both |
+| `page_count` of images / text files | `null` | number | we count pages for everything |
+| `id__none` filter | ignored | applied | upstream has no such filter |
+| `Range` requests on downloads | full 200 response | 206 partial | we support ranges |
+| Document edit operations (`rotate`, `delete_pages`, `merge`, …) | create a new *version* of the document | modify in place / create new documents | document versions are out of scope |
+| `profile.auth_token` | the token string | `null` | tokens are stored hashed |
+| `GET /api/` with a version header | 406 (redirect to the schema viewer) | 200 with the endpoint list | harmless |
+| Permission-denied bodies of bulk operations | plain text | `{"detail": …}` | same status code |
+
+Routes: of the 100 paths in the real OpenAPI schema all are present; 14 belong to features whitepaper does not have (AI
+suggestions, chat, zone OCR, OCR templates, document versions, mail processing, OAuth, social accounts, share-link bundles) and
+answer 400 with an explanation instead of 404.

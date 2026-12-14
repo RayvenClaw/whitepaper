@@ -336,7 +336,8 @@ pub fn router(st: AppState) -> Router {
             "/api/config/{id}/",
             get(misc::config_get)
                 .patch(misc::config_patch)
-                .put(misc::config_patch),
+                .put(misc::config_patch)
+                .delete(misc::config_reset),
         )
         .route(
             "/api/users/",

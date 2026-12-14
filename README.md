@@ -29,6 +29,15 @@ docker compose up -d        # http://localhost:8000  (admin / the password from 
 `ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_LANGUAGE` (e.g. `deu+eng`), `FILENAME_FORMAT`, `TASK_WORKERS`,
 `PDFIUM_LIB`, `CONSUMER_RECURSIVE`, `CONSUMER_SUBDIRS_AS_TAGS`, `CONSUMER_IGNORE_PATTERNS`, `EMPTY_TRASH_DELAY`. Invalid values fail startup with a precise message.
 
+## Testing
+
+```sh
+cargo test                                   # unit + API integration tests (needs tesseract for the OCR tests)
+scripts/routes_check.py URL USER PASS         # every paperless-ngx route exists
+scripts/e2e_compare.py REF OURS USER PASS FX  # same scenario against real paperless-ngx and whitepaper, diffed
+node scripts/e2e_ui.cjs URL USER PASS FX      # browser end-to-end test of the web UI (Playwright)
+```
+
 ## Development
 
 ```sh
