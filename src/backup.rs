@@ -1,0 +1,1462 @@
+//! Backups: a consistent snapshot of the database plus the media files, written to a local directory
+//! (compressed `tar.zst`, optionally passphrase-encrypted with age) and/or to a Proxmox Backup Server
+//! through the official `proxmox-backup-client` (certificate fingerprint pinned manually, optional
+//! client-side encryption). Restore is an offline operation (`whitepaper restore`).
+use crate::{config::Config, state::AppState};
+use age::secrecy::SecretString;
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+pub const FORMAT_VERSION: u32 = 1;
+
+// ---- settings -------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Schedule {
+    pub enabled: bool,
+    /// Local time, `HH:MM`.
+    pub time: String,
+    /// 0 = Monday … 6 = Sunday; empty = every day.
+    pub weekdays: Vec<u8>,
+}
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            time: "02:30".into(),
+            weekdays: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalCfg {
+    pub enabled: bool,
+    /// Directory for archives; default `<data dir>/backups`.
+    pub dir: String,
+    pub keep_last: u32,
+    pub include_thumbnails: bool,
+}
+impl Default for LocalCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            dir: String::new(),
+            keep_last: 7,
+            include_thumbnails: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Retention {
+    pub enabled: bool,
+    pub keep_last: u32,
+    pub keep_daily: u32,
+    pub keep_weekly: u32,
+    pub keep_monthly: u32,
+    pub keep_yearly: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PbsCfg {
+    pub enabled: bool,
+    /// `user@realm[!token]@host[:port]:datastore`
+    pub repository: String,
+    pub namespace: String,
+    pub backup_id: String,
+    /// SHA-256 fingerprint of the server certificate, entered by the administrator (never trusted on first use).
+    pub fingerprint: String,
+    /// Encrypt on the client with the key stored in the data directory.
+    pub encrypt: bool,
+    /// Skip unchanged media files quickly on repeated backups.
+    pub change_detection: bool,
+    pub prune: Retention,
+}
+impl Default for PbsCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            repository: String::new(),
+            namespace: String::new(),
+            backup_id: "whitepaper".into(),
+            fingerprint: String::new(),
+            encrypt: false,
+            change_detection: true,
+            prune: Retention::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub schedule: Schedule,
+    pub local: LocalCfg,
+    pub pbs: PbsCfg,
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// A secret from `NAME`, `NAME_FILE` or the file stored in the backup directory.
+fn secret(cfg: &Config, env_name: &str, stored: &str) -> Option<String> {
+    if let Some(v) = env(env_name) {
+        return Some(v);
+    }
+    if let Some(p) = env(&format!("{env_name}_FILE")) {
+        return std::fs::read_to_string(p)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+    std::fs::read_to_string(secret_dir(cfg).join(stored))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn secret_dir(cfg: &Config) -> PathBuf {
+    cfg.data_dir.join("backup")
+}
+
+fn write_secret(cfg: &Config, name: &str, value: &str) -> Result<()> {
+    let dir = secret_dir(cfg);
+    std::fs::create_dir_all(&dir)?;
+    let p = dir.join(name);
+    std::fs::write(&p, value)?;
+    #[cfg(unix)]
+    std::os::unix::fs::PermissionsExt::set_mode(&mut std::fs::metadata(&p)?.permissions(), 0o600);
+    #[cfg(unix)]
+    std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Defaults from the environment, overridden by what the administrator saved.
+pub async fn settings(st: &AppState) -> Result<Settings> {
+    let mut s = Settings::default();
+    s.local.dir = env("PAPERLESS_BACKUP_DIR").unwrap_or_default();
+    if let Some(r) = env("PAPERLESS_BACKUP_PBS_REPOSITORY") {
+        s.pbs.repository = r;
+        s.pbs.enabled = true;
+    }
+    if let Some(f) = env("PAPERLESS_BACKUP_PBS_FINGERPRINT") {
+        s.pbs.fingerprint = f;
+    }
+    if env("PAPERLESS_BACKUP_PBS_ENCRYPT")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+    {
+        s.pbs.encrypt = true;
+    }
+    if let Some(stored) =
+        sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key = 'backup_settings'")
+            .fetch_optional(&st.pool)
+            .await?
+    {
+        // saved values win over the environment defaults
+        let mut base = serde_json::to_value(&s)?;
+        merge(&mut base, &serde_json::from_str::<Value>(&stored)?);
+        s = serde_json::from_value(base)?;
+    }
+    if s.local.dir.is_empty() {
+        s.local.dir = st.cfg.data_dir.join("backups").display().to_string();
+    }
+    Ok(s)
+}
+
+fn merge(a: &mut Value, b: &Value) {
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, v) in b {
+                merge(a.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+        (a, b) => *a = b.clone(),
+    }
+}
+
+pub fn validate_settings(s: &Settings) -> Result<(), String> {
+    let t = &s.schedule.time;
+    if chrono::NaiveTime::parse_from_str(t, "%H:%M").is_err() {
+        return Err(format!("schedule.time {t:?} is not HH:MM"));
+    }
+    if s.schedule.weekdays.iter().any(|d| *d > 6) {
+        return Err("schedule.weekdays must be 0 (Monday) to 6 (Sunday)".into());
+    }
+    if s.pbs.enabled {
+        if !valid_repository(&s.pbs.repository) {
+            return Err("pbs.repository must look like user@realm@host:datastore or user@realm!token@host:8007:datastore".into());
+        }
+        if !valid_fingerprint(&s.pbs.fingerprint) {
+            return Err("pbs.fingerprint must be the 32 colon-separated hex bytes (SHA-256) shown on the Proxmox Backup Server dashboard".into());
+        }
+        if s.pbs.backup_id.is_empty()
+            || !s
+                .pbs
+                .backup_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err("pbs.backup_id may only contain letters, digits, '-', '_' and '.'".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn valid_fingerprint(f: &str) -> bool {
+    let parts: Vec<&str> = f.trim().split(':').collect();
+    parts.len() == 32
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+pub fn valid_repository(r: &str) -> bool {
+    // [[user@realm[!token]@]host[:port]:]datastore -- we require the full form for unattended runs
+    let Some((auth_host, store)) = r.rsplit_once(':') else {
+        return false;
+    };
+    !store.is_empty()
+        && store
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        && auth_host.matches('@').count() >= 2
+        && !r.contains(char::is_whitespace)
+}
+
+pub async fn save_settings(st: &AppState, patch: &Value) -> Result<Settings> {
+    let current = settings(st).await?;
+    let mut v = serde_json::to_value(&current)?;
+    // `local.dir` is stored only when the administrator changed it
+    merge(&mut v, patch);
+    let new: Settings = serde_json::from_value(v.clone()).context("invalid backup settings")?;
+    validate_settings(&new).map_err(|e| anyhow!(e))?;
+    sqlx::query("INSERT INTO meta (key, value) VALUES ('backup_settings', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(v.to_string()).execute(&st.pool).await?;
+    settings(st).await
+}
+
+// ---- staging: consistent database snapshot ------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Manifest {
+    pub format: u32,
+    pub app_version: String,
+    pub created: String,
+    pub schema_version: Option<i64>,
+    pub documents: i64,
+    pub db_sha256: String,
+    pub media: Vec<FileEntry>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FileEntry {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+pub struct Stage {
+    pub dir: PathBuf,
+    pub db_sha256: String,
+    pub documents: i64,
+    pub schema_version: Option<i64>,
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `VACUUM INTO` writes a transactionally consistent copy of the live database, WAL included.
+pub async fn stage_database(st: &AppState) -> Result<Stage> {
+    let base = secret_dir(&st.cfg).join("stage");
+    std::fs::create_dir_all(&base)?;
+    let dir = base.join(format!(
+        "{}-{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%S"),
+        &uuid::Uuid::new_v4().simple().to_string()[..6]
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let db = dir.join("whitepaper.db");
+    // the path is generated by us (no user input), quotes escaped anyway
+    crate::sql::query(format!(
+        "VACUUM INTO '{}'",
+        db.display().to_string().replace('\'', "''")
+    ))
+    .execute(&st.pool)
+    .await?;
+    let (db2, dir2) = (db.clone(), dir.clone());
+    let (sha, docs, schema) =
+        tokio::task::spawn_blocking(move || -> Result<(String, i64, Option<i64>)> {
+            let conn = rusqlite_lite::check(&db2)?;
+            let sha = file_sha256(&db2)?;
+            let _ = dir2;
+            Ok((sha, conn.0, conn.1))
+        })
+        .await??;
+    // PBS snapshots carry a small manifest next to the database (media integrity is guaranteed by PBS chunk digests)
+    let m = Manifest {
+        format: FORMAT_VERSION,
+        app_version: st.cfg.version.into(),
+        created: chrono::Utc::now().to_rfc3339(),
+        schema_version: schema,
+        documents: docs,
+        db_sha256: sha.clone(),
+        media: vec![],
+    };
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&m)?)?;
+    Ok(Stage {
+        dir,
+        db_sha256: sha,
+        documents: docs,
+        schema_version: schema,
+    })
+}
+
+/// Integrity check of a database file via a throw-away sqlx connection on a runtime-free thread.
+mod rusqlite_lite {
+    use anyhow::{Result, bail};
+    use std::path::Path;
+
+    /// Returns (document count, latest migration version) after `PRAGMA integrity_check`.
+    pub fn check(path: &Path) -> Result<(i64, Option<i64>)> {
+        // a private runtime on its own thread, so this works from sync and async callers alike
+        let path = path.to_path_buf();
+        std::thread::spawn(move || check_blocking(&path))
+            .join()
+            .map_err(|_| anyhow::anyhow!("integrity check panicked"))?
+    }
+
+    fn check_blocking(path: &Path) -> Result<(i64, Option<i64>)> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async {
+            use sqlx::{Connection, Row, sqlite::SqliteConnectOptions};
+            let mut c = sqlx::SqliteConnection::connect_with(
+                &SqliteConnectOptions::new().filename(path).read_only(true),
+            )
+            .await?;
+            let r: String = sqlx::query_scalar("PRAGMA integrity_check")
+                .fetch_one(&mut c)
+                .await?;
+            if r != "ok" {
+                bail!("database integrity check failed: {r}");
+            }
+            let docs: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+                .fetch_one(&mut c)
+                .await?;
+            let schema: Option<i64> = sqlx::query("SELECT max(version) AS v FROM _sqlx_migrations")
+                .fetch_optional(&mut c)
+                .await?
+                .and_then(|r| r.get::<Option<i64>, _>("v"));
+            Ok((docs, schema))
+        })
+    }
+}
+
+pub fn file_sha256(p: &Path) -> Result<String> {
+    let mut f = std::fs::File::open(p)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+fn media_files(cfg: &Config, include_thumbnails: bool) -> Vec<(PathBuf, String)> {
+    let mut out = vec![];
+    let mut dirs = vec![
+        ("originals", cfg.originals_dir()),
+        ("archive", cfg.archive_dir()),
+    ];
+    if include_thumbnails {
+        dirs.push(("thumbnails", cfg.thumbs_dir()));
+    }
+    for (name, root) in dirs {
+        let mut stack = vec![root.clone()];
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if let Ok(rel) = p.strip_prefix(&root) {
+                    out.push((
+                        p.clone(),
+                        format!("media/documents/{name}/{}", rel.to_string_lossy()),
+                    ));
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+// ---- local archive -------------------------------------------------------------------------------------------
+
+struct HashingWriter<W: Write> {
+    inner: W,
+    sha: Sha256,
+    n: u64,
+}
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.sha.update(&buf[..n]);
+        self.n += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub struct ArchiveInfo {
+    pub path: PathBuf,
+    pub size: u64,
+    pub sha256: String,
+    pub files: usize,
+}
+
+pub fn archive_name(encrypted: bool) -> String {
+    format!(
+        "whitepaper-backup-{}.tar.zst{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+        if encrypted { ".age" } else { "" }
+    )
+}
+
+/// Stream database + media into `tar.zst[.age]`; the manifest (with per-file hashes) is the last entry.
+pub fn write_archive(
+    cfg: &Config,
+    stage: &Stage,
+    dest_dir: &Path,
+    passphrase: Option<&str>,
+    include_thumbnails: bool,
+) -> Result<ArchiveInfo> {
+    std::fs::create_dir_all(dest_dir)?;
+    let final_path = dest_dir.join(archive_name(passphrase.is_some()));
+    let tmp = final_path.with_extension(format!(
+        "{}.partial",
+        final_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("tmp")
+    ));
+    let file = std::fs::File::create(&tmp)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let hw = HashingWriter {
+        inner: std::io::BufWriter::new(file),
+        sha: Sha256::new(),
+        n: 0,
+    };
+    // layers: tar -> zstd -> (age) -> hashing writer -> file
+    enum Out {
+        Plain(HashingWriter<std::io::BufWriter<std::fs::File>>),
+        Age(age::stream::StreamWriter<HashingWriter<std::io::BufWriter<std::fs::File>>>),
+    }
+    impl Write for Out {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            match self {
+                Out::Plain(w) => w.write(b),
+                Out::Age(w) => w.write(b),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self {
+                Out::Plain(w) => w.flush(),
+                Out::Age(w) => w.flush(),
+            }
+        }
+    }
+    let sink = match passphrase {
+        Some(p) => Out::Age(
+            age::Encryptor::with_user_passphrase(SecretString::from(p.to_string()))
+                .wrap_output(hw)?,
+        ),
+        None => Out::Plain(hw),
+    };
+    let mut enc = zstd::stream::write::Encoder::new(sink, 3)?;
+    enc.multithread(
+        std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1)
+            .min(4),
+    )?;
+    let mut tar = tar::Builder::new(enc);
+    tar.follow_symlinks(false);
+    // database snapshot first
+    let db_path = stage.dir.join("whitepaper.db");
+    tar.append_path_with_name(&db_path, "whitepaper.db")?;
+    let mut media = vec![];
+    for (path, name) in media_files(cfg, include_thumbnails) {
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        }; // renamed/deleted while we run
+        let sha = file_sha256(&path)?;
+        // hash first, then store: a file changing in between is caught when the archive is verified
+        match tar.append_path_with_name(&path, &name) {
+            Ok(()) => media.push(FileEntry {
+                path: name,
+                size: meta.len(),
+                sha256: sha,
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let manifest = Manifest {
+        format: FORMAT_VERSION,
+        app_version: cfg.version.into(),
+        created: chrono::Utc::now().to_rfc3339(),
+        schema_version: stage.schema_version,
+        documents: stage.documents,
+        db_sha256: stage.db_sha256.clone(),
+        media,
+    };
+    let files = manifest.media.len();
+    let mbytes = serde_json::to_vec_pretty(&manifest)?;
+    let mut h = tar::Header::new_gnu();
+    h.set_size(mbytes.len() as u64);
+    h.set_mode(0o600);
+    h.set_cksum();
+    tar.append_data(&mut h, "manifest.json", &mbytes[..])?;
+    let enc = tar.into_inner()?;
+    let sink = enc.finish()?;
+    let mut hw = match sink {
+        Out::Plain(w) => w,
+        Out::Age(w) => w.finish()?,
+    };
+    hw.flush()?;
+    hw.inner.get_ref().sync_all()?;
+    let (size, sha) = (hw.n, hex::encode(hw.sha.clone().finalize()));
+    drop(hw);
+    std::fs::rename(&tmp, &final_path)?;
+    std::fs::write(
+        final_path.with_extension(format!(
+            "{}.sha256",
+            final_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+        )),
+        format!(
+            "{sha}  {}\n",
+            final_path.file_name().unwrap().to_string_lossy()
+        ),
+    )?;
+    Ok(ArchiveInfo {
+        path: final_path,
+        size,
+        sha256: sha,
+        files,
+    })
+}
+
+fn open_archive_reader(path: &Path, passphrase: Option<&str>) -> Result<Box<dyn Read>> {
+    let f = std::io::BufReader::new(
+        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?,
+    );
+    let is_age = path.extension().is_some_and(|e| e == "age");
+    let inner: Box<dyn Read> = if is_age {
+        let pass = passphrase
+            .ok_or_else(|| anyhow!("this backup is encrypted: a passphrase is required"))?;
+        let dec =
+            age::Decryptor::new(f).map_err(|e| anyhow!("not a valid encrypted backup: {e}"))?;
+        let ident = age::scrypt::Identity::new(SecretString::from(pass.to_string()));
+        Box::new(
+            dec.decrypt(std::iter::once(&ident as &dyn age::Identity))
+                .map_err(|_| anyhow!("wrong passphrase or damaged encrypted backup"))?,
+        )
+    } else {
+        Box::new(f)
+    };
+    Ok(Box::new(zstd::stream::read::Decoder::new(inner)?))
+}
+
+#[derive(Debug, Serialize)]
+pub struct VerifyReport {
+    pub ok: bool,
+    pub files_checked: usize,
+    pub documents: i64,
+    pub problems: Vec<String>,
+    pub app_version: String,
+    pub created: String,
+}
+
+/// Read the whole archive, compare every file with the manifest and run `PRAGMA integrity_check` on the database.
+pub fn verify_archive(path: &Path, passphrase: Option<&str>) -> Result<VerifyReport> {
+    let mut ar = tar::Archive::new(open_archive_reader(path, passphrase)?);
+    let mut seen: std::collections::HashMap<String, (u64, String)> = Default::default();
+    let mut manifest: Option<Manifest> = None;
+    let tmp = std::env::temp_dir().join(format!("wp-verify-{}.db", uuid::Uuid::new_v4()));
+    for e in ar.entries()? {
+        let mut e = e?;
+        let name = e.path()?.to_string_lossy().to_string();
+        if name == "manifest.json" {
+            let mut b = vec![];
+            e.read_to_end(&mut b)?;
+            manifest = Some(serde_json::from_slice(&b).context("manifest.json is damaged")?);
+            continue;
+        }
+        let mut h = Sha256::new();
+        let mut n = 0u64;
+        let mut out = if name == "whitepaper.db" {
+            Some(std::fs::File::create(&tmp)?)
+        } else {
+            None
+        };
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let r = e.read(&mut buf)?;
+            if r == 0 {
+                break;
+            }
+            h.update(&buf[..r]);
+            n += r as u64;
+            if let Some(o) = out.as_mut() {
+                o.write_all(&buf[..r])?;
+            }
+        }
+        seen.insert(name, (n, hex::encode(h.finalize())));
+    }
+    let m = manifest.ok_or_else(|| {
+        anyhow!("the archive has no manifest (incomplete or not a whitepaper backup)")
+    })?;
+    let mut problems = vec![];
+    match seen.get("whitepaper.db") {
+        Some((_, sha)) if *sha == m.db_sha256 => {}
+        Some(_) => problems.push("whitepaper.db does not match its checksum".into()),
+        None => problems.push("whitepaper.db is missing".into()),
+    }
+    let mut documents = m.documents;
+    if tmp.exists() {
+        match rusqlite_lite::check(&tmp) {
+            Ok((d, _)) => documents = d,
+            Err(e) => problems.push(format!("{e:#}")),
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    for f in &m.media {
+        match seen.get(&f.path) {
+            Some((size, sha)) if *size == f.size && *sha == f.sha256 => {}
+            Some(_) => problems.push(format!("{} does not match its checksum", f.path)),
+            None => problems.push(format!("{} is missing", f.path)),
+        }
+    }
+    Ok(VerifyReport {
+        ok: problems.is_empty(),
+        files_checked: m.media.len() + 1,
+        documents,
+        problems,
+        app_version: m.app_version,
+        created: m.created,
+    })
+}
+
+/// Unpack into `to/data/whitepaper.db` and `to/media/documents/...`, after verifying the archive.
+pub fn restore_archive(
+    path: &Path,
+    to: &Path,
+    passphrase: Option<&str>,
+    force: bool,
+) -> Result<VerifyReport> {
+    let report = verify_archive(path, passphrase)?;
+    if !report.ok {
+        bail!(
+            "the backup failed verification, nothing was restored:\n  {}",
+            report.problems.join("\n  ")
+        );
+    }
+    let (data, media) = (to.join("data"), to.join("media"));
+    if has_data(to) && !force {
+        bail!(
+            "{} already contains data; restore into an empty directory (or pass --force to overwrite)",
+            to.display()
+        );
+    }
+    std::fs::create_dir_all(&data)?;
+    std::fs::create_dir_all(&media)?;
+    let mut ar = tar::Archive::new(open_archive_reader(path, passphrase)?);
+    for e in ar.entries()? {
+        let mut e = e?;
+        let name = e.path()?.to_string_lossy().to_string();
+        let dest = if name == "whitepaper.db" {
+            data.join("whitepaper.db")
+        } else if let Some(rel) = name.strip_prefix("media/") {
+            media.join(rel)
+        } else {
+            continue;
+        };
+        // never write outside the target (tar entries are untrusted input)
+        if dest
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!("unsafe path in archive: {name}");
+        }
+        if let Some(p) = dest.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        e.unpack(&dest)?;
+    }
+    Ok(report)
+}
+
+// ---- Proxmox Backup Server -----------------------------------------------------------------------------------------
+
+pub fn client_available() -> Option<String> {
+    let out = Command::new("proxmox-backup-client")
+        .arg("version")
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    })
+}
+
+pub fn key_path(cfg: &Config) -> PathBuf {
+    secret_dir(cfg).join("pbs-encryption.key")
+}
+pub fn master_pub_path(cfg: &Config) -> PathBuf {
+    secret_dir(cfg).join("pbs-master-public.pem")
+}
+
+fn pbs_command(cfg: &Config, pbs: &PbsCfg) -> Result<Command> {
+    let pw = secret(cfg, "PAPERLESS_BACKUP_PBS_PASSWORD", "pbs-password").ok_or_else(|| {
+        anyhow!("no Proxmox Backup Server password / API token secret is configured")
+    })?;
+    let mut c = Command::new("proxmox-backup-client");
+    c.env("PBS_REPOSITORY", &pbs.repository)
+        .env("PBS_PASSWORD", pw)
+        .env("PBS_FINGERPRINT", pbs.fingerprint.trim().to_lowercase());
+    c.env_remove("PBS_ENCRYPTION_PASSWORD");
+    if let Some(p) = secret(cfg, "PAPERLESS_BACKUP_PBS_KEY_PASSWORD", "pbs-key-password") {
+        c.env("PBS_ENCRYPTION_PASSWORD", p);
+    }
+    c.stdin(Stdio::null());
+    Ok(c)
+}
+
+fn ns_args(c: &mut Command, pbs: &PbsCfg) {
+    if !pbs.namespace.is_empty() {
+        c.args(["--ns", &pbs.namespace]);
+    }
+}
+
+/// Run a client command; on failure return its last meaningful output lines as the error.
+fn run(mut c: Command) -> Result<String> {
+    let out = c
+        .output()
+        .context("running proxmox-backup-client (is it installed?)")?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !out.status.success() {
+        let tail: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .rev()
+            .take(4)
+            .collect();
+        bail!("{}", tail.into_iter().rev().collect::<Vec<_>>().join(" / "));
+    }
+    Ok(text)
+}
+
+fn friendly_pbs_error(e: &anyhow::Error) -> String {
+    let m = format!("{e:#}");
+    if m.contains("fingerprint") {
+        format!(
+            "{m} - check the certificate fingerprint against the Proxmox Backup Server dashboard"
+        )
+    } else if m.contains("permission check failed") && !m.contains("missing") {
+        format!("{m} - wrong user, password/API-token secret, or no access to the datastore")
+    } else {
+        m
+    }
+}
+
+pub fn pbs_snapshots(cfg: &Config, pbs: &PbsCfg) -> Result<Vec<Value>> {
+    let mut c = pbs_command(cfg, pbs)?;
+    c.args([
+        "snapshot",
+        "list",
+        &format!("host/{}", pbs.backup_id),
+        "--output-format",
+        "json",
+    ]);
+    ns_args(&mut c, pbs);
+    let out = run(c).map_err(|e| anyhow!(friendly_pbs_error(&e)))?;
+    let json_start = out.find('[').unwrap_or(0);
+    let v: Vec<Value> = serde_json::from_str(&out[json_start..])
+        .context("unexpected answer from proxmox-backup-client")?;
+    let mut v: Vec<Value> = v
+        .into_iter()
+        .map(|s| {
+            let t = s["backup-time"].as_i64().unwrap_or(0);
+            let encrypted = s["files"].as_array().is_some_and(|f| f.iter().any(|x| x["crypt-mode"] == "encrypt" && x["filename"].as_str().is_some_and(|n| n.starts_with("whitepaper"))));
+            json!({"time": chrono::DateTime::from_timestamp(t, 0).map(|d| d.to_rfc3339()), "snapshot": format!("host/{}/{}", s["backup-id"].as_str().unwrap_or(""), chrono::DateTime::from_timestamp(t, 0).map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string()).unwrap_or_default()),
+                   "size": s["size"], "encrypted": encrypted, "key_fingerprint": s["fingerprint"], "protected": s["protected"]})
+        })
+        .collect();
+    v.sort_by(|a, b| b["time"].as_str().cmp(&a["time"].as_str()));
+    Ok(v)
+}
+
+/// Connectivity, fingerprint, credentials and (for encrypted backups) key checks without uploading anything.
+pub fn pbs_test(cfg: &Config, pbs: &PbsCfg) -> Result<Value> {
+    let version = client_available()
+        .ok_or_else(|| anyhow!("proxmox-backup-client is not installed in this container"))?;
+    let snaps = pbs_snapshots(cfg, pbs)?;
+    let key = if pbs.encrypt {
+        Some(key_status(cfg)?)
+    } else {
+        None
+    };
+    if pbs.encrypt && !key_path(cfg).exists() {
+        bail!("encryption is enabled but no encryption key exists yet; create or import one first");
+    }
+    Ok(json!({"client": version, "snapshots": snaps.len(), "key": key}))
+}
+
+pub fn pbs_backup(
+    cfg: &Config,
+    pbs: &PbsCfg,
+    stage: &Stage,
+    include_thumbnails: bool,
+) -> Result<Value> {
+    if pbs.encrypt && !key_path(cfg).exists() {
+        bail!(
+            "encryption is enabled but no encryption key exists; create or import one in the backup settings"
+        );
+    }
+    let mut c = pbs_command(cfg, pbs)?;
+    c.arg("backup")
+        .arg(format!("whitepaper-db.pxar:{}", stage.dir.display()))
+        .arg(format!(
+            "whitepaper-media.pxar:{}",
+            cfg.media_root.join("documents").display()
+        ))
+        .args([
+            "--backup-id",
+            &pbs.backup_id,
+            "--skip-lost-and-found",
+            "true",
+        ]);
+    if pbs.change_detection {
+        c.args(["--change-detection-mode", "metadata"]);
+    }
+    if !include_thumbnails {
+        c.args(["--exclude", "thumbnails"]);
+    }
+    ns_args(&mut c, pbs);
+    if pbs.encrypt {
+        c.args([
+            "--keyfile",
+            &key_path(cfg).display().to_string(),
+            "--crypt-mode",
+            "encrypt",
+        ]);
+        if master_pub_path(cfg).exists() {
+            c.args([
+                "--master-pubkey-file",
+                &master_pub_path(cfg).display().to_string(),
+            ]);
+        }
+    } else {
+        c.args(["--crypt-mode", "none"]);
+    }
+    let out = run(c).map_err(|e| anyhow!(friendly_pbs_error(&e)))?;
+    let snapshot = out
+        .lines()
+        .find_map(|l| l.strip_prefix("Starting backup: "))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let duration = out
+        .lines()
+        .find_map(|l| l.strip_prefix("Duration: "))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok(json!({"snapshot": snapshot, "duration": duration, "encrypted": pbs.encrypt}))
+}
+
+pub fn pbs_prune(cfg: &Config, pbs: &PbsCfg) -> Result<String> {
+    let r = &pbs.prune;
+    let mut c = pbs_command(cfg, pbs)?;
+    c.args(["prune", &format!("host/{}", pbs.backup_id)]);
+    for (flag, v) in [
+        ("--keep-last", r.keep_last),
+        ("--keep-daily", r.keep_daily),
+        ("--keep-weekly", r.keep_weekly),
+        ("--keep-monthly", r.keep_monthly),
+        ("--keep-yearly", r.keep_yearly),
+    ] {
+        if v > 0 {
+            c.args([flag, &v.to_string()]);
+        }
+    }
+    ns_args(&mut c, pbs);
+    run(c).map_err(|e| anyhow!("pruning failed (the PBS user needs the Datastore.Prune privilege, e.g. role DatastorePowerUser; alternatively use a prune job on the server): {e:#}"))
+}
+
+pub fn pbs_restore(
+    cfg: &Config,
+    pbs: &PbsCfg,
+    snapshot: &str,
+    to: &Path,
+    force: bool,
+    keyfile: Option<&Path>,
+) -> Result<()> {
+    let (data, media) = (to.join("data"), to.join("media").join("documents"));
+    if has_data(to) && !force {
+        bail!(
+            "{} already contains data; restore into an empty directory (or pass --force)",
+            to.display()
+        );
+    }
+    std::fs::create_dir_all(&data)?;
+    std::fs::create_dir_all(&media)?;
+    let res = (|| -> Result<()> {
+        for (archive, dest) in [
+            ("whitepaper-db.pxar", &data),
+            ("whitepaper-media.pxar", &media),
+        ] {
+            let mut c = pbs_command(cfg, pbs)?;
+            c.args(["restore", snapshot, archive, &dest.display().to_string()]);
+            ns_args(&mut c, pbs);
+            match keyfile {
+                Some(k) => {
+                    c.args(["--keyfile", &k.display().to_string()]);
+                }
+                None if key_path(cfg).exists() => {
+                    c.args(["--keyfile", &key_path(cfg).display().to_string()]);
+                }
+                None => {}
+            }
+            run(c).map_err(|e| anyhow!("{}", friendly_pbs_error(&e)))?;
+        }
+        // the db archive also holds manifest.json; keep only the database next to the data directory
+        let db = data.join("whitepaper.db");
+        if !db.exists() {
+            bail!("the snapshot does not contain whitepaper.db");
+        }
+        let (docs, _) = rusqlite_lite::check(&db)?;
+        println!("restored database with {docs} documents; integrity check passed");
+        Ok(())
+    })();
+    if res.is_err() && !force {
+        // leave nothing half-restored behind
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(to.join("media"));
+    }
+    res
+}
+
+/// Whether `to` already holds a database or media files (empty directories do not count).
+fn has_data(to: &Path) -> bool {
+    to.join("data/whitepaper.db").exists()
+        || std::fs::read_dir(to.join("media/documents")).is_ok_and(|mut d| d.next().is_some())
+        || std::fs::read_dir(to.join("media")).is_ok_and(|mut d| d.next().is_some())
+}
+
+// ---- encryption key management (proxmox-backup-client key ...) ---------------------------------------------------
+
+pub fn key_status(cfg: &Config) -> Result<Value> {
+    let p = key_path(cfg);
+    if !p.exists() {
+        return Ok(json!({"exists": false}));
+    }
+    let v: Value =
+        serde_json::from_slice(&std::fs::read(&p)?).context("encryption key file is not valid")?;
+    Ok(
+        json!({"exists": true, "fingerprint": v["fingerprint"], "created": v["created"], "password_protected": !v["kdf"].is_null()}),
+    )
+}
+
+/// Create a new key (no password, so scheduled backups run unattended) and return its text for safekeeping.
+pub fn key_create(cfg: &Config) -> Result<String> {
+    let p = key_path(cfg);
+    if p.exists() {
+        bail!(
+            "an encryption key already exists; delete it first (backups made with it need it for restore)"
+        );
+    }
+    std::fs::create_dir_all(secret_dir(cfg))?;
+    let mut c = Command::new("proxmox-backup-client");
+    c.args(["key", "create", &p.display().to_string(), "--kdf", "none"]);
+    run(c)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(std::fs::read_to_string(&p)?)
+}
+
+pub fn key_import(cfg: &Config, contents: &str) -> Result<()> {
+    let v: Value = serde_json::from_str(contents.trim())
+        .context("that is not a Proxmox Backup key file (expected JSON)")?;
+    if v["data"].is_null() || v["fingerprint"].is_null() && v["kdf"].is_null() {
+        bail!("that is not a Proxmox Backup key file");
+    }
+    if key_path(cfg).exists() {
+        bail!("an encryption key already exists; delete it first");
+    }
+    write_secret(cfg, "pbs-encryption.key", contents.trim())
+}
+
+pub fn key_delete(cfg: &Config) -> Result<()> {
+    let _ = std::fs::remove_file(key_path(cfg));
+    Ok(())
+}
+
+// ---- orchestration -------------------------------------------------------------------------------------------------------
+
+static RUNNING: AtomicBool = AtomicBool::new(false);
+
+pub fn is_running() -> bool {
+    RUNNING.load(Ordering::SeqCst)
+}
+
+struct RunGuard;
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+pub fn local_passphrase(cfg: &Config) -> Option<String> {
+    secret(cfg, "PAPERLESS_BACKUP_PASSPHRASE", "local-passphrase")
+}
+
+/// Run every enabled target. `only` restricts to "local" or "pbs". Returns the run id.
+pub async fn run_backup(st: &AppState, trigger: &str, only: Option<&str>) -> Result<i64> {
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        bail!("a backup is already running");
+    }
+    let _guard = RunGuard;
+    let s = settings(st).await?;
+    let want_local = s.local.enabled && only.is_none_or(|o| o == "local");
+    let want_pbs = s.pbs.enabled && only.is_none_or(|o| o == "pbs");
+    if !want_local && !want_pbs {
+        bail!("no backup target is enabled");
+    }
+    let id = sqlx::query(
+        "INSERT INTO backup_runs (started, trigger_source, status) VALUES (?, ?, 'running')",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(trigger)
+    .execute(&st.pool)
+    .await?
+    .last_insert_rowid();
+    let mut results: Vec<Value> = vec![];
+    let outcome = async {
+        let stage = stage_database(st).await.context("creating the database snapshot")?;
+        if want_local {
+            let (cfg, dir, pass, thumbs, keep) = (st.cfg.clone(), PathBuf::from(&s.local.dir), local_passphrase(&st.cfg), s.local.include_thumbnails, s.local.keep_last);
+            let stage_dir = stage.dir.clone();
+            let (db_sha256, documents, schema_version) = (stage.db_sha256.clone(), stage.documents, stage.schema_version);
+            let r = tokio::task::spawn_blocking(move || -> Result<Value> {
+                let stage = Stage { dir: stage_dir, db_sha256, documents, schema_version };
+                let info = write_archive(&cfg, &stage, &dir, pass.as_deref(), thumbs)?;
+                std::mem::forget(stage); // the owner removes the staging directory
+                // read it back: a backup that cannot be verified is not a backup
+                let rep = verify_archive(&info.path, pass.as_deref())?;
+                if !rep.ok { bail!("verification failed: {}", rep.problems.join("; ")); }
+                prune_local(&dir, keep)?;
+                Ok(json!({"target": "local", "ok": true, "file": info.path.file_name().unwrap().to_string_lossy(), "size": info.size, "sha256": info.sha256, "files": info.files, "encrypted": pass.is_some(), "verified": true}))
+            })
+            .await?;
+            results.push(r.unwrap_or_else(|e| json!({"target": "local", "ok": false, "error": format!("{e:#}")})));
+        }
+        if want_pbs {
+            let (cfg, pbs, stage_dir, thumbs) = (st.cfg.clone(), s.pbs.clone(), stage.dir.clone(), s.local.include_thumbnails);
+            let (db_sha256, documents, schema_version) = (stage.db_sha256.clone(), stage.documents, stage.schema_version);
+            let r = tokio::task::spawn_blocking(move || -> Result<Value> {
+                let stage = Stage { dir: stage_dir, db_sha256, documents, schema_version };
+                let res = pbs_backup(&cfg, &pbs, &stage, thumbs);
+                std::mem::forget(stage);
+                let mut v = res?;
+                if pbs.prune.enabled {
+                    match pbs_prune(&cfg, &pbs) { Ok(_) => v["pruned"] = true.into(), Err(e) => v["prune_error"] = format!("{e:#}").into() }
+                }
+                v["target"] = "pbs".into();
+                v["ok"] = true.into();
+                Ok(v)
+            })
+            .await?;
+            results.push(r.unwrap_or_else(|e| json!({"target": "pbs", "ok": false, "error": format!("{e:#}")})));
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    let ok = results.iter().filter(|r| r["ok"] == true).count();
+    let (status, error) = match (&outcome, ok, results.len()) {
+        (Err(e), _, _) => ("failed", Some(format!("{e:#}"))),
+        (_, n, t) if n == t && t > 0 => ("success", None),
+        (_, 0, _) => (
+            "failed",
+            results
+                .iter()
+                .find_map(|r| r["error"].as_str().map(String::from)),
+        ),
+        _ => (
+            "partial",
+            results
+                .iter()
+                .find_map(|r| r["error"].as_str().map(String::from)),
+        ),
+    };
+    sqlx::query(
+        "UPDATE backup_runs SET finished = ?, status = ?, targets = ?, error = ? WHERE id = ?",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(status)
+    .bind(Value::Array(results).to_string())
+    .bind(&error)
+    .bind(id)
+    .execute(&st.pool)
+    .await?;
+    sqlx::query("DELETE FROM backup_runs WHERE id NOT IN (SELECT id FROM backup_runs ORDER BY id DESC LIMIT 100)").execute(&st.pool).await?;
+    // stage directory is removed by the Stage drop of the outcome future; also sweep leftovers
+    let _ = std::fs::remove_dir_all(secret_dir(&st.cfg).join("stage"));
+    match status {
+        "success" => tracing::info!("backup #{id} finished"),
+        _ => tracing::error!(
+            "backup #{id} {status}: {}",
+            error.clone().unwrap_or_default()
+        ),
+    }
+    Ok(id)
+}
+
+pub fn prune_local(dir: &Path, keep_last: u32) -> Result<()> {
+    if keep_last == 0 {
+        return Ok(());
+    }
+    let mut files = list_local(dir)?;
+    files.sort_by(|a, b| b.0.cmp(&a.0)); // newest first (timestamp in the name)
+    for (name, _, _) in files.into_iter().skip(keep_last as usize) {
+        let _ = std::fs::remove_file(dir.join(&name));
+        let _ = std::fs::remove_file(dir.join(format!("{name}.sha256")));
+    }
+    Ok(())
+}
+
+/// (file name, size, modified) of backup archives in `dir`.
+pub fn list_local(dir: &Path) -> Result<Vec<(String, u64, String)>> {
+    let mut out = vec![];
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(out);
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with("whitepaper-backup-")
+            && (name.ends_with(".tar.zst") || name.ends_with(".tar.zst.age"))
+        {
+            let m = e.metadata()?;
+            let t: chrono::DateTime<chrono::Utc> = m.modified().map(Into::into).unwrap_or_default();
+            out.push((name, m.len(), t.to_rfc3339()));
+        }
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(out)
+}
+
+// ---- scheduler ------------------------------------------------------------------------------------------------------------------
+
+pub fn spawn_scheduler(st: AppState) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            if let Err(e) = tick(&st).await {
+                tracing::warn!("backup scheduler: {e:#}");
+            }
+        }
+    });
+}
+
+async fn tick(st: &AppState) -> Result<()> {
+    let s = settings(st).await?;
+    if !s.schedule.enabled || is_running() {
+        return Ok(());
+    }
+    let now = chrono::Local::now();
+    use chrono::Datelike;
+    if !s.schedule.weekdays.is_empty()
+        && !s
+            .schedule
+            .weekdays
+            .contains(&(now.weekday().num_days_from_monday() as u8))
+    {
+        return Ok(());
+    }
+    let due = chrono::NaiveTime::parse_from_str(&s.schedule.time, "%H:%M")?;
+    if now.time() < due {
+        return Ok(());
+    }
+    // already run (successfully or not) since today's due time?
+    let since = now
+        .date_naive()
+        .and_time(due)
+        .and_local_timezone(chrono::Local)
+        .single()
+        .map(|t| t.with_timezone(&chrono::Utc).to_rfc3339())
+        .unwrap_or_default();
+    let done: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM backup_runs WHERE trigger_source = 'schedule' AND started >= ?",
+    )
+    .bind(since)
+    .fetch_one(&st.pool)
+    .await?;
+    if done > 0 {
+        return Ok(());
+    }
+    tracing::info!("starting scheduled backup");
+    run_backup(st, "schedule", None).await?;
+    Ok(())
+}
+
+pub async fn runs(st: &AppState, limit: i64) -> Result<Vec<Value>> {
+    let rows = sqlx::query("SELECT * FROM backup_runs ORDER BY id DESC LIMIT ?")
+        .bind(limit)
+        .fetch_all(&st.pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| json!({"id": r.get::<i64,_>("id"), "started": r.get::<String,_>("started"), "finished": r.get::<Option<String>,_>("finished"), "trigger": r.get::<String,_>("trigger_source"), "status": r.get::<String,_>("status"),
+            "targets": serde_json::from_str::<Value>(r.get::<&str,_>("targets")).unwrap_or(json!([])), "error": r.get::<Option<String>,_>("error")}))
+        .collect())
+}
+
+/// Write or remove a secret file from the settings API (`None` removes it).
+pub fn set_secret(cfg: &Config, name: &str, value: Option<&str>) -> Result<()> {
+    match value {
+        Some(v) if !v.is_empty() => write_secret(cfg, name, v),
+        _ => {
+            let _ = std::fs::remove_file(secret_dir(cfg).join(name));
+            Ok(())
+        }
+    }
+}
+
+pub fn secret_is_set(cfg: &Config, env_name: &str, stored: &str) -> bool {
+    secret(cfg, env_name, stored).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    async fn test_state() -> (AppState, PathBuf) {
+        let root = std::env::temp_dir().join(format!("wp-backup-test-{}", uuid::Uuid::new_v4()));
+        let mut cfg = Config::from_env().unwrap();
+        cfg.data_dir = root.join("data");
+        cfg.media_root = root.join("media");
+        for d in [cfg.originals_dir(), cfg.archive_dir(), cfg.thumbs_dir()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let pool = crate::db::connect(&cfg.db_path()).await.unwrap();
+        let now = "2026-01-01T00:00:00+00:00";
+        for i in 1..=3 {
+            sqlx::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename) VALUES (?,?,?,?,?,?,?,?,?)")
+                .bind(i).bind(format!("Dokument {i}")).bind("Größe äöü").bind("text/plain").bind(format!("c{i}")).bind("2024-01-01").bind(now).bind(now).bind(format!("{i:07}.txt")).execute(&pool).await.unwrap();
+            std::fs::write(
+                cfg.originals_dir().join(format!("{i:07}.txt")),
+                format!("content of document {i}\n").repeat(100),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(cfg.originals_dir().join("sub/dir")).unwrap();
+        std::fs::write(
+            cfg.originals_dir().join("sub/dir/nested.bin"),
+            vec![7u8; 5000],
+        )
+        .unwrap();
+        std::fs::write(cfg.thumbs_dir().join("0000001.webp"), b"thumb").unwrap();
+        (
+            AppState {
+                pool,
+                cfg: Arc::new(cfg),
+                wake: Arc::new(tokio::sync::Notify::new()),
+            },
+            root,
+        )
+    }
+
+    #[tokio::test]
+    async fn local_archive_roundtrip_plain_and_encrypted() {
+        let (st, root) = test_state().await;
+        let out = root.join("out");
+        for pass in [None, Some("correct horse battery staple")] {
+            let stage = stage_database(&st).await.unwrap();
+            assert_eq!(stage.documents, 3);
+            let info = write_archive(&st.cfg, &stage, &out, pass, true).unwrap();
+            assert!(info.size > 0 && info.files == 5);
+            assert_eq!(
+                info.path.extension().is_some_and(|e| e == "age"),
+                pass.is_some()
+            );
+            // encrypted archives are not readable without the passphrase, and the plaintext never appears on disk
+            let raw = std::fs::read(&info.path).unwrap();
+            assert!(
+                !raw.windows(8).any(|w| w == b"Dokument")
+                    && !raw.windows(9).any(|w| w == b"SQLite fo")
+            );
+            if pass.is_some() {
+                assert!(
+                    verify_archive(&info.path, None)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("passphrase")
+                );
+                assert!(
+                    verify_archive(&info.path, Some("wrong"))
+                        .unwrap_err()
+                        .to_string()
+                        .contains("wrong passphrase")
+                );
+            }
+            let rep = verify_archive(&info.path, pass).unwrap();
+            assert!(
+                rep.ok && rep.documents == 3 && rep.files_checked == 6,
+                "{rep:?}"
+            );
+            // restore into an empty directory reproduces database and media byte for byte
+            let to = root.join(format!("restore-{}", pass.is_some()));
+            restore_archive(&info.path, &to, pass, false).unwrap();
+            assert_eq!(
+                rusqlite_lite::check(&to.join("data/whitepaper.db"))
+                    .unwrap()
+                    .0,
+                3
+            );
+            assert_eq!(
+                std::fs::read(to.join("media/documents/originals/sub/dir/nested.bin")).unwrap(),
+                vec![7u8; 5000]
+            );
+            assert_eq!(
+                std::fs::read(to.join("media/documents/thumbnails/0000001.webp")).unwrap(),
+                b"thumb"
+            );
+            // never over existing data without --force
+            assert!(
+                restore_archive(&info.path, &to, pass, false)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("already contains data")
+            );
+            assert!(restore_archive(&info.path, &to, pass, true).is_ok());
+        }
+        assert_eq!(list_local(&out).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn damaged_archive_is_detected_and_retention_prunes() {
+        let (st, root) = test_state().await;
+        let out = root.join("out");
+        let stage = stage_database(&st).await.unwrap();
+        let info = write_archive(&st.cfg, &stage, &out, None, false).unwrap();
+        // flip one byte in the middle of the compressed stream
+        let mut b = std::fs::read(&info.path).unwrap();
+        let mid = b.len() / 2;
+        b[mid] ^= 0xff;
+        std::fs::write(&info.path, b).unwrap();
+        let r = verify_archive(&info.path, None);
+        assert!(r.is_err() || !r.unwrap().ok, "corruption must not verify");
+        // retention keeps the newest N archives (names carry the timestamp) and removes their checksum files
+        for i in 1..=5 {
+            let n = format!("whitepaper-backup-2026010{i}T000000Z.tar.zst");
+            std::fs::write(out.join(&n), b"x").unwrap();
+            std::fs::write(out.join(format!("{n}.sha256")), b"x").unwrap();
+        }
+        prune_local(&out, 2).unwrap();
+        let names: Vec<String> = list_local(&out).unwrap().into_iter().map(|x| x.0).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(
+            !out.join("whitepaper-backup-20260101T000000Z.tar.zst.sha256")
+                .exists()
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_validation() {
+        assert!(valid_fingerprint(
+            "23:74:a8:de:10:6b:22:43:47:7f:d8:42:92:24:d4:ce:fa:0c:50:77:fa:c1:f6:a4:34:e5:c6:5f:92:57:37:5c"
+        ));
+        assert!(!valid_fingerprint("23:74:a8") && !valid_fingerprint(""));
+        assert!(
+            valid_repository("backup@pbs@192.168.1.5:8007:store")
+                && valid_repository("user@pbs!token@pbs.example:store")
+        );
+        assert!(!valid_repository("store") && !valid_repository("host:store"));
+        let mut s = Settings::default();
+        s.pbs.enabled = true;
+        s.pbs.repository = "backup@pbs@h:store".into();
+        assert!(validate_settings(&s).unwrap_err().contains("fingerprint"));
+        s.pbs.fingerprint = "23:74:a8:de:10:6b:22:43:47:7f:d8:42:92:24:d4:ce:fa:0c:50:77:fa:c1:f6:a4:34:e5:c6:5f:92:57:37:5c".into();
+        assert!(validate_settings(&s).is_ok());
+        s.schedule.time = "25:99".into();
+        assert!(validate_settings(&s).is_err());
+    }
+
+    #[test]
+    fn key_files_are_validated() {
+        let mut cfg = Config::from_env().unwrap();
+        cfg.data_dir = std::env::temp_dir().join(format!("wp-key-test-{}", uuid::Uuid::new_v4()));
+        assert!(key_import(&cfg, "not json").is_err());
+        assert!(key_import(&cfg, "{\"foo\": 1}").is_err());
+        let key = r#"{"kdf":null,"created":"2026-12-14T16:35:14+01:00","modified":"2026-12-14T16:35:14+01:00","data":"x6Peu35BKIMsWMnG3Irt++UFZ1Cf0h0UGfij6FF1h8Q=","fingerprint":"01:d7:1a:ed:b8:13:ee:7b:77:e3:a4:f1:78:53:91:47:4b:6f:63:f0:4e:8c:50:39:9e:a8:0d:73:ee:4b:4d:00"}"#;
+        key_import(&cfg, key).unwrap();
+        assert_eq!(
+            key_status(&cfg).unwrap()["fingerprint"]
+                .as_str()
+                .unwrap()
+                .len(),
+            95
+        );
+        assert!(
+            key_import(&cfg, key).is_err(),
+            "must not silently replace an existing key"
+        );
+        key_delete(&cfg).unwrap();
+        assert_eq!(key_status(&cfg).unwrap()["exists"], false);
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+}

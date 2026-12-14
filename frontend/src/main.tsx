@@ -39,7 +39,7 @@ function Login() {
 
 const nav: [string, string, string?][] = [
   ["/dashboard", "Dashboard"], ["/documents", "Documents", "view_document"], ["/upload", "Upload", "add_document"],
-  ["/manage", "Manage"], ["/trash", "Trash", "view_document"], ["/tasks", "Tasks"], ["/settings", "Settings"], ["/admin", "Admin", "view_user"],
+  ["/manage", "Manage"], ["/trash", "Trash", "view_document"], ["/tasks", "Tasks"], ["/backup", "Backup", "@admin"], ["/settings", "Settings"], ["/admin", "Admin", "view_user"],
 ];
 
 const routes: [string, () => JSX.Element][] = [];
@@ -47,7 +47,7 @@ import type { JSX } from "preact";
 const A = <P extends object>(load: () => Promise<{ default: (p: P) => JSX.Element }>, props?: P) => <Async load={load} {...(props as P)} />;
 const loaders = {
   dashboard: () => import("./views/Dashboard"), documents: () => import("./views/Documents"), doc: () => import("./views/DocDetail"),
-  upload: () => import("./views/Upload"), trash: () => import("./views/Trash"), manage: () => import("./views/Manage"), tasks: () => import("./views/Tasks"),
+  upload: () => import("./views/Upload"), backup: () => import("./views/Backup"), trash: () => import("./views/Trash"), manage: () => import("./views/Manage"), tasks: () => import("./views/Tasks"),
   settings: () => import("./views/Settings"), admin: () => import("./views/Admin"),
 };
 void routes;
@@ -63,6 +63,7 @@ function View() {
   if (match("/tasks", p)) return A(loaders.tasks);
   if (match("/settings", p)) return A(loaders.settings);
   if (match("/admin", p)) return A(loaders.admin);
+  if (match("/backup", p)) return A(loaders.backup);
   return A(loaders.dashboard);
 }
 
@@ -77,7 +78,7 @@ function Shell() {
       <aside>
         <Link href="/dashboard" class="brand">whitepaper</Link>
         <nav aria-label="Main">
-          {nav.filter(([, , perm]) => !perm || can(perm)).map(([href, label]) => (
+          {nav.filter(([, , perm]) => !perm || (perm === "@admin" ? !!me.value?.user.is_superuser : can(perm))).map(([href, label]) => (
             <Link key={href} href={href} class={active.startsWith(href) ? "active" : ""}>{label}</Link>
           ))}
         </nav>

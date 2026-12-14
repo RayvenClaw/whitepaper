@@ -17,6 +17,7 @@ whitepaper keeps that API and replaces everything behind it with a lean Rust imp
 - **NEW** `web-ui`: Preact/TypeScript SPA embedded in the binary.
 - **NEW** `deployment`: single static-ish binary, one Docker image, env-var configuration compatible with `PAPERLESS_*`.
 - **NEW** `migration`: import from a paperless-ngx exporter bundle, preserving IDs.
+- **NEW** `backup`: consistent snapshots to local archives (optionally encrypted) and to a Proxmox Backup Server with pinned certificate fingerprint and client-side encryption; scheduling, verification, offline restore.
 - **NEW** `performance`: measurable efficiency budgets.
 
 ## Impact

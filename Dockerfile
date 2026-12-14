@@ -32,6 +32,15 @@ ARG OCR_LANGS="deu eng"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-osd $(for l in $OCR_LANGS; do printf 'tesseract-ocr-%s ' "$l"; done) \
  && rm -rf /var/lib/apt/lists/*
+# Proxmox Backup Server client (backup target), from Proxmox's pbs-client repository; skip with --build-arg PBS_CLIENT=false
+ARG PBS_CLIENT=true
+RUN if [ "$PBS_CLIENT" = "true" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+      && curl -fsSL https://enterprise.proxmox.com/debian/proxmox-release-trixie.gpg -o /usr/share/keyrings/proxmox-release-trixie.gpg \
+      && echo "deb [signed-by=/usr/share/keyrings/proxmox-release-trixie.gpg] http://download.proxmox.com/debian/pbs-client trixie main" > /etc/apt/sources.list.d/pbs-client.list \
+      && apt-get update && apt-get install -y --no-install-recommends proxmox-backup-client \
+      && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*; \
+    fi
 RUN useradd --system --uid 1000 --create-home --home-dir /usr/src/paperless paperless \
  && mkdir -p /usr/src/paperless/data /usr/src/paperless/media /usr/src/paperless/consume \
  && chown -R paperless /usr/src/paperless
@@ -45,6 +54,7 @@ ENV PAPERLESS_DATA_DIR=/usr/src/paperless/data \
     PAPERLESS_PORT=8000 \
     MIMALLOC_PURGE_DELAY=0
 USER paperless
+# backups go to /usr/src/paperless/data/backups by default; mount a separate volume and set PAPERLESS_BACKUP_DIR to keep them off the data volume
 VOLUME ["/usr/src/paperless/data", "/usr/src/paperless/media", "/usr/src/paperless/consume"]
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["whitepaper", "healthcheck"]

@@ -1,5 +1,6 @@
 //! paperless-ngx compatible REST API.
 pub mod account;
+pub mod backup;
 pub mod bulk;
 pub mod docs_query;
 pub mod documents;
@@ -306,6 +307,24 @@ pub fn router(st: AppState) -> Router {
                 .post(account::totp_post)
                 .delete(account::totp_delete),
         )
+        .route("/api/backup/", get(backup::get).patch(backup::patch))
+        .route("/api/backup/run/", post(backup::run))
+        .route("/api/backup/runs/", get(backup::runs))
+        .route("/api/backup/local/", get(backup::local_list))
+        .route("/api/backup/local/{name}/", delete(backup::local_delete))
+        .route(
+            "/api/backup/local/{name}/download/",
+            get(backup::local_download),
+        )
+        .route(
+            "/api/backup/local/{name}/verify/",
+            post(backup::local_verify),
+        )
+        .route("/api/backup/pbs/snapshots/", get(backup::pbs_snapshots))
+        .route("/api/backup/pbs/test/", post(backup::pbs_test))
+        .route("/api/backup/pbs/key/", post(backup::key_action))
+        .route("/api/backup/pbs/key/download/", get(backup::key_download))
+        .route("/api/backup/pbs/master-key/", post(backup::master_key))
         .route("/api/auth/login/", post(account::login))
         .route("/api/auth/logout/", post(account::logout))
         .route(

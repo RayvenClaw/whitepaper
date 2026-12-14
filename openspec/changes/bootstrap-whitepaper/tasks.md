@@ -45,6 +45,14 @@
 ## 7. Migration
 - [x] 7.1 `export` / `import` commands; 7.2 token + password continuity
 
+## 7b. Backup
+- [x] 7b.1 Consistent snapshot (VACUUM INTO + integrity check), manifest with checksums
+- [x] 7b.2 Local `tar.zst` archives, optional age passphrase encryption, read-back verification, retention
+- [x] 7b.3 Proxmox Backup Server target via `proxmox-backup-client`: pinned fingerprint, credentials, namespace, incremental mode, optional pruning
+- [x] 7b.4 Proxmox client-side encryption: key create/import/download/delete, master key, encrypted-state in snapshot list
+- [x] 7b.5 Scheduler, run history, API, admin UI, CLI (`backup`, `restore`), Docker image with the client
+- [x] 7b.6 Tests: unit (archive round trip, encryption, corruption, retention, validation) and an end-to-end run against a real Proxmox Backup Server (`scripts/e2e_backup.py`, `scripts/e2e_backup_ui.cjs`)
+
 ## 8. Verification
 - [x] 8.1 Conformance: route parity against the real OpenAPI schema (100 paths) and a 205-observation side-by-side run against a real paperless-ngx 3.6.0 (`scripts/e2e_compare.py`): 180 identical, the rest documented in `compat-exceptions.md`; 8.2 real mobile-app smoke tests (Paperless Mobile, Swift Paperless, Home Assistant) are still not possible here
 - [x] 8.3 Benchmarks vs. budgets on 100k-doc corpus (synthetic corpus, numbers in the performance spec; not yet automated in CI); [x] 8.4 security review (manual pass: SQL is parameterised and identifiers whitelisted, FTS input quoted, regexes size-limited, uploads/zip entries/filenames sanitised, login throttling, argon2id, CSP + nosniff, non-root container; `cargo audit` not run, `npm audit` reports 5 moderate issues in dev-only build tooling)

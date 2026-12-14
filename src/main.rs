@@ -3,6 +3,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod api;
 mod auth;
+mod backup;
 mod classifier;
 mod config;
 mod db;
@@ -55,6 +56,40 @@ enum Cmd {
     /// Internal: exit 0 when the local server answers /api/status/ (used by the container health check)
     #[command(hide = true)]
     Healthcheck,
+    /// Create, list and verify backups (local archives or Proxmox Backup Server)
+    Backup {
+        #[command(subcommand)]
+        action: BackupCmd,
+    },
+    /// Restore a backup into an empty directory (offline; point the server at it afterwards)
+    Restore {
+        /// local archive (.tar.zst or .tar.zst.age)
+        #[arg(long, conflicts_with = "pbs_snapshot")]
+        from: Option<std::path::PathBuf>,
+        /// Proxmox Backup Server snapshot, e.g. host/whitepaper/2026-12-14T02:30:00Z
+        #[arg(long)]
+        pbs_snapshot: Option<String>,
+        /// user@realm@host:datastore (or PAPERLESS_BACKUP_PBS_REPOSITORY)
+        #[arg(long, env = "PAPERLESS_BACKUP_PBS_REPOSITORY")]
+        repository: Option<String>,
+        /// server certificate fingerprint (or PAPERLESS_BACKUP_PBS_FINGERPRINT)
+        #[arg(long, env = "PAPERLESS_BACKUP_PBS_FINGERPRINT")]
+        fingerprint: Option<String>,
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Proxmox encryption key file for encrypted snapshots
+        #[arg(long)]
+        keyfile: Option<std::path::PathBuf>,
+        /// file containing the passphrase of an encrypted local archive (or PAPERLESS_BACKUP_PASSPHRASE)
+        #[arg(long)]
+        passphrase_file: Option<std::path::PathBuf>,
+        /// target directory; receives data/ and media/
+        #[arg(long)]
+        to: std::path::PathBuf,
+        /// overwrite existing files
+        #[arg(long)]
+        force: bool,
+    },
     /// Rebuild the full-text index
     Reindex,
     /// Manage users
@@ -62,6 +97,39 @@ enum Cmd {
         #[command(subcommand)]
         action: UserCmd,
     },
+}
+
+#[derive(Subcommand)]
+enum BackupCmd {
+    /// Run all enabled targets now
+    Run {
+        /// only "local" or "pbs"
+        #[arg(long)]
+        target: Option<String>,
+    },
+    /// List local archives and Proxmox snapshots
+    List,
+    /// Read an archive completely and check it against its manifest
+    Verify {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        passphrase_file: Option<std::path::PathBuf>,
+    },
+    /// Manage the Proxmox client-side encryption key
+    Key {
+        #[command(subcommand)]
+        action: KeyCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Create a key (printed once: store it safely, without it encrypted backups cannot be restored)
+    Create,
+    /// Show fingerprint and creation time
+    Show,
+    /// Import an existing Proxmox key file
+    Import { file: std::path::PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -131,6 +199,7 @@ async fn main() -> Result<()> {
             check_ocr(&st.cfg)?;
             auth::ensure_admin(&st.pool, &st.cfg).await?;
             ingest::spawn_background(st.clone());
+            backup::spawn_scheduler(st.clone());
             let app: Router = api::router(st.clone())
                 .fallback(ui::serve)
                 .layer(tower_http::compression::CompressionLayer::new())
@@ -156,6 +225,109 @@ async fn main() -> Result<()> {
                 buf.starts_with("HTTP/1.0 200") || buf.starts_with("HTTP/1.1 200"),
                 "unhealthy: {}",
                 buf.lines().next().unwrap_or("")
+            );
+        }
+        Cmd::Backup { action } => {
+            let st = state_from_env().await?;
+            match action {
+                BackupCmd::Run { target } => {
+                    let id = backup::run_backup(&st, "cli", target.as_deref()).await?;
+                    let run = backup::runs(&st, 1).await?.remove(0);
+                    println!("{}", serde_json::to_string_pretty(&run)?);
+                    anyhow::ensure!(
+                        run["id"] == id && run["status"] == "success",
+                        "backup {}",
+                        run["status"]
+                    );
+                }
+                BackupCmd::List => {
+                    let s = backup::settings(&st).await?;
+                    println!("local archives in {}:", s.local.dir);
+                    for (n, size, t) in backup::list_local(std::path::Path::new(&s.local.dir))? {
+                        println!("  {n}  {size} bytes  {t}");
+                    }
+                    if s.pbs.enabled {
+                        println!("Proxmox Backup Server snapshots ({}):", s.pbs.repository);
+                        for v in backup::pbs_snapshots(&st.cfg, &s.pbs)? {
+                            println!(
+                                "  {}  {} bytes  encrypted={}",
+                                v["snapshot"].as_str().unwrap_or(""),
+                                v["size"],
+                                v["encrypted"]
+                            );
+                        }
+                    }
+                }
+                BackupCmd::Verify {
+                    file,
+                    passphrase_file,
+                } => {
+                    let pass = match passphrase_file {
+                        Some(p) => Some(std::fs::read_to_string(p)?.trim().to_string()),
+                        None => backup::local_passphrase(&st.cfg),
+                    };
+                    let rep = backup::verify_archive(&file, pass.as_deref())?;
+                    println!("{}", serde_json::to_string_pretty(&rep)?);
+                    anyhow::ensure!(rep.ok, "verification failed");
+                }
+                BackupCmd::Key { action } => match action {
+                    KeyCmd::Create => {
+                        println!("{}", backup::key_create(&st.cfg)?);
+                        eprintln!(
+                            "Store this key (and a paper copy) somewhere safe. It is also kept in {}.",
+                            backup::key_path(&st.cfg).display()
+                        );
+                    }
+                    KeyCmd::Show => println!(
+                        "{}",
+                        serde_json::to_string_pretty(&backup::key_status(&st.cfg)?)?
+                    ),
+                    KeyCmd::Import { file } => {
+                        backup::key_import(&st.cfg, &std::fs::read_to_string(file)?)?;
+                        println!("key imported");
+                    }
+                },
+            }
+        }
+        Cmd::Restore {
+            from,
+            pbs_snapshot,
+            repository,
+            fingerprint,
+            namespace,
+            keyfile,
+            passphrase_file,
+            to,
+            force,
+        } => {
+            // restore must work on a machine without a database yet: no application state, only the config/env
+            let cfg = config::Config::from_env()?;
+            if let Some(file) = from {
+                let pass = match passphrase_file {
+                    Some(p) => Some(std::fs::read_to_string(p)?.trim().to_string()),
+                    None => backup::local_passphrase(&cfg),
+                };
+                let rep = backup::restore_archive(&file, &to, pass.as_deref(), force)?;
+                println!(
+                    "restored {} documents from {} into {}",
+                    rep.documents,
+                    rep.created,
+                    to.display()
+                );
+            } else if let Some(snap) = pbs_snapshot {
+                let pbs = backup::PbsCfg { enabled: true, repository: repository.ok_or_else(|| anyhow::anyhow!("--repository is required"))?, fingerprint: fingerprint.ok_or_else(|| anyhow::anyhow!("--fingerprint is required (the certificate is never trusted automatically)"))?, namespace: namespace.unwrap_or_default(), ..Default::default() };
+                backup::validate_settings(&backup::Settings {
+                    pbs: pbs.clone(),
+                    ..Default::default()
+                })
+                .map_err(|e| anyhow::anyhow!(e))?;
+                backup::pbs_restore(&cfg, &pbs, &snap, &to, force, keyfile.as_deref())?;
+            } else {
+                anyhow::bail!("give --from <archive> or --pbs-snapshot <snapshot>");
+            }
+            println!(
+                "Start whitepaper with PAPERLESS_DATA_DIR={0}/data and PAPERLESS_MEDIA_ROOT={0}/media",
+                to.display()
             );
         }
         Cmd::Reindex => {
