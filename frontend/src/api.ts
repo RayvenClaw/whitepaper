@@ -13,7 +13,7 @@ export interface Note { id: number; note: string; created: string; user: { usern
 export interface Doc {
   id: number; title: string; content: string; correspondent: number | null; document_type: number | null; storage_path: number | null;
   tags: number[]; created: string; created_date: string; added: string; modified: string; archive_serial_number: number | null;
-  original_file_name: string | null; mime_type: string; page_count: number | null; notes: Note[]; owner: number | null;
+  original_file_name: string | null; archived_file_name: string | null; mime_type: string; page_count: number | null; notes: Note[]; owner: number | null;
   user_can_change: boolean; custom_fields: { field: number; value: unknown }[];
   __search_hit__?: { highlights: string; score: number };
 }

@@ -1,0 +1,432 @@
+//! `import` / `export`: paperless-ngx exporter bundles (manifest.json + files), IDs preserved.
+use crate::{auth, state::AppState};
+use anyhow::{Context, Result, bail};
+use md5::Md5;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use std::path::Path;
+
+fn fields(r: &Value) -> &Map<String, Value> {
+    static EMPTY: std::sync::OnceLock<Map<String, Value>> = std::sync::OnceLock::new();
+    r.get("fields")
+        .and_then(|f| f.as_object())
+        .unwrap_or_else(|| EMPTY.get_or_init(Map::new))
+}
+fn s(f: &Map<String, Value>, k: &str) -> String {
+    f.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+fn os(f: &Map<String, Value>, k: &str) -> Option<String> {
+    f.get(k).and_then(|v| v.as_str()).map(str::to_string)
+}
+fn i(f: &Map<String, Value>, k: &str) -> Option<i64> {
+    f.get(k).and_then(|v| v.as_i64())
+}
+fn b(f: &Map<String, Value>, k: &str, d: bool) -> i64 {
+    f.get(k).and_then(|v| v.as_bool()).unwrap_or(d) as i64
+}
+fn perms(f: &Map<String, Value>, k: &str) -> String {
+    let v: Vec<Value> = f
+        .get(k)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| match p {
+                    Value::Array(x) => x.first().cloned(),
+                    Value::String(_) => Some(p.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Value::Array(v).to_string()
+}
+
+fn checksum_ok(bytes: &[u8], expected: &str) -> bool {
+    match expected.len() {
+        32 => hex::encode(Md5::digest(bytes)) == expected.to_lowercase(),
+        64 => hex::encode(Sha256::digest(bytes)) == expected.to_lowercase(),
+        _ => true,
+    }
+}
+
+fn load_manifests(dir: &Path) -> Result<Vec<Value>> {
+    let mut out = vec![];
+    let mut found = false;
+    let mut names: Vec<_> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "json")
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().contains("manifest"))
+        })
+        .collect();
+    names.sort();
+    for p in names {
+        found = true;
+        let v: Value = serde_json::from_slice(&std::fs::read(&p)?)
+            .with_context(|| format!("parsing {}", p.display()))?;
+        out.extend(v.as_array().cloned().unwrap_or_default());
+    }
+    if !found {
+        bail!("no manifest.json found in {}", dir.display());
+    }
+    Ok(out)
+}
+
+pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
+    let records = load_manifests(dir)?;
+    let n_users: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+        .fetch_one(&st.pool)
+        .await?;
+    let n_docs: i64 = sqlx::query_scalar("SELECT count(*) FROM documents")
+        .fetch_one(&st.pool)
+        .await?;
+    if n_docs > 0 && !force {
+        bail!("target database already contains documents; use an empty data directory");
+    }
+    // verify all file checksums before changing anything
+    let mut problems = vec![];
+    for r in records
+        .iter()
+        .filter(|r| r["model"] == "documents.document")
+    {
+        let f = fields(r);
+        if let (Some(name), Some(sum)) = (r["__exported_file_name__"].as_str(), os(f, "checksum")) {
+            match std::fs::read(dir.join(name)) {
+                Ok(bytes) => {
+                    if !checksum_ok(&bytes, &sum) {
+                        problems.push(format!("checksum mismatch: {name}"));
+                    }
+                }
+                Err(_) => problems.push(format!("missing file: {name}")),
+            }
+        }
+    }
+    if !problems.is_empty() && !force {
+        bail!(
+            "verification failed:\n  {}\n(use --force to import anyway)",
+            problems.join("\n  ")
+        );
+    }
+    for p in &problems {
+        tracing::warn!("{p}");
+    }
+
+    let mut tx = st.pool.begin().await?;
+    let by_model = |m: &str| {
+        records
+            .iter()
+            .filter(move |r| r["model"] == m)
+            .collect::<Vec<_>>()
+    };
+    for r in by_model("auth.group") {
+        let f = fields(r);
+        sqlx::query("INSERT OR REPLACE INTO groups (id, name, permissions) VALUES (?,?,?)")
+            .bind(r["pk"].as_i64())
+            .bind(s(f, "name"))
+            .bind(perms(f, "permissions"))
+            .execute(&mut *tx)
+            .await?;
+    }
+    for r in by_model("auth.user") {
+        let f = fields(r);
+        let id = r["pk"].as_i64();
+        sqlx::query("INSERT OR REPLACE INTO users (id, username, password_hash, first_name, last_name, email, is_superuser, is_staff, is_active, date_joined, last_login, permissions) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(id).bind(s(f, "username")).bind(s(f, "password")).bind(s(f, "first_name")).bind(s(f, "last_name")).bind(s(f, "email")).bind(b(f, "is_superuser", false)).bind(b(f, "is_staff", false)).bind(b(f, "is_active", true))
+            .bind(os(f, "date_joined").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(os(f, "last_login")).bind(perms(f, "user_permissions")).execute(&mut *tx).await?;
+        for g in f
+            .get("groups")
+            .and_then(|g| g.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.as_i64())
+        {
+            sqlx::query("INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?,?)")
+                .bind(id)
+                .bind(g)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    for r in by_model("authtoken.token") {
+        let f = fields(r);
+        if let (Some(key), Some(uid)) = (r["pk"].as_str(), i(f, "user")) {
+            sqlx::query("INSERT OR IGNORE INTO tokens (key_hash, user_id, created) VALUES (?,?,?)")
+                .bind(auth::token_hash(key))
+                .bind(uid)
+                .bind(os(f, "created").unwrap_or_else(|| chrono::Utc::now().to_rfc3339()))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    for (model, table) in [
+        ("documents.correspondent", "correspondents"),
+        ("documents.documenttype", "document_types"),
+        ("documents.storagepath", "storage_paths"),
+        ("documents.tag", "tags"),
+    ] {
+        for r in by_model(model) {
+            let f = fields(r);
+            let extra_col = match table {
+                "tags" => ", color, is_inbox_tag",
+                "storage_paths" => ", path",
+                _ => "",
+            };
+            let extra_ph = match table {
+                "tags" => ",?,?",
+                "storage_paths" => ",?",
+                _ => "",
+            };
+            let sql = format!(
+                "INSERT OR REPLACE INTO {table} (id, name, \"match\", matching_algorithm, is_insensitive, owner_id{extra_col}) VALUES (?,?,?,?,?,?{extra_ph})"
+            );
+            let mut q = crate::sql::query(&sql)
+                .bind(r["pk"].as_i64())
+                .bind(s(f, "name"))
+                .bind(s(f, "match"))
+                .bind(i(f, "matching_algorithm").unwrap_or(1))
+                .bind(b(f, "is_insensitive", true))
+                .bind(i(f, "owner"));
+            if table == "tags" {
+                q = q
+                    .bind(os(f, "color").unwrap_or_else(|| "#a6cee3".into()))
+                    .bind(b(f, "is_inbox_tag", false));
+            }
+            if table == "storage_paths" {
+                q = q.bind(s(f, "path"));
+            }
+            q.execute(&mut *tx).await?;
+        }
+    }
+    for r in by_model("documents.customfield") {
+        let f = fields(r);
+        sqlx::query("INSERT OR REPLACE INTO custom_fields (id, name, data_type, extra_data, created) VALUES (?,?,?,?,?)").bind(r["pk"].as_i64()).bind(s(f, "name")).bind(s(f, "data_type"))
+            .bind(f.get("extra_data").filter(|v| !v.is_null()).map(|v| v.to_string())).bind(os(f, "created").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).execute(&mut *tx).await?;
+    }
+    let mut imported = 0;
+    for r in by_model("documents.document") {
+        let f = fields(r);
+        let id = r["pk"].as_i64().context("document without pk")?;
+        let name = r["__exported_file_name__"]
+            .as_str()
+            .context("document without exported file")?;
+        let bytes = std::fs::read(dir.join(name))?;
+        let sum = hex::encode(Sha256::digest(&bytes));
+        let mime = os(f, "mime_type").unwrap_or_else(|| "application/octet-stream".into());
+        let orig_name = os(f, "original_filename").unwrap_or_else(|| {
+            Path::new(name)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        });
+        let created: String = os(f, "created")
+            .unwrap_or_default()
+            .chars()
+            .take(10)
+            .collect();
+        let rel = format!(
+            "{id:07}{}",
+            Path::new(name)
+                .extension()
+                .map(|e| format!(".{}", e.to_string_lossy()))
+                .unwrap_or_default()
+        );
+        std::fs::write(st.cfg.originals_dir().join(&rel), &bytes)?;
+        let (mut arch_rel, mut arch_sum) = (None, None);
+        if let Some(a) = r["__exported_archive_name__"].as_str() {
+            let data = std::fs::read(dir.join(a))?;
+            arch_sum = Some(hex::encode(Sha256::digest(&data)));
+            let ar = format!("{id:07}.pdf");
+            std::fs::write(st.cfg.archive_dir().join(&ar), data)?;
+            arch_rel = Some(ar);
+        }
+        if let Some(t) = r["__exported_thumbnail_name__"].as_str()
+            && let Ok(data) = std::fs::read(dir.join(t))
+        {
+            std::fs::write(st.cfg.thumbs_dir().join(format!("{id:07}.webp")), data)?;
+        }
+        sqlx::query("INSERT OR REPLACE INTO documents (id, title, content, mime_type, checksum, archive_checksum, created, modified, added, filename, archive_filename, original_filename, archive_serial_number, correspondent_id, document_type_id, storage_path_id, owner_id, page_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+            .bind(id).bind(s(f, "title")).bind(s(f, "content")).bind(mime).bind(sum).bind(arch_sum).bind(if created.is_empty() { chrono::Utc::now().date_naive().to_string() } else { created })
+            .bind(os(f, "modified").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(os(f, "added").unwrap_or_else(|| chrono::Utc::now().to_rfc3339())).bind(rel).bind(arch_rel).bind(orig_name)
+            .bind(i(f, "archive_serial_number")).bind(i(f, "correspondent")).bind(i(f, "document_type")).bind(i(f, "storage_path")).bind(i(f, "owner")).bind(i(f, "page_count")).execute(&mut *tx).await?;
+        for t in f
+            .get("tags")
+            .and_then(|t| t.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.as_i64())
+        {
+            sqlx::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?,?)")
+                .bind(id)
+                .bind(t)
+                .execute(&mut *tx)
+                .await?;
+        }
+        imported += 1;
+    }
+    for r in by_model("documents.note") {
+        let f = fields(r);
+        sqlx::query("INSERT OR REPLACE INTO notes (id, document_id, note, created, user_id) VALUES (?,?,?,?,?)").bind(r["pk"].as_i64()).bind(i(f, "document")).bind(s(f, "note")).bind(os(f, "created").unwrap_or_default()).bind(i(f, "user")).execute(&mut *tx).await?;
+    }
+    for r in by_model("documents.customfieldinstance") {
+        let f = fields(r);
+        let (Some(doc), Some(field)) = (i(f, "document"), i(f, "field")) else {
+            continue;
+        };
+        let val = [
+            "value_text",
+            "value_bool",
+            "value_url",
+            "value_date",
+            "value_int",
+            "value_float",
+            "value_monetary",
+            "value_document_ids",
+            "value_select",
+            "value_long_text",
+        ]
+        .iter()
+        .filter_map(|k| f.get(*k))
+        .find(|v| !v.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
+        sqlx::query("INSERT OR REPLACE INTO custom_field_instances (document_id, field_id, value) VALUES (?,?,?)").bind(doc).bind(field).bind(serde_json::to_string(&val)?).execute(&mut *tx).await?;
+    }
+    for r in by_model("documents.savedview") {
+        let f = fields(r);
+        let id = r["pk"].as_i64();
+        let rules: Vec<Value> = by_model("documents.savedviewfilterrule").iter().filter(|x| i(fields(x), "saved_view") == id).map(|x| json!({"rule_type": i(fields(x), "rule_type"), "value": os(fields(x), "value")})).collect();
+        sqlx::query("INSERT OR REPLACE INTO saved_views (id, name, show_on_dashboard, show_in_sidebar, sort_field, sort_reverse, filter_rules, owner_id) VALUES (?,?,?,?,?,?,?,?)")
+            .bind(id).bind(s(f, "name")).bind(b(f, "show_on_dashboard", false)).bind(b(f, "show_in_sidebar", false)).bind(os(f, "sort_field")).bind(b(f, "sort_reverse", false)).bind(Value::Array(rules).to_string()).bind(i(f, "owner")).execute(&mut *tx).await?;
+    }
+    for r in by_model("documents.sharelink") {
+        let f = fields(r);
+        sqlx::query("INSERT OR REPLACE INTO share_links (id, slug, document_id, created, expiration, file_version, owner_id) VALUES (?,?,?,?,?,?,?)").bind(r["pk"].as_i64()).bind(s(f, "slug")).bind(i(f, "document")).bind(os(f, "created").unwrap_or_default()).bind(os(f, "expiration")).bind(os(f, "file_version").unwrap_or_else(|| "archive".into())).bind(i(f, "owner")).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    crate::search::rebuild_all(&st.pool).await?;
+    println!(
+        "imported {imported} documents ({} users already present before import: {n_users})",
+        records.iter().filter(|r| r["model"] == "auth.user").count()
+    );
+    Ok(())
+}
+
+pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut m: Vec<Value> = vec![];
+    let ts = |x: Option<String>| x.map(Value::String).unwrap_or(Value::Null);
+    for r in sqlx::query("SELECT * FROM groups")
+        .fetch_all(&st.pool)
+        .await?
+    {
+        let perms: Vec<Value> = serde_json::from_str::<Vec<String>>(r.get("permissions"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| json!([p, "documents", ""]))
+            .collect();
+        m.push(json!({"model": "auth.group", "pk": r.get::<i64, _>("id"), "fields": {"name": r.get::<String, _>("name"), "permissions": perms}}));
+    }
+    for r in sqlx::query("SELECT * FROM users")
+        .fetch_all(&st.pool)
+        .await?
+    {
+        let id: i64 = r.get("id");
+        let groups: Vec<i64> =
+            sqlx::query_scalar("SELECT group_id FROM user_groups WHERE user_id = ?")
+                .bind(id)
+                .fetch_all(&st.pool)
+                .await?;
+        let perms: Vec<Value> = serde_json::from_str::<Vec<String>>(r.get("permissions"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| json!([p, "documents", ""]))
+            .collect();
+        m.push(json!({"model": "auth.user", "pk": id, "fields": {"password": r.get::<String, _>("password_hash"), "last_login": ts(r.get("last_login")), "is_superuser": r.get::<i64, _>("is_superuser") != 0,
+            "username": r.get::<String, _>("username"), "first_name": r.get::<String, _>("first_name"), "last_name": r.get::<String, _>("last_name"), "email": r.get::<String, _>("email"),
+            "is_staff": r.get::<i64, _>("is_staff") != 0, "is_active": r.get::<i64, _>("is_active") != 0, "date_joined": r.get::<String, _>("date_joined"), "groups": groups, "user_permissions": perms}}));
+    }
+    for (model, table) in [
+        ("documents.correspondent", "correspondents"),
+        ("documents.documenttype", "document_types"),
+        ("documents.storagepath", "storage_paths"),
+        ("documents.tag", "tags"),
+    ] {
+        for r in crate::sql::query(format!("SELECT * FROM {table}"))
+            .fetch_all(&st.pool)
+            .await?
+        {
+            let mut f = json!({"name": r.get::<String, _>("name"), "match": r.get::<String, _>("match"), "matching_algorithm": r.get::<i64, _>("matching_algorithm"), "is_insensitive": r.get::<i64, _>("is_insensitive") != 0, "owner": r.get::<Option<i64>, _>("owner_id")});
+            if table == "tags" {
+                f["color"] = r.get::<String, _>("color").into();
+                f["is_inbox_tag"] = (r.get::<i64, _>("is_inbox_tag") != 0).into();
+            }
+            if table == "storage_paths" {
+                f["path"] = r.get::<String, _>("path").into();
+            }
+            m.push(json!({"model": model, "pk": r.get::<i64, _>("id"), "fields": f}));
+        }
+    }
+    for r in sqlx::query("SELECT * FROM custom_fields")
+        .fetch_all(&st.pool)
+        .await?
+    {
+        m.push(json!({"model": "documents.customfield", "pk": r.get::<i64, _>("id"), "fields": {"name": r.get::<String, _>("name"), "data_type": r.get::<String, _>("data_type"),
+            "extra_data": r.get::<Option<String>, _>("extra_data").and_then(|e| serde_json::from_str::<Value>(&e).ok()), "created": r.get::<String, _>("created")}}));
+    }
+    std::fs::create_dir_all(dir.join("files"))?;
+    let mut n = 0;
+    for r in sqlx::query("SELECT * FROM documents WHERE deleted_at IS NULL ORDER BY id")
+        .fetch_all(&st.pool)
+        .await?
+    {
+        let id: i64 = r.get("id");
+        let tags: Vec<i64> =
+            sqlx::query_scalar("SELECT tag_id FROM document_tags WHERE document_id = ?")
+                .bind(id)
+                .fetch_all(&st.pool)
+                .await?;
+        let orig: String = r
+            .get::<Option<String>, _>("original_filename")
+            .unwrap_or_else(|| format!("{id:07}"));
+        let fname = format!("files/{id:07}_{}", orig.replace('/', "_"));
+        std::fs::copy(
+            st.cfg.originals_dir().join(r.get::<String, _>("filename")),
+            dir.join(&fname),
+        )?;
+        let mut rec = json!({"model": "documents.document", "pk": id, "fields": {"title": r.get::<String, _>("title"), "content": r.get::<String, _>("content"), "mime_type": r.get::<String, _>("mime_type"),
+            "checksum": r.get::<String, _>("checksum"), "archive_checksum": r.get::<Option<String>, _>("archive_checksum"), "created": r.get::<String, _>("created"), "modified": r.get::<String, _>("modified"), "added": r.get::<String, _>("added"),
+            "original_filename": orig, "archive_serial_number": r.get::<Option<i64>, _>("archive_serial_number"), "correspondent": r.get::<Option<i64>, _>("correspondent_id"), "document_type": r.get::<Option<i64>, _>("document_type_id"),
+            "storage_path": r.get::<Option<i64>, _>("storage_path_id"), "owner": r.get::<Option<i64>, _>("owner_id"), "page_count": r.get::<Option<i64>, _>("page_count"), "tags": tags}, "__exported_file_name__": fname});
+        if let Some(a) = r.get::<Option<String>, _>("archive_filename") {
+            let an = format!("files/{id:07}_archive.pdf");
+            std::fs::copy(st.cfg.archive_dir().join(a), dir.join(&an))?;
+            rec["__exported_archive_name__"] = an.into();
+        }
+        let tp = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
+        if tp.exists() {
+            let tn = format!("files/{id:07}_thumbnail.webp");
+            std::fs::copy(tp, dir.join(&tn))?;
+            rec["__exported_thumbnail_name__"] = tn.into();
+        }
+        m.push(rec);
+        n += 1;
+    }
+    for r in sqlx::query("SELECT * FROM notes")
+        .fetch_all(&st.pool)
+        .await?
+    {
+        m.push(json!({"model": "documents.note", "pk": r.get::<i64, _>("id"), "fields": {"note": r.get::<String, _>("note"), "created": r.get::<String, _>("created"), "document": r.get::<i64, _>("document_id"), "user": r.get::<Option<i64>, _>("user_id")}}));
+    }
+    for r in sqlx::query("SELECT i.document_id, i.field_id, i.value FROM custom_field_instances i")
+        .fetch_all(&st.pool)
+        .await?
+    {
+        m.push(json!({"model": "documents.customfieldinstance", "pk": 0, "fields": {"document": r.get::<i64, _>("document_id"), "field": r.get::<i64, _>("field_id"), "value_text": r.get::<Option<String>, _>("value").and_then(|v| serde_json::from_str::<Value>(&v).ok())}}));
+    }
+    std::fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&m)?)?;
+    println!("exported {n} documents to {}", dir.display());
+    Ok(())
+}

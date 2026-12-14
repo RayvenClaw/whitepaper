@@ -1,0 +1,37 @@
+# whitepaper
+
+A lean, drop-in replacement for [paperless-ngx](https://github.com/paperless-ngx/paperless-ngx): one Rust binary,
+an embedded Preact web UI, SQLite, and **local neural OCR** — no Redis, Celery, Postgres or Python.
+It speaks the paperless-ngx REST API, so existing mobile apps, scanner scripts and integrations keep working.
+
+```sh
+docker compose up -d        # http://localhost:8000  (admin / the password from compose.yaml)
+```
+
+* **API**: `/api/...` is paperless-ngx compatible (token / basic auth, pagination envelope, filters, API versions 1–9,
+  `post_document`, bulk edit, share links, trash, tasks, custom fields, permissions). Deviations: [compat-exceptions.md](compat-exceptions.md).
+* **OCR**: every image and scanned PDF page is recognised by local neural models (ocrs on the pure-Rust `rten` runtime,
+  running in an on-demand worker process) and turned into a searchable PDF; the original is kept. Fully offline.
+* **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this.
+* **Matching**: `any/all/literal/regex/fuzzy` plus a pure-Rust `auto` classifier (TF-IDF + naive Bayes).
+* **Migration**: `whitepaper import <paperless-ngx export dir>` keeps IDs, notes, custom fields, saved views, share links,
+  users, password hashes and API tokens (apps stay logged in). `whitepaper export <dir>` writes the same format.
+
+## CLI
+
+`serve` · `import <dir>` · `export <dir>` · `reindex` · `user create|passwd`
+
+## Configuration
+
+`PAPERLESS_*` environment variables (`WHITEPAPER_*` aliases): `DATA_DIR`, `MEDIA_ROOT`, `CONSUMPTION_DIR`, `PORT`,
+`ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_MODELS_DIR`, `FILENAME_FORMAT`, `TASK_WORKERS`,
+`CONSUMER_RECURSIVE`, `CONSUMER_SUBDIRS_AS_TAGS`, `CONSUMER_IGNORE_PATTERNS`, `EMPTY_TRASH_DELAY`. Invalid values fail startup with a precise message.
+
+## Development
+
+```sh
+cd frontend && npm ci && npm run build   # the SPA is embedded at compile time
+cd .. && cargo test && cargo run -- serve
+```
+
+Specs live in [`openspec/`](openspec) (`openspec list`, `openspec validate bootstrap-whitepaper --strict`).

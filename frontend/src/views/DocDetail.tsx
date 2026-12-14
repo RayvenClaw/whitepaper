@@ -17,7 +17,7 @@ export default function DocDetail({ id }: { id: number }) {
   useEffect(() => {
     if (!doc) return;
     blobUrl(`/api/documents/${id}/preview/`).then(setSrc).catch(() => {});
-    setMime(doc.mime_type.startsWith("image/") ? doc.mime_type : "application/pdf");
+    setMime(doc.archived_file_name || !doc.mime_type.startsWith("image/") ? "application/pdf" : doc.mime_type);
   }, [doc?.id]);
 
   if (!doc) return <p class="muted">Loading…</p>;

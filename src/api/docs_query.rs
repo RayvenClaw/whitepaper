@@ -11,7 +11,9 @@ pub struct DocQuery {
 }
 
 fn date_filter(qb: &mut Qb, col: &str, field: &str, key: &str, val: &str) -> bool {
-    let Some(rest) = key.strip_prefix(field) else { return false };
+    let Some(rest) = key.strip_prefix(field) else {
+        return false;
+    };
     let (op, sql_col) = match rest {
         "__date__gt" | "__gt" => (">", format!("date({col})")),
         "__date__gte" | "__gte" => (">=", format!("date({col})")),
@@ -24,18 +26,45 @@ fn date_filter(qb: &mut Qb, col: &str, field: &str, key: &str, val: &str) -> boo
     };
     let b = if rest.starts_with("__date") || rest.starts_with("__g") || rest.starts_with("__l") {
         Bind::Text(val.chars().take(10).collect())
-    } else { Bind::Int(val.parse().unwrap_or(-1)) };
+    } else {
+        Bind::Int(val.parse().unwrap_or(-1))
+    };
     qb.push(format!("{sql_col} {op} ?"), vec![b]);
     true
 }
 
 fn rel_filter(qb: &mut Qb, col: &str, field: &str, key: &str, val: &str) -> bool {
-    let Some(rest) = key.strip_prefix(field) else { return false };
-    let ids = || val.split(',').filter_map(|x| x.trim().parse::<i64>().ok()).collect::<Vec<_>>();
+    let Some(rest) = key.strip_prefix(field) else {
+        return false;
+    };
+    let ids = || {
+        val.split(',')
+            .filter_map(|x| x.trim().parse::<i64>().ok())
+            .collect::<Vec<_>>()
+    };
     match rest {
-        "__id" | "__id__in" | "" => { qb.in_list(col, &ids(), false); true }
-        "__id__none" => { qb.in_list(&format!("coalesce({col}, -1)"), &ids(), true); true }
-        "__isnull" => { qb.push(format!("{col} IS {}NULL", if matches!(val, "true" | "1" | "True") { "" } else { "NOT " }), vec![]); true }
+        "__id" | "__id__in" | "" => {
+            qb.in_list(col, &ids(), false);
+            true
+        }
+        "__id__none" => {
+            qb.in_list(&format!("coalesce({col}, -1)"), &ids(), true);
+            true
+        }
+        "__isnull" => {
+            qb.push(
+                format!(
+                    "{col} IS {}NULL",
+                    if matches!(val, "true" | "1" | "True") {
+                        ""
+                    } else {
+                        "NOT "
+                    }
+                ),
+                vec![],
+            );
+            true
+        }
         _ => false,
     }
 }
@@ -48,21 +77,57 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
     let mut more_like = None;
     for (k, v) in p {
         let k = k.as_str();
-        if k == "id" || k == "id__in" { let ids: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect(); qb.in_list("d.id", &ids, false); continue; }
-        if k == "id__none" { let ids: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect(); qb.in_list("d.id", &ids, true); continue; }
-        if text_lookup(&mut qb, "d.title", "title", k, v) { continue; }
-        if text_lookup(&mut qb, "d.content", "content", k, v) { continue; }
-        if text_lookup(&mut qb, "d.original_filename", "original_filename", k, v) { continue; }
-        if text_lookup(&mut qb, "d.checksum", "checksum", k, v) { continue; }
-        if text_lookup(&mut qb, "d.mime_type", "mime_type", k, v) { continue; }
-        if date_filter(&mut qb, "d.created", "created", k, v) { continue; }
-        if date_filter(&mut qb, "d.added", "added", k, v) { continue; }
-        if date_filter(&mut qb, "d.modified", "modified", k, v) { continue; }
-        if rel_filter(&mut qb, "d.correspondent_id", "correspondent", k, v) { continue; }
-        if rel_filter(&mut qb, "d.document_type_id", "document_type", k, v) { continue; }
-        if rel_filter(&mut qb, "d.storage_path_id", "storage_path", k, v) { continue; }
-        if rel_filter(&mut qb, "d.owner_id", "owner", k, v) { continue; }
-        let ids = || v.split(',').filter_map(|x| x.trim().parse::<i64>().ok()).collect::<Vec<i64>>();
+        if k == "id" || k == "id__in" {
+            let ids: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            qb.in_list("d.id", &ids, false);
+            continue;
+        }
+        if k == "id__none" {
+            let ids: Vec<i64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            qb.in_list("d.id", &ids, true);
+            continue;
+        }
+        if text_lookup(&mut qb, "d.title", "title", k, v) {
+            continue;
+        }
+        if text_lookup(&mut qb, "d.content", "content", k, v) {
+            continue;
+        }
+        if text_lookup(&mut qb, "d.original_filename", "original_filename", k, v) {
+            continue;
+        }
+        if text_lookup(&mut qb, "d.checksum", "checksum", k, v) {
+            continue;
+        }
+        if text_lookup(&mut qb, "d.mime_type", "mime_type", k, v) {
+            continue;
+        }
+        if date_filter(&mut qb, "d.created", "created", k, v) {
+            continue;
+        }
+        if date_filter(&mut qb, "d.added", "added", k, v) {
+            continue;
+        }
+        if date_filter(&mut qb, "d.modified", "modified", k, v) {
+            continue;
+        }
+        if rel_filter(&mut qb, "d.correspondent_id", "correspondent", k, v) {
+            continue;
+        }
+        if rel_filter(&mut qb, "d.document_type_id", "document_type", k, v) {
+            continue;
+        }
+        if rel_filter(&mut qb, "d.storage_path_id", "storage_path", k, v) {
+            continue;
+        }
+        if rel_filter(&mut qb, "d.owner_id", "owner", k, v) {
+            continue;
+        }
+        let ids = || {
+            v.split(',')
+                .filter_map(|x| x.trim().parse::<i64>().ok())
+                .collect::<Vec<i64>>()
+        };
         match k {
             "title_content" => qb.push("(d.title LIKE ? ESCAPE '\\' OR d.content LIKE ? ESCAPE '\\')", vec![Bind::Text(format!("%{}%", like_escape(v))), Bind::Text(format!("%{}%", like_escape(v)))]),
             "archive_serial_number" => qb.push("d.archive_serial_number = ?", vec![Bind::Int(v.parse().unwrap_or(-1))]),
@@ -128,12 +193,20 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
         }
     }
     let order = order_sql(p, fts.is_some() || more_like.is_some());
-    DocQuery { qb, fts, order, more_like }
+    DocQuery {
+        qb,
+        fts,
+        order,
+        more_like,
+    }
 }
 
 fn field_ref(f: &Value) -> Option<(String, Vec<Bind>)> {
     match f {
-        Value::String(name) => Some(("(SELECT id FROM custom_fields WHERE name = ? COLLATE NOCASE)".into(), vec![Bind::Text(name.clone())])),
+        Value::String(name) => Some((
+            "(SELECT id FROM custom_fields WHERE name = ? COLLATE NOCASE)".into(),
+            vec![Bind::Text(name.clone())],
+        )),
         Value::Number(n) => Some(("?".into(), vec![Bind::Int(n.as_i64()?)])),
         _ => None,
     }
@@ -146,13 +219,22 @@ fn cfq(j: &Value, binds: &mut Vec<Bind>) -> Option<String> {
     match head.to_uppercase().as_str() {
         op @ ("AND" | "OR") if arr.len() == 2 && arr[1].is_array() => {
             let mut parts = vec![];
-            for e in arr[1].as_array()? { parts.push(cfq(e, binds)?); }
-            if parts.is_empty() { return None; }
-            Some(format!("({})", parts.join(if op == "AND" { " AND " } else { " OR " })))
+            for e in arr[1].as_array()? {
+                parts.push(cfq(e, binds)?);
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            Some(format!(
+                "({})",
+                parts.join(if op == "AND" { " AND " } else { " OR " })
+            ))
         }
         "NOT" if arr.len() == 2 => Some(format!("(NOT {})", cfq(&arr[1], binds)?)),
         _ => {
-            if arr.len() != 3 { return None; }
+            if arr.len() != 3 {
+                return None;
+            }
             let (fsql, fb) = field_ref(&arr[0])?;
             let op = arr[1].as_str()?;
             let val = &arr[2];
@@ -168,70 +250,139 @@ fn cfq(j: &Value, binds: &mut Vec<Bind>) -> Option<String> {
             match op {
                 "exists" => {
                     let want = val.as_bool().unwrap_or(true);
-                    return Some(format!("({}EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id = {fsql}))", if want { "" } else { "NOT " }))
-                        .map(|s| { binds.extend(fb); s });
+                    binds.extend(fb);
+                    return Some(format!(
+                        "({}EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id = {fsql}))",
+                        if want { "" } else { "NOT " }
+                    ));
                 }
                 "isnull" => {
                     let want = val.as_bool().unwrap_or(true);
-                    cond = format!("x.value IS {}NULL OR x.value = 'null'", if want { "" } else { "NOT " });
-                    let c = if want { cond } else { format!("x.value IS NOT NULL AND x.value != 'null'") };
+                    cond = format!(
+                        "x.value IS {}NULL OR x.value = 'null'",
+                        if want { "" } else { "NOT " }
+                    );
+                    let c = if want {
+                        cond
+                    } else {
+                        "x.value IS NOT NULL AND x.value != 'null'".to_string()
+                    };
                     binds.extend(fb);
-                    return Some(format!("EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id = {fsql} AND ({c}))")).map(|s| s);
+                    return Some(format!(
+                        "EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id = {fsql} AND ({c}))"
+                    ));
                 }
-                "exact" => { cond = "json_extract(x.value, '$') = ?".into(); jv(&mut vb, val); }
+                "exact" => {
+                    cond = "json_extract(x.value, '$') = ?".into();
+                    jv(&mut vb, val);
+                }
                 "in" => {
                     let items = val.as_array()?;
-                    if items.is_empty() { return None; }
-                    cond = format!("json_extract(x.value, '$') IN ({})", vec!["?"; items.len()].join(","));
-                    for i in items { jv(&mut vb, i); }
+                    if items.is_empty() {
+                        return None;
+                    }
+                    cond = format!(
+                        "json_extract(x.value, '$') IN ({})",
+                        vec!["?"; items.len()].join(",")
+                    );
+                    for i in items {
+                        jv(&mut vb, i);
+                    }
                 }
-                "icontains" => { cond = "json_extract(x.value, '$') LIKE ? ESCAPE '\\'".into(); vb.push(Bind::Text(format!("%{}%", like_escape(val.as_str()?)))); }
-                "istartswith" => { cond = "json_extract(x.value, '$') LIKE ? ESCAPE '\\'".into(); vb.push(Bind::Text(format!("{}%", like_escape(val.as_str()?)))); }
-                "iendswith" => { cond = "json_extract(x.value, '$') LIKE ? ESCAPE '\\'".into(); vb.push(Bind::Text(format!("%{}", like_escape(val.as_str()?)))); }
+                "icontains" => {
+                    cond = "json_extract(x.value, '$') LIKE ? ESCAPE '\\'".into();
+                    vb.push(Bind::Text(format!("%{}%", like_escape(val.as_str()?))));
+                }
+                "istartswith" => {
+                    cond = "json_extract(x.value, '$') LIKE ? ESCAPE '\\'".into();
+                    vb.push(Bind::Text(format!("{}%", like_escape(val.as_str()?))));
+                }
+                "iendswith" => {
+                    cond = "json_extract(x.value, '$') LIKE ? ESCAPE '\\'".into();
+                    vb.push(Bind::Text(format!("%{}", like_escape(val.as_str()?))));
+                }
                 "gt" | "gte" | "lt" | "lte" => {
-                    let sym = match op { "gt" => ">", "gte" => ">=", "lt" => "<", _ => "<=" };
-                    cond = format!("json_extract(x.value, '$') {sym} ?"); jv(&mut vb, val);
+                    let sym = match op {
+                        "gt" => ">",
+                        "gte" => ">=",
+                        "lt" => "<",
+                        _ => "<=",
+                    };
+                    cond = format!("json_extract(x.value, '$') {sym} ?");
+                    jv(&mut vb, val);
                 }
                 "range" => {
-                    let r = val.as_array()?; if r.len() != 2 { return None; }
-                    cond = "json_extract(x.value, '$') BETWEEN ? AND ?".into(); jv(&mut vb, &r[0]); jv(&mut vb, &r[1]);
+                    let r = val.as_array()?;
+                    if r.len() != 2 {
+                        return None;
+                    }
+                    cond = "json_extract(x.value, '$') BETWEEN ? AND ?".into();
+                    jv(&mut vb, &r[0]);
+                    jv(&mut vb, &r[1]);
                 }
                 "contains" => {
-                    cond = "EXISTS (SELECT 1 FROM json_each(x.value) je WHERE je.value = ?)".into(); jv(&mut vb, val);
+                    cond = "EXISTS (SELECT 1 FROM json_each(x.value) je WHERE je.value = ?)".into();
+                    jv(&mut vb, val);
                 }
                 _ => return None,
             }
             binds.extend(fb);
             binds.extend(vb);
-            Some(format!("EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id = {fsql} AND {cond})"))
+            Some(format!(
+                "EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id = {fsql} AND {cond})"
+            ))
         }
     }
 }
 
 fn order_sql(p: &Params, searching: bool) -> String {
     let default = if searching { "-score" } else { "-created" };
-    let spec = p.get1("ordering").filter(|s| !s.is_empty()).unwrap_or(default);
+    let spec = p
+        .get1("ordering")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default);
     let mut parts = vec![];
     for f in spec.split(',').filter(|s| !s.is_empty()) {
         let (desc, f) = f.strip_prefix('-').map(|x| (true, x)).unwrap_or((false, f));
         let col = match f {
-            "created" => "d.created".to_string(), "added" => "d.added".to_string(), "modified" => "d.modified".to_string(),
+            "created" => "d.created".to_string(),
+            "added" => "d.added".to_string(),
+            "modified" => "d.modified".to_string(),
             "title" => "d.title COLLATE NOCASE".to_string(),
-            "correspondent__name" | "correspondent" => "(SELECT name FROM correspondents WHERE id = d.correspondent_id) COLLATE NOCASE".to_string(),
-            "document_type__name" | "document_type" => "(SELECT name FROM document_types WHERE id = d.document_type_id) COLLATE NOCASE".to_string(),
-            "storage_path__name" => "(SELECT name FROM storage_paths WHERE id = d.storage_path_id) COLLATE NOCASE".to_string(),
+            "correspondent__name" | "correspondent" => {
+                "(SELECT name FROM correspondents WHERE id = d.correspondent_id) COLLATE NOCASE"
+                    .to_string()
+            }
+            "document_type__name" | "document_type" => {
+                "(SELECT name FROM document_types WHERE id = d.document_type_id) COLLATE NOCASE"
+                    .to_string()
+            }
+            "storage_path__name" => {
+                "(SELECT name FROM storage_paths WHERE id = d.storage_path_id) COLLATE NOCASE"
+                    .to_string()
+            }
             "archive_serial_number" => "d.archive_serial_number".to_string(),
             "num_notes" => "(SELECT count(*) FROM notes n WHERE n.document_id = d.id)".to_string(),
-            "owner" => "d.owner_id".to_string(), "page_count" => "d.page_count".to_string(), "id" => "d.id".to_string(),
+            "owner" => "d.owner_id".to_string(),
+            "page_count" => "d.page_count".to_string(),
+            "id" => "d.id".to_string(),
             "score" if searching => "s.score".to_string(),
             "original_filename" => "d.original_filename COLLATE NOCASE".to_string(),
             _ => continue,
         };
         // bm25 scores are negative: smaller is better, so "-score" (best first) is ascending
-        let dir = if f == "score" { if desc { "ASC" } else { "DESC" } } else if desc { "DESC" } else { "ASC" };
+        let dir = if f == "score" {
+            if desc { "ASC" } else { "DESC" }
+        } else if desc {
+            "DESC"
+        } else {
+            "ASC"
+        };
         parts.push(format!("{col} {dir}"));
     }
-    if parts.is_empty() { parts.push("d.created DESC".into()); }
+    if parts.is_empty() {
+        parts.push("d.created DESC".into());
+    }
     parts.push("d.id DESC".into());
     parts.join(", ")
 }

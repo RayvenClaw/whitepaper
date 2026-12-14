@@ -1,5 +1,5 @@
 //! Configuration from `PAPERLESS_*` environment variables (with `WHITEPAPER_*` aliases).
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
@@ -49,10 +49,15 @@ fn flag(name: &str, default: bool) -> Result<bool> {
 
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let data_dir: PathBuf = var("PAPERLESS_DATA_DIR").unwrap_or_else(|| "data".into()).into();
-        let media_root: PathBuf = var("PAPERLESS_MEDIA_ROOT").unwrap_or_else(|| "media".into()).into();
-        let consumption_dir: PathBuf =
-            var("PAPERLESS_CONSUMPTION_DIR").unwrap_or_else(|| "consume".into()).into();
+        let data_dir: PathBuf = var("PAPERLESS_DATA_DIR")
+            .unwrap_or_else(|| "data".into())
+            .into();
+        let media_root: PathBuf = var("PAPERLESS_MEDIA_ROOT")
+            .unwrap_or_else(|| "media".into())
+            .into();
+        let consumption_dir: PathBuf = var("PAPERLESS_CONSUMPTION_DIR")
+            .unwrap_or_else(|| "consume".into())
+            .into();
         let ocr_mode = match var("PAPERLESS_OCR_MODE").as_deref().unwrap_or("skip") {
             "skip" | "skip_noarchive" => OcrMode::Skip,
             "redo" => OcrMode::Redo,
@@ -63,7 +68,9 @@ impl Config {
         let port = var("PAPERLESS_PORT").unwrap_or_else(|| "8000".into());
         let bind = var("PAPERLESS_BIND_ADDR").unwrap_or_else(|| "0.0.0.0".into());
         let task_workers = match var("PAPERLESS_TASK_WORKERS") {
-            Some(v) => v.parse().map_err(|_| anyhow::anyhow!("PAPERLESS_TASK_WORKERS={v:?}: expected a positive integer"))?,
+            Some(v) => v.parse().map_err(|_| {
+                anyhow::anyhow!("PAPERLESS_TASK_WORKERS={v:?}: expected a positive integer")
+            })?,
             None => 1usize,
         }
         .max(1);
@@ -85,7 +92,16 @@ impl Config {
                         .filter(|s| !s.is_empty())
                         .collect()
                 })
-                .unwrap_or_else(|| vec![".DS_Store".into(), ".DS_STORE".into(), "._*".into(), ".stfolder/*".into(), "@eaDir/*".into(), "Thumbs.db".into()]),
+                .unwrap_or_else(|| {
+                    vec![
+                        ".DS_Store".into(),
+                        ".DS_STORE".into(),
+                        "._*".into(),
+                        ".stfolder/*".into(),
+                        "@eaDir/*".into(),
+                        "Thumbs.db".into(),
+                    ]
+                }),
             ocr_mode,
             ocr_language: var("PAPERLESS_OCR_LANGUAGE").unwrap_or_else(|| "eng".into()),
             task_workers,
@@ -99,8 +115,16 @@ impl Config {
         })
     }
 
-    pub fn originals_dir(&self) -> PathBuf { self.media_root.join("documents/originals") }
-    pub fn archive_dir(&self) -> PathBuf { self.media_root.join("documents/archive") }
-    pub fn thumbs_dir(&self) -> PathBuf { self.media_root.join("documents/thumbnails") }
-    pub fn db_path(&self) -> PathBuf { self.data_dir.join("whitepaper.db") }
+    pub fn originals_dir(&self) -> PathBuf {
+        self.media_root.join("documents/originals")
+    }
+    pub fn archive_dir(&self) -> PathBuf {
+        self.media_root.join("documents/archive")
+    }
+    pub fn thumbs_dir(&self) -> PathBuf {
+        self.media_root.join("documents/thumbnails")
+    }
+    pub fn db_path(&self) -> PathBuf {
+        self.data_dir.join("whitepaper.db")
+    }
 }

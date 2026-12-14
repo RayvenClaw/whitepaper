@@ -13,8 +13,11 @@ clap = { version = "4.6.10", features = ["derive", "env"] }
 hex = "0.4.3"
 image = "0.25.10"
 lopdf = "0.48.0"
+md-5 = "0.11.0"
+mimalloc = "0.1.52"
 mime_guess = "2.0.5"
 ocrs = "0.14.0"
+pbkdf2 = { version = "0.13.0", features = ["hmac"] }
 regex = "1.13.2"
 rten = "0.28.0"
 rust-embed = "8.14.0"
@@ -32,3 +35,8 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 zip = "9.9.0"
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 4

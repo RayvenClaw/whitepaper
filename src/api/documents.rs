@@ -1,53 +1,86 @@
-use super::{docs_query, util::*, ApiVersion};
-use crate::{auth::AuthUser, error::{ApiError, ApiResult}, state::AppState};
+use super::{ApiVersion, docs_query, util::*};
+use crate::{
+    auth::AuthUser,
+    error::{ApiError, ApiResult},
+    state::AppState,
+};
 use axum::{
+    Extension, Json,
     body::Body,
     extract::{Path, Query, Request, State},
-    http::{header, HeaderMap, StatusCode, Uri},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    Extension, Json,
 };
-use serde_json::{json, Map, Value};
-use sqlx::{sqlite::SqliteRow, Row};
+use serde_json::{Map, Value, json};
+use sqlx::{Row, sqlite::SqliteRow};
 use std::collections::HashMap;
-use tower::ServiceExt;
 
 pub fn date_out(date: &str, ver: u32) -> Value {
     let d: String = date.chars().take(10).collect();
-    if ver >= 9 { Value::String(d) } else { Value::String(format!("{d}T00:00:00Z")) }
+    if ver >= 9 {
+        Value::String(d)
+    } else {
+        Value::String(format!("{d}T00:00:00Z"))
+    }
 }
 
 async fn user_json(st: &AppState, id: Option<i64>) -> ApiResult<Value> {
     let Some(id) = id else { return Ok(Value::Null) };
-    Ok(match crate::sql::query("SELECT id, username, first_name, last_name FROM users WHERE id = ?").bind(id).fetch_optional(&st.pool).await? {
-        Some(r) => json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username"), "first_name": r.get::<String,_>("first_name"), "last_name": r.get::<String,_>("last_name")}),
-        None => Value::Null,
-    })
+    Ok(
+        match crate::sql::query(
+            "SELECT id, username, first_name, last_name FROM users WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&st.pool)
+        .await?
+        {
+            Some(r) => {
+                json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username"), "first_name": r.get::<String,_>("first_name"), "last_name": r.get::<String,_>("last_name")})
+            }
+            None => Value::Null,
+        },
+    )
 }
 
 pub fn parse_cf_value(data_type: &str, raw: &Option<String>) -> Value {
     let Some(raw) = raw else { return Value::Null };
     let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
-    match data_type { "monetary" | "string" | "url" | "date" | "longtext" | "select" if v.is_number() && data_type != "select" => Value::String(v.to_string()), _ => v }
+    match data_type {
+        "monetary" | "string" | "url" | "date" | "longtext" | "select"
+            if v.is_number() && data_type != "select" =>
+        {
+            Value::String(v.to_string())
+        }
+        _ => v,
+    }
 }
 
 /// Build the JSON for a page of document rows (batching tag/note/custom-field lookups).
-pub async fn docs_to_json(st: &AppState, u: &AuthUser, rows: &[SqliteRow], ver: u32, full_perms: bool, hits: &HashMap<i64, Value>) -> ApiResult<Vec<Value>> {
-    if rows.is_empty() { return Ok(vec![]); }
+pub async fn docs_to_json(
+    st: &AppState,
+    u: &AuthUser,
+    rows: &[SqliteRow],
+    ver: u32,
+    full_perms: bool,
+    hits: &HashMap<i64, Value>,
+) -> ApiResult<Vec<Value>> {
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
     let ids: Vec<i64> = rows.iter().map(|r| r.get("id")).collect();
     let ph = vec!["?"; ids.len()].join(",");
     let mut tags: HashMap<i64, Vec<i64>> = HashMap::new();
-    for r in ids.iter().fold(crate::sql::query(&format!("SELECT document_id, tag_id FROM document_tags WHERE document_id IN ({ph}) ORDER BY tag_id")), |q, i| q.bind(*i)).fetch_all(&st.pool).await? {
+    for r in ids.iter().fold(crate::sql::query(format!("SELECT document_id, tag_id FROM document_tags WHERE document_id IN ({ph}) ORDER BY tag_id")), |q, i| q.bind(*i)).fetch_all(&st.pool).await? {
         tags.entry(r.get(0)).or_default().push(r.get(1));
     }
     let mut notes: HashMap<i64, Vec<Value>> = HashMap::new();
-    let nrows = ids.iter().fold(crate::sql::query(&format!("SELECT id, document_id, note, created, user_id FROM notes WHERE document_id IN ({ph}) ORDER BY created DESC")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?;
+    let nrows = ids.iter().fold(crate::sql::query(format!("SELECT id, document_id, note, created, user_id FROM notes WHERE document_id IN ({ph}) ORDER BY created DESC")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?;
     for r in nrows {
         let uj = user_json(st, r.get("user_id")).await?;
         notes.entry(r.get("document_id")).or_default().push(json!({"id": r.get::<i64,_>("id"), "note": r.get::<String,_>("note"), "created": r.get::<String,_>("created"), "user": uj}));
     }
     let mut cfs: HashMap<i64, Vec<Value>> = HashMap::new();
-    let crow = ids.iter().fold(crate::sql::query(&format!("SELECT i.document_id, i.field_id, i.value, f.data_type FROM custom_field_instances i JOIN custom_fields f ON f.id = i.field_id WHERE i.document_id IN ({ph}) ORDER BY i.id")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?;
+    let crow = ids.iter().fold(crate::sql::query(format!("SELECT i.document_id, i.field_id, i.value, f.data_type FROM custom_field_instances i JOIN custom_fields f ON f.id = i.field_id WHERE i.document_id IN ({ph}) ORDER BY i.id")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?;
     for r in crow {
         let raw: Option<String> = r.get("value");
         cfs.entry(r.get("document_id")).or_default().push(json!({"value": parse_cf_value(&r.get::<String,_>("data_type"), &raw), "field": r.get::<i64,_>("field_id")}));
@@ -57,8 +90,17 @@ pub async fn docs_to_json(st: &AppState, u: &AuthUser, rows: &[SqliteRow], ver: 
     for r in rows {
         let id: i64 = r.get("id");
         let owner: Option<i64> = r.get("owner_id");
-        let can_change = u.is_superuser || owner.is_none() || owner == Some(u.id)
-            || crate::sql::scalar::<i64>(&format!("SELECT count(*) FROM documents d WHERE d.id = ? AND {}", u.changeable("document", "d"))).bind(id).fetch_one(&st.pool).await? > 0;
+        let can_change = u.is_superuser
+            || owner.is_none()
+            || owner == Some(u.id)
+            || crate::sql::scalar::<i64>(&format!(
+                "SELECT count(*) FROM documents d WHERE d.id = ? AND {}",
+                u.changeable("document", "d")
+            ))
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await?
+                > 0;
         let created: String = r.get("created");
         let mut m = Map::new();
         m.insert("id".into(), id.into());
@@ -69,33 +111,72 @@ pub async fn docs_to_json(st: &AppState, u: &AuthUser, rows: &[SqliteRow], ver: 
         m.insert("content".into(), row_str(r, "content"));
         m.insert("tags".into(), tags.remove(&id).unwrap_or_default().into());
         m.insert("created".into(), date_out(&created, ver));
-        m.insert("created_date".into(), Value::String(created.chars().take(10).collect()));
+        m.insert(
+            "created_date".into(),
+            Value::String(created.chars().take(10).collect()),
+        );
         m.insert("modified".into(), row_str(r, "modified"));
         m.insert("added".into(), row_str(r, "added"));
         m.insert("deleted_at".into(), row_str(r, "deleted_at"));
-        m.insert("archive_serial_number".into(), row_i(r, "archive_serial_number"));
+        m.insert(
+            "archive_serial_number".into(),
+            row_i(r, "archive_serial_number"),
+        );
         m.insert("original_file_name".into(), row_str(r, "original_filename"));
-        m.insert("archived_file_name".into(), if r.get::<Option<String>, _>("archive_filename").is_some() { row_str(r, "original_filename").as_str().map(|s| Value::String(archive_name(s))).unwrap_or(Value::Null) } else { Value::Null });
+        m.insert(
+            "archived_file_name".into(),
+            if r.get::<Option<String>, _>("archive_filename").is_some() {
+                row_str(r, "original_filename")
+                    .as_str()
+                    .map(|s| Value::String(archive_name(s)))
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            },
+        );
         m.insert("owner".into(), owner.into());
         m.insert("user_can_change".into(), can_change.into());
-        m.insert("is_shared_by_requester".into(), (owner == Some(u.id) && shared.contains(&id)).into());
+        m.insert(
+            "is_shared_by_requester".into(),
+            (owner == Some(u.id) && shared.contains(&id)).into(),
+        );
         m.insert("notes".into(), notes.remove(&id).unwrap_or_default().into());
-        m.insert("custom_fields".into(), cfs.remove(&id).unwrap_or_default().into());
+        m.insert(
+            "custom_fields".into(),
+            cfs.remove(&id).unwrap_or_default().into(),
+        );
         m.insert("page_count".into(), row_i(r, "page_count"));
         m.insert("mime_type".into(), row_str(r, "mime_type"));
-        if full_perms { m.insert("permissions".into(), perms_json(&st.pool, "document", id).await?); }
-        if let Some(h) = hits.get(&id) { m.insert("__search_hit__".into(), h.clone()); }
+        if full_perms {
+            m.insert(
+                "permissions".into(),
+                perms_json(&st.pool, "document", id).await?,
+            );
+        }
+        if let Some(h) = hits.get(&id) {
+            m.insert("__search_hit__".into(), h.clone());
+        }
         out.push(Value::Object(m));
     }
     Ok(out)
 }
 
 pub fn archive_name(original: &str) -> String {
-    let stem = std::path::Path::new(original).file_stem().and_then(|s| s.to_str()).unwrap_or("document");
+    let stem = std::path::Path::new(original)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("document");
     format!("{stem}.pdf")
 }
 
-pub async fn list(State(st): State<AppState>, u: AuthUser, Extension(ver): Extension<ApiVersion>, h: HeaderMap, uri: Uri, Query(p): Query<Params>) -> ApiResult<Json<Value>> {
+pub async fn list(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
+    h: HeaderMap,
+    uri: Uri,
+    Query(p): Query<Params>,
+) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
     let mut dq = docs_query::build(&u, &p);
     let pg = page_params(&p);
@@ -105,7 +186,9 @@ pub async fn list(State(st): State<AppState>, u: AuthUser, Extension(ver): Exten
         if let Some(q) = crate::search::more_like_terms(&st.pool, id).await? {
             dq.fts = Some(q);
             dq.qb.push("d.id != ?", vec![Bind::Int(id)]);
-        } else { dq.qb.push("1=0", vec![]); }
+        } else {
+            dq.qb.push("1=0", vec![]);
+        }
     }
     if let Some(q) = &dq.fts {
         join = " JOIN (SELECT rowid AS rid, bm25(documents_fts, 10.0, 1.0, 4.0, 3.0, 3.0, 2.0, 1.0) AS score FROM documents_fts WHERE documents_fts MATCH ?) s ON s.rid = d.id".into();
@@ -114,126 +197,375 @@ pub async fn list(State(st): State<AppState>, u: AuthUser, Extension(ver): Exten
     let where_sql = dq.qb.where_sql();
     let mut binds = join_binds.clone();
     binds.extend(dq.qb.binds.clone());
-    let count: i64 = bind_scalar(crate::sql::scalar(&format!("SELECT count(*) FROM documents d{join}{where_sql}")), &binds).fetch_one(&st.pool).await?;
-    let all: Vec<i64> = bind_scalar(crate::sql::scalar(&format!("SELECT d.id FROM documents d{join}{where_sql} ORDER BY {}", dq.order)), &binds).fetch_all(&st.pool).await?;
-    let sql = format!("SELECT d.* FROM documents d{join}{where_sql} ORDER BY {} LIMIT {} OFFSET {}", dq.order, pg.size, (pg.page - 1) * pg.size);
-    let rows = bind_all(crate::sql::query(&sql), &binds).fetch_all(&st.pool).await?;
+    let count: i64 = bind_scalar(
+        crate::sql::scalar(format!("SELECT count(*) FROM documents d{join}{where_sql}")),
+        &binds,
+    )
+    .fetch_one(&st.pool)
+    .await?;
+    let all: Vec<i64> = bind_scalar(
+        crate::sql::scalar(format!(
+            "SELECT d.id FROM documents d{join}{where_sql} ORDER BY {}",
+            dq.order
+        )),
+        &binds,
+    )
+    .fetch_all(&st.pool)
+    .await?;
+    let sql = format!(
+        "SELECT d.* FROM documents d{join}{where_sql} ORDER BY {} LIMIT {} OFFSET {}",
+        dq.order,
+        pg.size,
+        (pg.page - 1) * pg.size
+    );
+    let rows = bind_all(crate::sql::query(&sql), &binds)
+        .fetch_all(&st.pool)
+        .await?;
     let mut hits = HashMap::new();
     if let (Some(q), false) = (&dq.fts, rows.is_empty()) {
         let ids: Vec<i64> = rows.iter().map(|r| r.get("id")).collect();
         let ph = vec!["?"; ids.len()].join(",");
-        let sql = format!("SELECT rowid, snippet(documents_fts, 1, '<span class=\"match\">', '</span>', ' ... ', 12) AS hl, bm25(documents_fts, 10.0, 1.0, 4.0, 3.0, 3.0, 2.0, 1.0) AS score FROM documents_fts WHERE documents_fts MATCH ? AND rowid IN ({ph})");
+        let sql = format!(
+            "SELECT rowid, snippet(documents_fts, 1, '<span class=\"match\">', '</span>', ' ... ', 12) AS hl, bm25(documents_fts, 10.0, 1.0, 4.0, 3.0, 3.0, 2.0, 1.0) AS score FROM documents_fts WHERE documents_fts MATCH ? AND rowid IN ({ph})"
+        );
         let mut rank = (pg.page - 1) * pg.size;
         let mut by_id: HashMap<i64, (String, f64)> = HashMap::new();
-        for r in ids.iter().fold(crate::sql::query(&sql).bind(q.as_str()), |q, i| q.bind(*i)).fetch_all(&st.pool).await? {
+        for r in ids
+            .iter()
+            .fold(crate::sql::query(&sql).bind(q.as_str()), |q, i| q.bind(*i))
+            .fetch_all(&st.pool)
+            .await?
+        {
             by_id.insert(r.get(0), (r.get(1), r.get(2)));
         }
         for id in &ids {
             rank += 1;
-            if let Some((hl, score)) = by_id.get(id) { hits.insert(*id, json!({"score": -score, "highlights": hl, "note_highlights": "", "rank": rank})); }
+            if let Some((hl, score)) = by_id.get(id) {
+                hits.insert(
+                    *id,
+                    json!({"score": -score, "highlights": hl, "note_highlights": "", "rank": rank}),
+                );
+            }
         }
     }
     let mut results = docs_to_json(&st, &u, &rows, ver.0, p.flag("full_perms"), &hits).await?;
-    let truncate = p.get1("truncate_content").is_some_and(|v| matches!(v, "true" | "1" | "True"));
-    if truncate { for r in &mut results { if let Some(c) = r["content"].as_str() { r["content"] = Value::String(c.chars().take(100).collect()); } } }
+    let truncate = p
+        .get1("truncate_content")
+        .is_some_and(|v| matches!(v, "true" | "1" | "True"));
+    if truncate {
+        for r in &mut results {
+            if let Some(c) = r["content"].as_str() {
+                r["content"] = Value::String(c.chars().take(100).collect());
+            }
+        }
+    }
     if let Some(f) = p.get1("fields") {
         let keep: Vec<&str> = f.split(',').map(str::trim).collect();
-        for r in &mut results { if let Some(o) = r.as_object_mut() { o.retain(|k, _| keep.contains(&k.as_str()) || k == "id" && false); } }
+        for r in &mut results {
+            if let Some(o) = r.as_object_mut() {
+                o.retain(|k, _| keep.contains(&k.as_str()) || k == "id" && false);
+            }
+        }
     }
     Ok(Json(envelope(&h, &uri, &pg, count, all, results)?))
 }
 
-pub async fn load_row(st: &AppState, u: &AuthUser, id: i64, include_deleted: bool) -> ApiResult<SqliteRow> {
-    let del = if include_deleted { "" } else { " AND d.deleted_at IS NULL" };
-    crate::sql::query(&format!("SELECT d.* FROM documents d WHERE d.id = ? AND {}{del}", u.visible("document", "d")))
-        .bind(id).fetch_optional(&st.pool).await?.ok_or_else(ApiError::not_found)
+pub async fn load_row(
+    st: &AppState,
+    u: &AuthUser,
+    id: i64,
+    include_deleted: bool,
+) -> ApiResult<SqliteRow> {
+    let del = if include_deleted {
+        ""
+    } else {
+        " AND d.deleted_at IS NULL"
+    };
+    crate::sql::query(format!(
+        "SELECT d.* FROM documents d WHERE d.id = ? AND {}{del}",
+        u.visible("document", "d")
+    ))
+    .bind(id)
+    .fetch_optional(&st.pool)
+    .await?
+    .ok_or_else(ApiError::not_found)
 }
 
 async fn require_change(st: &AppState, u: &AuthUser, id: i64) -> ApiResult<()> {
     let r = load_row(st, u, id, false).await?;
     let owner: Option<i64> = r.get("owner_id");
-    let ok = u.is_superuser || owner.is_none() || owner == Some(u.id)
-        || crate::sql::scalar::<i64>(&format!("SELECT count(*) FROM documents d WHERE d.id = ? AND {}", u.changeable("document", "d"))).bind(id).fetch_one(&st.pool).await? > 0;
-    if ok { Ok(()) } else { Err(ApiError::forbidden()) }
+    let ok = u.is_superuser
+        || owner.is_none()
+        || owner == Some(u.id)
+        || crate::sql::scalar::<i64>(&format!(
+            "SELECT count(*) FROM documents d WHERE d.id = ? AND {}",
+            u.changeable("document", "d")
+        ))
+        .bind(id)
+        .fetch_one(&st.pool)
+        .await?
+            > 0;
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::forbidden())
+    }
 }
 
-pub async fn get(State(st): State<AppState>, u: AuthUser, Extension(ver): Extension<ApiVersion>, Path(id): Path<i64>, Query(p): Query<Params>) -> ApiResult<Json<Value>> {
+pub async fn get(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
+    Path(id): Path<i64>,
+    Query(p): Query<Params>,
+) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
     let r = load_row(&st, &u, id, false).await?;
     let mut v = docs_to_json(&st, &u, &[r], ver.0, p.flag("full_perms"), &HashMap::new()).await?;
     Ok(Json(v.remove(0)))
 }
 
-pub async fn patch(State(st): State<AppState>, u: AuthUser, Extension(ver): Extension<ApiVersion>, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult<Json<Value>> { update(st, u, ver, id, b, true).await }
-pub async fn put(State(st): State<AppState>, u: AuthUser, Extension(ver): Extension<ApiVersion>, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult<Json<Value>> { update(st, u, ver, id, b, false).await }
-
-async fn fk_exists(st: &AppState, table: &str, id: i64) -> ApiResult<bool> {
-    Ok(crate::sql::scalar::<i64>(&format!("SELECT count(*) FROM {table} WHERE id = ?")).bind(id).fetch_one(&st.pool).await? > 0)
+pub async fn patch(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
+    Path(id): Path<i64>,
+    Json(b): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    update(st, u, ver, id, b, true).await
+}
+pub async fn put(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Extension(ver): Extension<ApiVersion>,
+    Path(id): Path<i64>,
+    Json(b): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    update(st, u, ver, id, b, false).await
 }
 
-async fn update(st: AppState, u: AuthUser, ver: ApiVersion, id: i64, b: Value, _partial: bool) -> ApiResult<Json<Value>> {
+async fn fk_exists(st: &AppState, table: &str, id: i64) -> ApiResult<bool> {
+    Ok(
+        crate::sql::scalar::<i64>(&format!("SELECT count(*) FROM {table} WHERE id = ?"))
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await?
+            > 0,
+    )
+}
+
+async fn update(
+    st: AppState,
+    u: AuthUser,
+    ver: ApiVersion,
+    id: i64,
+    b: Value,
+    _partial: bool,
+) -> ApiResult<Json<Value>> {
     u.require("change_document")?;
     require_change(&st, &u, id).await?;
     let o = obj(&b)?;
     let mut tx = st.pool.begin().await?;
-    if let Some(v) = o.get("title") { crate::sql::query("UPDATE documents SET title = ? WHERE id = ?").bind(v.as_str().unwrap_or("").chars().take(128).collect::<String>()).bind(id).execute(&mut *tx).await?; }
-    if let Some(v) = o.get("content") { crate::sql::query("UPDATE documents SET content = ? WHERE id = ?").bind(v.as_str().unwrap_or("")).bind(id).execute(&mut *tx).await?; }
-    for (key, col, table) in [("correspondent", "correspondent_id", "correspondents"), ("document_type", "document_type_id", "document_types"), ("storage_path", "storage_path_id", "storage_paths")] {
+    if let Some(v) = o.get("title") {
+        crate::sql::query("UPDATE documents SET title = ? WHERE id = ?")
+            .bind(
+                v.as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(128)
+                    .collect::<String>(),
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(v) = o.get("content") {
+        crate::sql::query("UPDATE documents SET content = ? WHERE id = ?")
+            .bind(v.as_str().unwrap_or(""))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    for (key, col, table) in [
+        ("correspondent", "correspondent_id", "correspondents"),
+        ("document_type", "document_type_id", "document_types"),
+        ("storage_path", "storage_path_id", "storage_paths"),
+    ] {
         if let Some(v) = o.get(key) {
-            let val = if v.is_null() { None } else {
-                let n = v.as_i64().ok_or_else(|| ApiError::field(key, "Incorrect type. Expected pk value."))?;
-                if !fk_exists(&st, table, n).await? { return Err(ApiError::field(key, &format!("Invalid pk \"{n}\" - object does not exist."))); }
+            let val = if v.is_null() {
+                None
+            } else {
+                let n = v
+                    .as_i64()
+                    .ok_or_else(|| ApiError::field(key, "Incorrect type. Expected pk value."))?;
+                if !fk_exists(&st, table, n).await? {
+                    return Err(ApiError::field(
+                        key,
+                        &format!("Invalid pk \"{n}\" - object does not exist."),
+                    ));
+                }
                 Some(n)
             };
-            crate::sql::query(&format!("UPDATE documents SET {col} = ? WHERE id = ?")).bind(val).bind(id).execute(&mut *tx).await?;
+            crate::sql::query(format!("UPDATE documents SET {col} = ? WHERE id = ?"))
+                .bind(val)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
         }
     }
-    if let Some(v) = o.get("created").or_else(|| o.get("created_date")) {
-        if let Some(s) = v.as_str() { let d: String = s.chars().take(10).collect(); if chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").is_err() { return Err(ApiError::field("created", "Datetime has wrong format.")); }
-            crate::sql::query("UPDATE documents SET created = ? WHERE id = ?").bind(d).bind(id).execute(&mut *tx).await?; }
+    if let Some(v) = o.get("created").or_else(|| o.get("created_date"))
+        && let Some(s) = v.as_str()
+    {
+        let d: String = s.chars().take(10).collect();
+        if chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").is_err() {
+            return Err(ApiError::field("created", "Datetime has wrong format."));
+        }
+        crate::sql::query("UPDATE documents SET created = ? WHERE id = ?")
+            .bind(d)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
     }
     if let Some(v) = o.get("archive_serial_number") {
-        let asn = if v.is_null() { None } else { Some(v.as_i64().ok_or_else(|| ApiError::field("archive_serial_number", "A valid integer is required."))?) };
+        let asn = if v.is_null() {
+            None
+        } else {
+            Some(v.as_i64().ok_or_else(|| {
+                ApiError::field("archive_serial_number", "A valid integer is required.")
+            })?)
+        };
         if let Some(a) = asn {
-            let dup: i64 = crate::sql::scalar("SELECT count(*) FROM documents WHERE archive_serial_number = ? AND id != ?").bind(a).bind(id).fetch_one(&mut *tx).await?;
-            if dup > 0 { return Err(ApiError::field("archive_serial_number", "Document with this Archive Serial Number already exists.")); }
+            let dup: i64 = crate::sql::scalar(
+                "SELECT count(*) FROM documents WHERE archive_serial_number = ? AND id != ?",
+            )
+            .bind(a)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if dup > 0 {
+                return Err(ApiError::field(
+                    "archive_serial_number",
+                    "Document with this Archive Serial Number already exists.",
+                ));
+            }
         }
-        crate::sql::query("UPDATE documents SET archive_serial_number = ? WHERE id = ?").bind(asn).bind(id).execute(&mut *tx).await?;
+        crate::sql::query("UPDATE documents SET archive_serial_number = ? WHERE id = ?")
+            .bind(asn)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
     }
     if let Some(v) = o.get("tags") {
-        let tags: Vec<i64> = v.as_array().ok_or_else(|| ApiError::field("tags", "Expected a list of items."))?.iter().filter_map(|x| x.as_i64()).collect();
-        for t in &tags { if !fk_exists(&st, "tags", *t).await? { return Err(ApiError::field("tags", &format!("Invalid pk \"{t}\" - object does not exist."))); } }
-        crate::sql::query("DELETE FROM document_tags WHERE document_id = ?").bind(id).execute(&mut *tx).await?;
-        for t in tags { crate::sql::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?,?)").bind(id).bind(t).execute(&mut *tx).await?; }
-    }
-    if let Some(v) = o.get("custom_fields") {
-        let arr = v.as_array().ok_or_else(|| ApiError::field("custom_fields", "Expected a list of items."))?;
-        crate::sql::query("DELETE FROM custom_field_instances WHERE document_id = ?").bind(id).execute(&mut *tx).await?;
-        for e in arr {
-            let fid = e.get("field").and_then(|x| x.as_i64()).ok_or_else(|| ApiError::field("custom_fields", "field is required"))?;
-            let ft: Option<String> = crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?").bind(fid).fetch_optional(&mut *tx).await?;
-            let ft = ft.ok_or_else(|| ApiError::field("custom_fields", &format!("Invalid pk \"{fid}\" - object does not exist.")))?;
-            let val = e.get("value").cloned().unwrap_or(Value::Null);
-            validate_cf(&ft, &val)?;
-            crate::sql::query("INSERT INTO custom_field_instances (document_id, field_id, value) VALUES (?,?,?)").bind(id).bind(fid).bind(serde_json::to_string(&val)?).execute(&mut *tx).await?;
+        let tags: Vec<i64> = v
+            .as_array()
+            .ok_or_else(|| ApiError::field("tags", "Expected a list of items."))?
+            .iter()
+            .filter_map(|x| x.as_i64())
+            .collect();
+        for t in &tags {
+            if !fk_exists(&st, "tags", *t).await? {
+                return Err(ApiError::field(
+                    "tags",
+                    &format!("Invalid pk \"{t}\" - object does not exist."),
+                ));
+            }
+        }
+        crate::sql::query("DELETE FROM document_tags WHERE document_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        for t in tags {
+            crate::sql::query(
+                "INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?,?)",
+            )
+            .bind(id)
+            .bind(t)
+            .execute(&mut *tx)
+            .await?;
         }
     }
-    if let Some(v) = o.get("owner") { crate::sql::query("UPDATE documents SET owner_id = ? WHERE id = ?").bind(v.as_i64()).bind(id).execute(&mut *tx).await?; }
-    crate::sql::query("UPDATE documents SET modified = ? WHERE id = ?").bind(chrono::Utc::now().to_rfc3339()).bind(id).execute(&mut *tx).await?;
+    if let Some(v) = o.get("custom_fields") {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| ApiError::field("custom_fields", "Expected a list of items."))?;
+        crate::sql::query("DELETE FROM custom_field_instances WHERE document_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        for e in arr {
+            let fid = e
+                .get("field")
+                .and_then(|x| x.as_i64())
+                .ok_or_else(|| ApiError::field("custom_fields", "field is required"))?;
+            let ft: Option<String> =
+                crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?")
+                    .bind(fid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let ft = ft.ok_or_else(|| {
+                ApiError::field(
+                    "custom_fields",
+                    &format!("Invalid pk \"{fid}\" - object does not exist."),
+                )
+            })?;
+            let val = e.get("value").cloned().unwrap_or(Value::Null);
+            validate_cf(&ft, &val)?;
+            crate::sql::query(
+                "INSERT INTO custom_field_instances (document_id, field_id, value) VALUES (?,?,?)",
+            )
+            .bind(id)
+            .bind(fid)
+            .bind(serde_json::to_string(&val)?)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    if let Some(v) = o.get("owner") {
+        crate::sql::query("UPDATE documents SET owner_id = ? WHERE id = ?")
+            .bind(v.as_i64())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    crate::sql::query("UPDATE documents SET modified = ? WHERE id = ?")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     crate::search::reindex_tx(&mut tx, id).await?;
     tx.commit().await?;
-    if let Some(sp) = o.get("set_permissions") { set_perms(&st.pool, "document", id, sp).await?; }
+    if let Some(sp) = o.get("set_permissions") {
+        set_perms(&st.pool, "document", id, sp).await?;
+    }
     crate::files::refresh_filename(&st, id).await.ok();
     let r = load_row(&st, &u, id, false).await?;
-    Ok(Json(docs_to_json(&st, &u, &[r], ver.0, false, &HashMap::new()).await?.remove(0)))
+    Ok(Json(
+        docs_to_json(&st, &u, &[r], ver.0, false, &HashMap::new())
+            .await?
+            .remove(0),
+    ))
 }
 
 pub fn validate_cf(data_type: &str, v: &Value) -> ApiResult<()> {
-    if v.is_null() { return Ok(()); }
+    if v.is_null() {
+        return Ok(());
+    }
     let ok = match data_type {
-        "string" | "longtext" => v.is_string() && v.as_str().unwrap().chars().count() <= if data_type == "string" { 128 } else { 1_000_000 },
-        "url" => v.as_str().is_some_and(|s| s.starts_with("http://") || s.starts_with("https://") || s.is_empty()),
-        "date" => v.as_str().is_some_and(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()),
+        "string" | "longtext" => {
+            v.is_string()
+                && v.as_str().unwrap().chars().count()
+                    <= if data_type == "string" {
+                        128
+                    } else {
+                        1_000_000
+                    }
+        }
+        "url" => v
+            .as_str()
+            .is_some_and(|s| s.starts_with("http://") || s.starts_with("https://") || s.is_empty()),
+        "date" => v
+            .as_str()
+            .is_some_and(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()),
         "boolean" => v.is_boolean(),
         "integer" => v.is_i64() || v.is_u64(),
         "float" => v.is_number(),
@@ -242,10 +574,20 @@ pub fn validate_cf(data_type: &str, v: &Value) -> ApiResult<()> {
         "select" => v.is_string() || v.is_i64(),
         _ => true,
     };
-    if ok { Ok(()) } else { Err(ApiError::Fields(json!({"custom_fields": [{"non_field_errors": [format!("Value is not valid for a {data_type} field.")]}]}))) }
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::Fields(
+            json!({"custom_fields": [{"non_field_errors": [format!("Value is not valid for a {data_type} field.")]}]}),
+        ))
+    }
 }
 
-pub async fn delete(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>) -> ApiResult<StatusCode> {
+pub async fn delete(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult<StatusCode> {
     u.require("delete_document")?;
     require_change(&st, &u, id).await?;
     soft_delete(&st, &[id]).await?;
@@ -255,61 +597,189 @@ pub async fn delete(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>
 pub async fn soft_delete(st: &AppState, ids: &[i64]) -> ApiResult<()> {
     let now = chrono::Utc::now().to_rfc3339();
     for id in ids {
-        crate::sql::query("UPDATE documents SET deleted_at = ?, archive_serial_number = NULL WHERE id = ?").bind(&now).bind(id).execute(&st.pool).await?;
-        crate::sql::query("DELETE FROM documents_fts WHERE rowid = ?").bind(id).execute(&st.pool).await?;
+        crate::sql::query(
+            "UPDATE documents SET deleted_at = ?, archive_serial_number = NULL WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(id)
+        .execute(&st.pool)
+        .await?;
+        crate::sql::query("DELETE FROM documents_fts WHERE rowid = ?")
+            .bind(id)
+            .execute(&st.pool)
+            .await?;
     }
     Ok(())
 }
 
 // ---- files ----------------------------------------------------------------------------
 
-async fn serve_file(path: std::path::PathBuf, req: Request, content_type: Option<&str>, disposition: String, etag: Option<String>) -> ApiResult<Response> {
-    if !path.exists() { return Err(ApiError::not_found()); }
+async fn serve_file(
+    path: std::path::PathBuf,
+    req: Request,
+    content_type: Option<&str>,
+    disposition: String,
+    etag: Option<String>,
+) -> ApiResult<Response> {
+    if !path.exists() {
+        return Err(ApiError::not_found());
+    }
     let mut svc = tower_http::services::ServeFile::new(&path);
-    let mut resp = svc.try_call(req).await.map_err(|e| anyhow::anyhow!("{e}"))?.map(Body::new).into_response();
-    if let Some(ct) = content_type { resp.headers_mut().insert(header::CONTENT_TYPE, ct.parse().unwrap()); }
-    if let Ok(v) = disposition.parse() { resp.headers_mut().insert(header::CONTENT_DISPOSITION, v); }
-    if let Some(e) = etag { if let Ok(v) = format!("\"{e}\"").parse() { resp.headers_mut().insert(header::ETAG, v); } }
-    resp.headers_mut().insert(header::CACHE_CONTROL, "private, max-age=0, must-revalidate".parse().unwrap());
+    let mut resp = svc
+        .try_call(req)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .map(Body::new)
+        .into_response();
+    if let Some(ct) = content_type {
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, ct.parse().unwrap());
+    }
+    if let Ok(v) = disposition.parse() {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Some(e) = etag
+        && let Ok(v) = format!("\"{e}\"").parse()
+    {
+        resp.headers_mut().insert(header::ETAG, v);
+    }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        "private, max-age=0, must-revalidate".parse().unwrap(),
+    );
     Ok(resp)
 }
 
 fn disposition(kind: &str, name: &str) -> String {
-    let ascii: String = name.chars().map(|c| if c.is_ascii() && c != '"' && c != '\\' && !c.is_control() { c } else { '_' }).collect();
-    let utf8: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let ascii: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && c != '"' && c != '\\' && !c.is_control() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let utf8: String = name
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
     format!("{kind}; filename=\"{ascii}\"; filename*=UTF-8''{utf8}")
 }
 
-pub struct FileSel { pub path: std::path::PathBuf, pub mime: String, pub name: String, pub etag: String }
+pub struct FileSel {
+    pub path: std::path::PathBuf,
+    pub mime: String,
+    pub name: String,
+    pub etag: String,
+}
 
-pub async fn select_file(st: &AppState, u: &AuthUser, id: i64, original: bool, include_deleted: bool) -> ApiResult<FileSel> {
+pub async fn select_file(
+    st: &AppState,
+    u: &AuthUser,
+    id: i64,
+    original: bool,
+    include_deleted: bool,
+) -> ApiResult<FileSel> {
     u.require("view_document")?;
     let r = load_row(st, u, id, include_deleted).await?;
-    let orig_name: String = r.get::<Option<String>, _>("original_filename").unwrap_or_else(|| format!("{id:07}"));
+    let orig_name: String = r
+        .get::<Option<String>, _>("original_filename")
+        .unwrap_or_else(|| format!("{id:07}"));
     let archive: Option<String> = r.get("archive_filename");
     match (original, archive) {
-        (false, Some(a)) => Ok(FileSel { path: st.cfg.archive_dir().join(a), mime: "application/pdf".into(), name: archive_name(&orig_name), etag: r.get::<Option<String>, _>("archive_checksum").unwrap_or_default() }),
-        _ => Ok(FileSel { path: st.cfg.originals_dir().join(r.get::<String, _>("filename")), mime: r.get("mime_type"), name: orig_name, etag: r.get("checksum") }),
+        (false, Some(a)) => Ok(FileSel {
+            path: st.cfg.archive_dir().join(a),
+            mime: "application/pdf".into(),
+            name: archive_name(&orig_name),
+            etag: r
+                .get::<Option<String>, _>("archive_checksum")
+                .unwrap_or_default(),
+        }),
+        _ => Ok(FileSel {
+            path: st.cfg.originals_dir().join(r.get::<String, _>("filename")),
+            mime: r.get("mime_type"),
+            name: orig_name,
+            etag: r.get("checksum"),
+        }),
     }
 }
 
-pub async fn download(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>, Query(p): Query<Params>, req: Request) -> ApiResult<Response> {
-    let f = select_file(&st, &u, id, p.get1("original").is_some_and(|v| v == "true"), false).await?;
-    serve_file(f.path, req, Some(&f.mime), disposition("attachment", &f.name), Some(f.etag)).await
+pub async fn download(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+    Query(p): Query<Params>,
+    req: Request,
+) -> ApiResult<Response> {
+    let f = select_file(
+        &st,
+        &u,
+        id,
+        p.get1("original").is_some_and(|v| v == "true"),
+        false,
+    )
+    .await?;
+    serve_file(
+        f.path,
+        req,
+        Some(&f.mime),
+        disposition("attachment", &f.name),
+        Some(f.etag),
+    )
+    .await
 }
-pub async fn preview(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>, Query(p): Query<Params>, req: Request) -> ApiResult<Response> {
-    let f = select_file(&st, &u, id, p.get1("original").is_some_and(|v| v == "true"), false).await?;
-    serve_file(f.path, req, Some(&f.mime), disposition("inline", &f.name), Some(f.etag)).await
+pub async fn preview(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+    Query(p): Query<Params>,
+    req: Request,
+) -> ApiResult<Response> {
+    let f = select_file(
+        &st,
+        &u,
+        id,
+        p.get1("original").is_some_and(|v| v == "true"),
+        false,
+    )
+    .await?;
+    serve_file(
+        f.path,
+        req,
+        Some(&f.mime),
+        disposition("inline", &f.name),
+        Some(f.etag),
+    )
+    .await
 }
-pub async fn thumb(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>, req: Request) -> ApiResult<Response> {
+pub async fn thumb(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+    req: Request,
+) -> ApiResult<Response> {
     u.require("view_document")?;
     let r = load_row(&st, &u, id, false).await?;
     let path = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
-    let etag: String = r.get::<Option<String>, _>("archive_checksum").unwrap_or_else(|| r.get("checksum"));
+    let etag: String = r
+        .get::<Option<String>, _>("archive_checksum")
+        .unwrap_or_else(|| r.get("checksum"));
     serve_file(path, req, Some("image/webp"), "inline".into(), Some(etag)).await
 }
 
-pub async fn metadata(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+pub async fn metadata(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
     let r = load_row(&st, &u, id, false).await?;
     let orig = st.cfg.originals_dir().join(r.get::<String, _>("filename"));
@@ -331,7 +801,11 @@ pub async fn metadata(State(st): State<AppState>, u: AuthUser, Path(id): Path<i6
     })))
 }
 
-pub async fn suggestions(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+pub async fn suggestions(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
     let r = load_row(&st, &u, id, false).await?;
     let text: String = r.get("content");
@@ -339,56 +813,139 @@ pub async fn suggestions(State(st): State<AppState>, u: AuthUser, Path(id): Path
     Ok(Json(s))
 }
 
-pub async fn history(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+pub async fn history(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
     load_row(&st, &u, id, false).await?;
     Ok(Json(json!([])))
 }
 
-pub async fn notes_list(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+pub async fn notes_list(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
     let r = load_row(&st, &u, id, false).await?;
     let v = docs_to_json(&st, &u, &[r], 9, false, &HashMap::new()).await?;
     Ok(Json(v[0]["notes"].clone()))
 }
-pub async fn notes_add(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
+pub async fn notes_add(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+    Json(b): Json<Value>,
+) -> ApiResult<Json<Value>> {
     u.require("change_document")?;
     require_change(&st, &u, id).await?;
-    let note = b.get("note").and_then(|n| n.as_str()).filter(|s| !s.trim().is_empty()).ok_or_else(|| ApiError::field("note", "This field may not be blank."))?;
-    crate::sql::query("INSERT INTO notes (document_id, note, created, user_id) VALUES (?,?,?,?)").bind(id).bind(note).bind(chrono::Utc::now().to_rfc3339()).bind(u.id).execute(&st.pool).await?;
+    let note = b
+        .get("note")
+        .and_then(|n| n.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::field("note", "This field may not be blank."))?;
+    crate::sql::query("INSERT INTO notes (document_id, note, created, user_id) VALUES (?,?,?,?)")
+        .bind(id)
+        .bind(note)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(u.id)
+        .execute(&st.pool)
+        .await?;
     crate::search::reindex_document(&st.pool, id).await?;
     notes_list(State(st), u, Path(id)).await
 }
-pub async fn notes_delete(State(st): State<AppState>, u: AuthUser, Path(id): Path<i64>, Query(p): Query<Params>) -> ApiResult<Json<Value>> {
+pub async fn notes_delete(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path(id): Path<i64>,
+    Query(p): Query<Params>,
+) -> ApiResult<Json<Value>> {
     u.require("change_document")?;
     require_change(&st, &u, id).await?;
-    let nid: i64 = p.get1("id").and_then(|v| v.parse().ok()).ok_or_else(|| ApiError::bad("id required"))?;
-    crate::sql::query("DELETE FROM notes WHERE id = ? AND document_id = ?").bind(nid).bind(id).execute(&st.pool).await?;
+    let nid: i64 = p
+        .get1("id")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| ApiError::bad("id required"))?;
+    crate::sql::query("DELETE FROM notes WHERE id = ? AND document_id = ?")
+        .bind(nid)
+        .bind(id)
+        .execute(&st.pool)
+        .await?;
     crate::search::reindex_document(&st.pool, id).await?;
     notes_list(State(st), u, Path(id)).await
 }
 
 pub async fn next_asn(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
-    let n: Option<i64> = crate::sql::scalar("SELECT max(archive_serial_number) FROM documents").fetch_one(&st.pool).await?;
+    let n: Option<i64> = crate::sql::scalar("SELECT max(archive_serial_number) FROM documents")
+        .fetch_one(&st.pool)
+        .await?;
     Ok(Json(json!(n.unwrap_or(0) + 1)))
 }
 
-pub async fn selection_data(State(st): State<AppState>, u: AuthUser, Json(b): Json<Value>) -> ApiResult<Json<Value>> {
+pub async fn selection_data(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Json(b): Json<Value>,
+) -> ApiResult<Json<Value>> {
     u.require("view_document")?;
-    let ids: Vec<i64> = b["documents"].as_array().map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-    let ph = if ids.is_empty() { "-1".into() } else { vec!["?"; ids.len()].join(",") };
-    let bind = |sql: String| { let mut q = crate::sql::query(Box::leak(sql.into_boxed_str()) as &'static str); for i in &ids { q = q.bind(*i); } q };
+    let ids: Vec<i64> = b["documents"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    let ph = if ids.is_empty() {
+        "-1".into()
+    } else {
+        vec!["?"; ids.len()].join(",")
+    };
+    let bind = |sql: String| {
+        let mut q = crate::sql::query(Box::leak(sql.into_boxed_str()) as &'static str);
+        for i in &ids {
+            q = q.bind(*i);
+        }
+        q
+    };
     let mut out = json!({});
     for (key, sql) in [
-        ("selected_correspondents", format!("SELECT c.id AS id, count(d.id) AS n FROM correspondents c LEFT JOIN documents d ON d.correspondent_id = c.id AND d.id IN ({ph}) GROUP BY c.id")),
-        ("selected_tags", format!("SELECT t.id AS id, count(dt.document_id) AS n FROM tags t LEFT JOIN document_tags dt ON dt.tag_id = t.id AND dt.document_id IN ({ph}) GROUP BY t.id")),
-        ("selected_document_types", format!("SELECT c.id AS id, count(d.id) AS n FROM document_types c LEFT JOIN documents d ON d.document_type_id = c.id AND d.id IN ({ph}) GROUP BY c.id")),
-        ("selected_storage_paths", format!("SELECT c.id AS id, count(d.id) AS n FROM storage_paths c LEFT JOIN documents d ON d.storage_path_id = c.id AND d.id IN ({ph}) GROUP BY c.id")),
-        ("selected_custom_fields", format!("SELECT c.id AS id, count(i.document_id) AS n FROM custom_fields c LEFT JOIN custom_field_instances i ON i.field_id = c.id AND i.document_id IN ({ph}) GROUP BY c.id")),
+        (
+            "selected_correspondents",
+            format!(
+                "SELECT c.id AS id, count(d.id) AS n FROM correspondents c LEFT JOIN documents d ON d.correspondent_id = c.id AND d.id IN ({ph}) GROUP BY c.id"
+            ),
+        ),
+        (
+            "selected_tags",
+            format!(
+                "SELECT t.id AS id, count(dt.document_id) AS n FROM tags t LEFT JOIN document_tags dt ON dt.tag_id = t.id AND dt.document_id IN ({ph}) GROUP BY t.id"
+            ),
+        ),
+        (
+            "selected_document_types",
+            format!(
+                "SELECT c.id AS id, count(d.id) AS n FROM document_types c LEFT JOIN documents d ON d.document_type_id = c.id AND d.id IN ({ph}) GROUP BY c.id"
+            ),
+        ),
+        (
+            "selected_storage_paths",
+            format!(
+                "SELECT c.id AS id, count(d.id) AS n FROM storage_paths c LEFT JOIN documents d ON d.storage_path_id = c.id AND d.id IN ({ph}) GROUP BY c.id"
+            ),
+        ),
+        (
+            "selected_custom_fields",
+            format!(
+                "SELECT c.id AS id, count(i.document_id) AS n FROM custom_fields c LEFT JOIN custom_field_instances i ON i.field_id = c.id AND i.document_id IN ({ph}) GROUP BY c.id"
+            ),
+        ),
     ] {
         let rows = bind(sql).fetch_all(&st.pool).await?;
-        out[key] = rows.iter().map(|r| json!({"id": r.get::<i64,_>("id"), "document_count": r.get::<i64,_>("n")})).collect::<Vec<_>>().into();
+        out[key] = rows
+            .iter()
+            .map(|r| json!({"id": r.get::<i64,_>("id"), "document_count": r.get::<i64,_>("n")}))
+            .collect::<Vec<_>>()
+            .into();
     }
     Ok(Json(out))
 }

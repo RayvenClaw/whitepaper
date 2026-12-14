@@ -1,0 +1,14 @@
+services:
+  whitepaper:
+    build: .
+    ports: ["8000:8000"]
+    environment:
+      PAPERLESS_ADMIN_USER: admin
+      PAPERLESS_ADMIN_PASSWORD: change-me   # only used on first start
+      PAPERLESS_OCR_LANGUAGE: eng
+    volumes:
+      - data:/usr/src/paperless/data
+      - media:/usr/src/paperless/media
+      - ./consume:/usr/src/paperless/consume
+    restart: unless-stopped
+volumes: { data: {}, media: {} }
