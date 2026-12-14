@@ -54,6 +54,10 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     h.insert("x-api-version", HeaderValue::from(ver));
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     if let Ok(v) = HeaderValue::from_str(&st.cfg.compat_version) {
         h.insert("x-version", v);
     }

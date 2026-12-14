@@ -38,3 +38,5 @@ fieldset{border:1px solid var(--bd);border-radius:8px;margin:.6em 0}legend{color
 .modal-bg{position:fixed;inset:0;background:#0008;display:grid;place-items:center;z-index:10}.modal{background:var(--bg);border:1px solid var(--bd);border-radius:12px;padding:1.2rem 1.5rem;width:min(94vw,460px);max-height:90vh;overflow:auto}
 .toasts{position:fixed;right:1rem;bottom:1rem;display:flex;flex-direction:column;gap:.4em;z-index:20}.toast{background:var(--fg);color:var(--bg);padding:.6em 1em;border-radius:8px;max-width:360px}.toast.err{background:var(--dng);color:#fff}
 .narrow{max-width:420px}
+.views{display:flex;flex-direction:column;gap:2px}.views small{color:var(--mut);padding:0 .7em;text-transform:uppercase;font-size:.7rem;letter-spacing:.05em}.views a{padding:.3em .7em;border-radius:6px;text-decoration:none;color:var(--fg);font-size:.9rem}.views a.active,.views a:hover{background:var(--bg);color:var(--pri)}
+.cf{display:grid;grid-template-columns:1fr auto;gap:.4em;align-items:end}.cf label{margin:.3em 0}

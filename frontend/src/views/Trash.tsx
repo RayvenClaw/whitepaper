@@ -1,0 +1,29 @@
+import { useEffect, useState } from "preact/hooks";
+import { api, type Doc, type Page } from "../api";
+import { can } from "../session";
+import { errMsg, fmtDate, toast } from "../ui";
+
+export default function Trash() {
+  const [docs, setDocs] = useState<Doc[]>([]);
+  const [sel, setSel] = useState<Set<number>>(new Set());
+  const load = () => api<Page<Doc & { deleted_at: string }>>("/api/trash/?page_size=200").then((r) => { setDocs(r.results); setSel(new Set()); }).catch((e) => toast(errMsg(e), true));
+  useEffect(() => { void load(); }, []);
+  const act = async (action: "restore" | "empty", ids = [...sel]) => {
+    if (action === "empty" && !confirm(ids.length ? `Permanently delete ${ids.length} document(s)?` : "Permanently delete everything in the trash?")) return;
+    try { await api("/api/trash/", { method: "POST", json: { documents: ids, action } }); toast(action === "restore" ? "Restored" : "Deleted"); void load(); } catch (e) { toast(errMsg(e), true); }
+  };
+  const toggle = (id: number) => { const n = new Set(sel); n.has(id) ? n.delete(id) : n.add(id); setSel(n); };
+  return (
+    <>
+      <h1>Trash</h1>
+      <p class="muted">Deleted documents are kept for a while and can be restored.</p>
+      <div class="row">
+        <button disabled={!sel.size} onClick={() => act("restore")}>Restore selected</button>
+        {can("delete_document") && <button class="danger" disabled={!docs.length} onClick={() => act("empty", [...sel])}>{sel.size ? "Delete selected" : "Empty trash"}</button>}
+      </div>
+      <table><thead><tr><th></th><th>Title</th><th>Deleted</th></tr></thead>
+        <tbody>{docs.map((d) => <tr key={d.id}><td><input type="checkbox" aria-label={`Select ${d.title}`} checked={sel.has(d.id)} onChange={() => toggle(d.id)} /></td><td>{d.title}</td><td>{fmtDate((d as { deleted_at?: string }).deleted_at)}</td></tr>)}
+          {!docs.length && <tr><td colspan={3} class="muted">The trash is empty.</td></tr>}</tbody></table>
+    </>
+  );
+}

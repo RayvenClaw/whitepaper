@@ -1,7 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, download, qs, type Doc, type Page } from "../api";
+import { api, qs, token, type Doc, type Page } from "../api";
 import { Link, Pager, Thumb, errMsg, fmtDate, toast } from "../ui";
-import { can, correspondents, docTypes, nameOf, tags } from "../session";
+import { can, correspondents, docTypes, loadViews, nameOf, savedViews, tags } from "../session";
+import { fromRules, toRules } from "../rules";
 import { navigate, params } from "../router";
 
 const SIZE = 25;
@@ -16,6 +17,18 @@ export default function Documents({ path }: { path: string }) {
   const [busy, setBusy] = useState(false);
   const f = { query: p.get("query") ?? "", tag: p.get("tag") ?? "", correspondent: p.get("correspondent") ?? "", type: p.get("type") ?? "", inbox: p.get("inbox") ?? "", ordering: p.get("ordering") ?? (p.get("query") ? "-score" : "-created") };
 
+  // opening a saved view translates its rules into the regular filter URL
+  const viewId = p.get("view");
+  useEffect(() => {
+    if (!viewId) return;
+    const v = savedViews.value.find((x) => x.id === Number(viewId));
+    if (v) navigate("/documents?" + qs({ ...fromRules(v.filter_rules), ordering: v.sort_field ? (v.sort_reverse ? "-" : "") + v.sort_field : "" }), true);
+  }, [viewId, savedViews.value.length]);
+  const saveView = async () => {
+    const name = prompt("Name for this view"); if (!name) return;
+    const desc = f.ordering.startsWith("-");
+    try { await api("/api/saved_views/", { method: "POST", json: { name, sort_field: f.ordering.replace(/^-/, ""), sort_reverse: desc, filter_rules: toRules(f), show_in_sidebar: true, show_on_dashboard: false } }); await loadViews(); toast("View saved"); } catch (e) { toast(errMsg(e), true); }
+  };
   const set = (patch: Record<string, string>) => navigate("/documents?" + qs({ ...f, ...patch, page: patch.page ?? "" }));
   const load = () => {
     setBusy(true);
@@ -26,6 +39,13 @@ export default function Documents({ path }: { path: string }) {
 
   const bulk = async (method: string, parameters: Record<string, unknown> = {}) => {
     try { await api("/api/documents/bulk_edit/", { method: "POST", json: { documents: [...sel], method, parameters } }); toast("Done"); load(); } catch (e) { toast(errMsg(e), true); }
+  };
+  const zip = async () => {
+    try {
+      const res = await fetch("/api/documents/bulk_download/", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Token ${token.value}` }, body: JSON.stringify({ documents: [...sel], content: "archive", compression: "deflated" }) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const a = document.createElement("a"); a.href = URL.createObjectURL(await res.blob()); a.download = "documents.zip"; a.click();
+    } catch (e) { toast(errMsg(e), true); }
   };
   const toggle = (id: number) => { const n = new Set(sel); n.has(id) ? n.delete(id) : n.add(id); setSel(n); };
 
@@ -40,6 +60,7 @@ export default function Documents({ path }: { path: string }) {
         <select aria-label="Sort" value={f.ordering} onChange={(e) => set({ ordering: (e.target as HTMLSelectElement).value })}>{ORDER.map(([v, l]) => <option value={v}>{l}</option>)}</select>
         <label class="inline"><input type="checkbox" checked={f.inbox === "true"} onChange={(e) => set({ inbox: (e.target as HTMLInputElement).checked ? "true" : "" })} />Inbox</label>
         <button class="primary">Search</button>
+        {can("add_savedview") && <button type="button" onClick={saveView} title="Save the current filters as a view">Save view</button>}
       </form>
       {sel.size > 0 && can("change_document") && (
         <div class="bulk" role="toolbar" aria-label="Bulk actions">
@@ -47,7 +68,7 @@ export default function Documents({ path }: { path: string }) {
           <select aria-label="Add tag" onChange={(e) => { const v = (e.target as HTMLSelectElement).value; if (v) void bulk("add_tag", { tag: Number(v) }); (e.target as HTMLSelectElement).value = ""; }}><option value="">+ tag…</option>{tags.value.map((t) => <option value={t.id}>{t.name}</option>)}</select>
           <select aria-label="Set correspondent" onChange={(e) => { const v = (e.target as HTMLSelectElement).value; if (v) void bulk("set_correspondent", { correspondent: Number(v) }); (e.target as HTMLSelectElement).value = ""; }}><option value="">set correspondent…</option>{correspondents.value.map((t) => <option value={t.id}>{t.name}</option>)}</select>
           <select aria-label="Set type" onChange={(e) => { const v = (e.target as HTMLSelectElement).value; if (v) void bulk("set_document_type", { document_type: Number(v) }); (e.target as HTMLSelectElement).value = ""; }}><option value="">set type…</option>{docTypes.value.map((t) => <option value={t.id}>{t.name}</option>)}</select>
-          <button onClick={() => download("/api/documents/bulk_download/", "documents.zip")} hidden>zip</button>
+          <button onClick={zip}>Download zip</button>
           {can("delete_document") && <button class="danger" onClick={() => confirm(`Move ${sel.size} document(s) to trash?`) && bulk("delete")}>Delete</button>}
         </div>
       )}

@@ -225,12 +225,48 @@ pub async fn ui_settings(State(st): State<AppState>, u: AuthUser) -> ApiResult<J
         u.perms.iter().cloned().collect()
     };
     perms.sort();
-    Ok(Json(json!({
-        "user": {"id": u.id, "username": r.get::<String,_>("username"), "is_staff": u.is_staff, "is_superuser": u.is_superuser,
-                 "first_name": r.get::<String,_>("first_name"), "last_name": r.get::<String,_>("last_name")},
-        "settings": stored.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or_else(|| json!({})),
-        "permissions": perms,
-    })))
+    let mut settings: Value = stored
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    // server-provided keys that clients read from `settings` (paperless-ngx UiSettingsView)
+    settings["update_checking"]["backend_setting"] = false.into();
+    settings["trash_delay"] = st.cfg.empty_trash_delay_days.into();
+    settings["version"] = st.cfg.compat_version.clone().into();
+    settings["app_title"] = settings.get("app_title").cloned().unwrap_or(Value::Null);
+    settings["app_logo"] = settings.get("app_logo").cloned().unwrap_or(Value::Null);
+    settings["auditlog_enabled"] = false.into();
+    settings["remote_ocr"] = json!({"configured": false, "mode": "auto"});
+    settings["email_enabled"] = false.into();
+    settings["ai_enabled"] = false.into();
+    // API v10 keeps dashboard/sidebar visibility of saved views in the UI settings
+    if settings.get("saved_views").is_none() {
+        let ids = |col: &'static str| {
+            let st = st.clone();
+            let vis = u.visible("savedview", "s");
+            async move {
+                crate::sql::scalar::<i64>(format!(
+                    "SELECT id FROM saved_views s WHERE {col} = 1 AND {vis} ORDER BY id"
+                ))
+                .fetch_all(&st.pool)
+                .await
+            }
+        };
+        settings["saved_views"] = json!({"dashboard_views_visible_ids": ids("show_on_dashboard").await?, "sidebar_views_visible_ids": ids("show_in_sidebar").await?});
+    }
+    let groups: Vec<i64> = u.groups.clone();
+    let mut user = json!({"id": u.id, "username": r.get::<String,_>("username"), "is_staff": u.is_staff, "is_superuser": u.is_superuser, "groups": groups});
+    for (k, v) in [
+        ("first_name", r.get::<String, _>("first_name")),
+        ("last_name", r.get::<String, _>("last_name")),
+    ] {
+        if !v.is_empty() {
+            user[k] = v.into();
+        }
+    }
+    Ok(Json(
+        json!({"user": user, "settings": settings, "permissions": perms}),
+    ))
 }
 pub async fn ui_settings_post(
     State(st): State<AppState>,
@@ -271,12 +307,12 @@ pub fn all_permissions() -> Vec<String> {
 }
 
 // ---- users / groups ------------------------------------------------------------------------
-fn user_row_json(r: &sqlx::sqlite::SqliteRow, groups: Vec<i64>) -> Value {
+fn user_row_json(r: &sqlx::sqlite::SqliteRow, groups: Vec<i64>, inherited: Vec<String>) -> Value {
     json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username"), "email": r.get::<String,_>("email"), "password": "**********",
         "first_name": r.get::<String,_>("first_name"), "last_name": r.get::<String,_>("last_name"), "date_joined": r.get::<String,_>("date_joined"),
         "is_staff": r.get::<i64,_>("is_staff") != 0, "is_active": r.get::<i64,_>("is_active") != 0, "is_superuser": r.get::<i64,_>("is_superuser") != 0,
         "groups": groups, "user_permissions": serde_json::from_str::<Value>(r.get::<&str,_>("permissions")).unwrap_or(json!([])),
-        "inherited_permissions": [], "is_mfa_enabled": false})
+        "inherited_permissions": inherited, "is_mfa_enabled": false})
 }
 async fn user_by_id(st: &AppState, id: i64) -> ApiResult<Value> {
     let r = crate::sql::query("SELECT * FROM users WHERE id = ?")
@@ -288,7 +324,14 @@ async fn user_by_id(st: &AppState, id: i64) -> ApiResult<Value> {
         .bind(id)
         .fetch_all(&st.pool)
         .await?;
-    Ok(user_row_json(&r, g))
+    // permissions the user has only through its groups
+    let mut inherited: Vec<String> = vec![];
+    for gp in crate::sql::scalar::<String>("SELECT g.permissions FROM groups g JOIN user_groups ug ON ug.group_id = g.id WHERE ug.user_id = ?").bind(id).fetch_all(&st.pool).await? {
+        inherited.extend(serde_json::from_str::<Vec<String>>(&gp).unwrap_or_default());
+    }
+    inherited.sort();
+    inherited.dedup();
+    Ok(user_row_json(&r, g, inherited))
 }
 pub async fn users_list(
     State(st): State<AppState>,

@@ -10,6 +10,9 @@ use rust_embed::RustEmbed;
 #[allow_missing = true]
 struct Assets;
 
+/// The SPA only needs same-origin scripts/XHR, inline styles, and blob/data URLs for previews and thumbnails.
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; frame-src 'self' blob:; object-src 'self' blob:; connect-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
+
 pub async fn serve(uri: Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with("api/") {
@@ -48,6 +51,9 @@ pub async fn serve(uri: Uri) -> Response {
                 [
                     (header::CONTENT_TYPE, mime.to_string()),
                     (header::CACHE_CONTROL, cache.to_string()),
+                    (header::CONTENT_SECURITY_POLICY, CSP.to_string()),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                    (header::REFERRER_POLICY, "same-origin".to_string()),
                 ],
                 f.data.into_owned(),
             )

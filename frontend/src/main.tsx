@@ -1,7 +1,7 @@
 import { render } from "preact";
 import { useEffect } from "preact/hooks";
 import { api, login, setToken, token } from "./api";
-import { can, loadEntities, me, type Me } from "./session";
+import { can, loadEntities, me, savedViews, type Me } from "./session";
 import { match, navigate, path } from "./router";
 import { Async, Link, Toasts, errMsg, toast } from "./ui";
 import "./style.css";
@@ -27,7 +27,7 @@ function Login() {
 
 const nav: [string, string, string?][] = [
   ["/dashboard", "Dashboard"], ["/documents", "Documents", "view_document"], ["/upload", "Upload", "add_document"],
-  ["/manage", "Manage"], ["/tasks", "Tasks"], ["/settings", "Settings"], ["/admin", "Admin", "view_user"],
+  ["/manage", "Manage"], ["/trash", "Trash", "view_document"], ["/tasks", "Tasks"], ["/settings", "Settings"], ["/admin", "Admin", "view_user"],
 ];
 
 const routes: [string, () => JSX.Element][] = [];
@@ -35,7 +35,7 @@ import type { JSX } from "preact";
 const A = <P extends object>(load: () => Promise<{ default: (p: P) => JSX.Element }>, props?: P) => <Async load={load} {...(props as P)} />;
 const loaders = {
   dashboard: () => import("./views/Dashboard"), documents: () => import("./views/Documents"), doc: () => import("./views/DocDetail"),
-  upload: () => import("./views/Upload"), manage: () => import("./views/Manage"), tasks: () => import("./views/Tasks"),
+  upload: () => import("./views/Upload"), trash: () => import("./views/Trash"), manage: () => import("./views/Manage"), tasks: () => import("./views/Tasks"),
   settings: () => import("./views/Settings"), admin: () => import("./views/Admin"),
 };
 void routes;
@@ -47,6 +47,7 @@ function View() {
   if (match("/documents", p)) return A(loaders.documents, { path: p });
   if (match("/upload", p)) return A(loaders.upload);
   if (match("/manage", p)) return A(loaders.manage);
+  if (match("/trash", p)) return A(loaders.trash);
   if (match("/tasks", p)) return A(loaders.tasks);
   if (match("/settings", p)) return A(loaders.settings);
   if (match("/admin", p)) return A(loaders.admin);
@@ -65,6 +66,12 @@ function Shell() {
             <Link key={href} href={href} class={active.startsWith(href) ? "active" : ""}>{label}</Link>
           ))}
         </nav>
+        {savedViews.value.length > 0 && (
+          <nav aria-label="Saved views" class="views">
+            <small>Saved views</small>
+            {savedViews.value.map((v) => <Link key={v.id} href={`/documents?view=${v.id}`} class={path.value === `/documents?view=${v.id}` ? "active" : ""}>{v.name}</Link>)}
+          </nav>
+        )}
         <div class="who">
           <span>{me.value?.user.username}</span>
           <button onClick={() => { setToken(null); me.value = null; }}>Sign out</button>

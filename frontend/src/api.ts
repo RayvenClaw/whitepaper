@@ -17,6 +17,8 @@ export interface Doc {
   user_can_change: boolean; custom_fields: { field: number; value: unknown }[];
   __search_hit__?: { highlights: string; score: number };
 }
+export interface CustomField { id: number; name: string; data_type: string; extra_data: { select_options?: { id: string; label: string }[] | null; default_currency?: string | null } | null; document_count: number }
+export interface SavedView { id: number; name: string; sort_field: string | null; sort_reverse: boolean; filter_rules: { rule_type: number; value: string | null }[]; owner: number | null }
 export interface Entity { id: number; name: string; slug: string; document_count: number; match: string; matching_algorithm: number; is_insensitive: boolean; color?: string; is_inbox_tag?: boolean; path?: string }
 export interface Task {
   id: number; task_id: string; task_type: string; task_type_display: string; status: "pending" | "started" | "success" | "failure" | "revoked"; date_created: string;

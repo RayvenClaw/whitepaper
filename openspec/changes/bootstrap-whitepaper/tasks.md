@@ -39,7 +39,7 @@
 
 ## 6. Frontend
 - [x] 6.1 Shell, router, API client (typed from schema), auth
-- [x] 6.2 Dashboard, list, detail, upload, entities, settings, admin
+- [x] 6.2 Dashboard, list, detail (incl. custom fields), upload, entities, saved views (sidebar), trash, settings, admin
 - [x] 6.3 a11y, themes, bundle budget — semantic markup, labels, focus styles, light/dark; initial JS 11.9 KB gz. No automated a11y audit yet
 
 ## 7. Migration
