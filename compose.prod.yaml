@@ -1,0 +1,58 @@
+# Production deployment using the image published by the Gitea pipeline.
+#   docker login git.example.org            (user + a token with read:package)
+#   cp .env.example .env  &&  edit .env    (see the variables below)
+#   docker compose -f compose.prod.yaml up -d
+name: whitepaper
+
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  whitepaper:
+    image: ghcr.io/rayvenclaw/whitepaper:${WHITEPAPER_TAG:-latest}
+    <<: *hardened
+    read_only: true
+    restart: unless-stopped
+    ports:
+      - "${WHITEPAPER_HTTP_PORT:-8000}:8000"
+    environment:
+      # Admin account, created on first start only.
+      PAPERLESS_ADMIN_USER: ${PAPERLESS_ADMIN_USER:-admin}
+      PAPERLESS_ADMIN_PASSWORD: ${PAPERLESS_ADMIN_PASSWORD:?set PAPERLESS_ADMIN_PASSWORD in .env}
+
+      # OCR
+      PAPERLESS_OCR_LANGUAGE: ${PAPERLESS_OCR_LANGUAGE:-deu+eng}   # image ships deu + eng
+      PAPERLESS_OCR_MODE: ${PAPERLESS_OCR_MODE:-skip}              # skip | redo | force | off
+      PAPERLESS_TASK_WORKERS: ${PAPERLESS_TASK_WORKERS:-}          # empty = default
+
+      # Consumption folder
+      PAPERLESS_CONSUMER_RECURSIVE: ${PAPERLESS_CONSUMER_RECURSIVE:-false}
+      PAPERLESS_CONSUMER_SUBDIRS_AS_TAGS: ${PAPERLESS_CONSUMER_SUBDIRS_AS_TAGS:-false}
+      PAPERLESS_CONSUMER_IGNORE_PATTERNS: ${PAPERLESS_CONSUMER_IGNORE_PATTERNS:-}
+      PAPERLESS_FILENAME_FORMAT: ${PAPERLESS_FILENAME_FORMAT:-}
+      PAPERLESS_EMPTY_TRASH_DELAY: ${PAPERLESS_EMPTY_TRASH_DELAY:-}
+
+      # Backups (optional): local archives under /backups, and/or Proxmox Backup Server.
+      PAPERLESS_BACKUP_DIR: /backups
+      PAPERLESS_BACKUP_PASSPHRASE: ${PAPERLESS_BACKUP_PASSPHRASE:-}
+      PAPERLESS_BACKUP_PBS_REPOSITORY: ${PAPERLESS_BACKUP_PBS_REPOSITORY:-}   # user@realm[!token]@host[:port]:datastore
+      PAPERLESS_BACKUP_PBS_FINGERPRINT: ${PAPERLESS_BACKUP_PBS_FINGERPRINT:-}
+      PAPERLESS_BACKUP_PBS_PASSWORD: ${PAPERLESS_BACKUP_PBS_PASSWORD:-}
+    tmpfs: [/tmp]
+    volumes:
+      - data:/usr/src/paperless/data
+      - media:/usr/src/paperless/media
+      - ${WHITEPAPER_CONSUME_DIR:-./consume}:/usr/src/paperless/consume
+      - backups:/backups
+    healthcheck:
+      test: ["CMD", "whitepaper", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  data:
+  media:
+  backups:
