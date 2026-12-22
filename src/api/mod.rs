@@ -1442,4 +1442,143 @@ mod tests {
         assert_eq!(l["results"][0]["name"], "wf");
         assert_eq!(l["results"][0]["id"], w["id"]);
     }
+
+    /// Managing users must never be a way to become superuser.
+    #[tokio::test]
+    async fn only_superusers_touch_superusers() {
+        let (app, st, _d) = app().await;
+        let admin = login(&app).await;
+        let perms = json!(["view_user", "add_user", "change_user", "delete_user"]);
+        let (s, _, helper) = call(
+            &app,
+            "POST",
+            "/api/users/",
+            Some(&admin),
+            Some(json!({"username": "helper", "password": "Helper-pass-1", "user_permissions": perms})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (_, _, j) = call(
+            &app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(json!({"username": "helper", "password": "Helper-pass-1"})),
+            None,
+        )
+        .await;
+        let t = j["token"].as_str().unwrap().to_string();
+        let me = format!("/api/users/{}/", helper["id"]);
+        let boss: i64 = crate::sql::scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        let boss = format!("/api/users/{boss}/");
+
+        // no promotion, no new superusers, no takeover or removal of an existing one
+        for (method, uri, body) in [
+            ("PATCH", me.as_str(), json!({"is_superuser": true})),
+            ("PUT", me.as_str(), json!({"is_superuser": true})),
+            (
+                "POST",
+                "/api/users/",
+                json!({"username": "root2", "password": "Root2-pass-1", "is_superuser": true}),
+            ),
+            ("PATCH", boss.as_str(), json!({"password": "Stolen-pass-1"})),
+            ("PATCH", boss.as_str(), json!({"is_superuser": false})),
+            ("PATCH", boss.as_str(), json!({"is_active": false})),
+            ("DELETE", boss.as_str(), json!({})),
+        ] {
+            let (s, _, j) = call(&app, method, uri, Some(&t), Some(body.clone()), None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri} {body}: {j}");
+        }
+        let supers: Vec<String> = crate::sql::scalar(
+            "SELECT username FROM users WHERE is_superuser = 1 AND is_active = 1",
+        )
+        .fetch_all(&st.pool)
+        .await
+        .unwrap();
+        assert_eq!(supers, ["admin"]);
+        let n: i64 = crate::sql::scalar("SELECT count(*) FROM users")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 2, "the refused user was not created");
+        login(&app).await; // the password still is the old one
+
+        // ordinary user management keeps working, also when a client sends the whole object back
+        let (s, _, mut user) = call(
+            &app,
+            "POST",
+            "/api/users/",
+            Some(&t),
+            Some(json!({"username": "erika", "password": "Erika-pass-1", "is_superuser": false})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let uri = format!("/api/users/{}/", user["id"]);
+        user["first_name"] = "Erika".into();
+        let (s, _, j) = call(&app, "PATCH", &uri, Some(&t), Some(user), None).await;
+        assert_eq!((s, &j["first_name"]), (StatusCode::OK, &json!("Erika")));
+        // a superuser may promote
+        let (s, _, j) = call(
+            &app,
+            "PATCH",
+            &uri,
+            Some(&admin),
+            Some(json!({"is_superuser": true})),
+            None,
+        )
+        .await;
+        assert_eq!((s, &j["is_superuser"]), (StatusCode::OK, &json!(true)));
+    }
+
+    /// Deleting a view that belongs to someone else is an error, not a silent success.
+    #[tokio::test]
+    async fn saved_view_delete_reports_what_it_did() {
+        let (app, _st, _d) = app().await;
+        let admin = login(&app).await;
+        call(
+            &app,
+            "POST",
+            "/api/users/",
+            Some(&admin),
+            Some(json!({"username": "erika", "password": "Erika-pass-1", "user_permissions": ["view_savedview", "delete_savedview"]})),
+            None,
+        )
+        .await;
+        let (_, _, j) = call(
+            &app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(json!({"username": "erika", "password": "Erika-pass-1"})),
+            None,
+        )
+        .await;
+        let erika = j["token"].as_str().unwrap().to_string();
+        let (s, _, v) = call(
+            &app,
+            "POST",
+            "/api/saved_views/",
+            Some(&admin),
+            Some(json!({"name": "v", "filter_rules": []})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED);
+        let uri = format!("/api/saved_views/{}/", v["id"]);
+        for (token, want) in [
+            (&erika, StatusCode::NOT_FOUND),
+            (&admin, StatusCode::NO_CONTENT),
+            (&admin, StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(
+                call(&app, "DELETE", &uri, Some(token), None, None).await.0,
+                want
+            );
+        }
+    }
 }

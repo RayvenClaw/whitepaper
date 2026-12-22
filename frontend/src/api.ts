@@ -52,6 +52,7 @@ export interface SavedView {
   sort_field: string | null;
   sort_reverse: boolean;
   filter_rules: { rule_type: number; value: string | null }[];
+  user_can_change: boolean;
   owner: number | null;
 }
 export interface Entity {

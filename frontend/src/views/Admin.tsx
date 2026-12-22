@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Page, type User } from "../api";
-import { can } from "../session";
+import { can, me } from "../session";
 import { attempt, errMsg, Modal, toast } from "../ui";
 
 interface Group {
@@ -75,6 +75,15 @@ export default function Admin() {
       await api(`/api/users/${u.id}/`, { method: "DELETE" });
       load();
     });
+  const delGroup = (g: Group) =>
+    confirm(`Delete group ${g.name}? Its members lose the permissions they have through it.`) &&
+    attempt(async () => {
+      await api(`/api/groups/${g.id}/`, { method: "DELETE" });
+      load();
+    });
+  // the server refuses changes to a superuser by anyone who is not one
+  const root = !!me.value?.user.is_superuser;
+  const mayTouch = (u: User) => root || !u.is_superuser;
   const addGroup = async () => {
     const name = prompt("Group name");
     if (name) {
@@ -123,9 +132,11 @@ export default function Admin() {
                   {u.is_mfa_enabled && <span class="badge ok">2FA</span>}
                 </td>
                 <td class="right">
-                  {can("change_user") && <button onClick={() => setEdit({ ...u, password: "" })}>Edit</button>}{" "}
-                  {u.is_mfa_enabled && can("change_user") && <button onClick={() => resetMfa(u)}>Reset 2FA</button>}{" "}
-                  {can("delete_user") && (
+                  {mayTouch(u) && can("change_user") && (
+                    <button onClick={() => setEdit({ ...u, password: "" })}>Edit</button>
+                  )}{" "}
+                  {u.is_mfa_enabled && root && <button onClick={() => resetMfa(u)}>Reset 2FA</button>}{" "}
+                  {mayTouch(u) && can("delete_user") && (
                     <button class="danger" onClick={() => del(u)}>
                       Delete
                     </button>
@@ -137,12 +148,37 @@ export default function Admin() {
         </table>
       </div>
       <h2>Groups</h2>
-      <ul>
-        {groups.map((g) => (
-          <li key={g.id}>{g.name}</li>
-        ))}
-        {!groups.length && <li class="muted">No groups.</li>}
-      </ul>
+      <div class="table">
+        <table>
+          <thead>
+            <tr>
+              <th>Group</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {groups.map((g) => (
+              <tr key={g.id}>
+                <td>{g.name}</td>
+                <td class="right">
+                  {can("delete_group") && (
+                    <button class="danger" onClick={() => delGroup(g)}>
+                      Delete
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {!groups.length && (
+              <tr>
+                <td colspan={2} class="muted">
+                  No groups.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
       {edit && (
         <Modal title={edit.id ? "Edit user" : "New user"} onClose={() => setEdit(null)}>
           <form
@@ -184,14 +220,16 @@ export default function Admin() {
                 </select>
               </label>
             )}
-            <label class="inline">
-              <input
-                type="checkbox"
-                checked={!!edit.is_superuser}
-                onChange={(e) => setEdit({ ...edit, is_superuser: (e.target as HTMLInputElement).checked })}
-              />
-              Superuser
-            </label>
+            {root && (
+              <label class="inline">
+                <input
+                  type="checkbox"
+                  checked={!!edit.is_superuser}
+                  onChange={(e) => setEdit({ ...edit, is_superuser: (e.target as HTMLInputElement).checked })}
+                />
+                Superuser
+              </label>
+            )}
             <label class="inline">
               <input
                 type="checkbox"

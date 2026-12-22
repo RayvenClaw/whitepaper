@@ -397,6 +397,33 @@ pub async fn users_get(
     }
     Ok(Json(user_by_id(&st, id).await?))
 }
+/// Managing users must not be a way to become superuser: only a superuser may grant that status or
+/// touch an account that has it (its password included). Same rule as paperless-ngx.
+async fn guard_superusers(
+    st: &AppState,
+    u: &AuthUser,
+    target: Option<i64>,
+    b: &Value,
+) -> ApiResult<()> {
+    if u.is_superuser {
+        return Ok(());
+    }
+    let refuse = |msg: &str| Err(ApiError::Detail(StatusCode::FORBIDDEN, msg.into()));
+    if let Some(id) = target {
+        let is_super: Option<i64> =
+            crate::sql::scalar("SELECT is_superuser FROM users WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&st.pool)
+                .await?;
+        if is_super.is_some_and(|s| s != 0) {
+            return refuse("Superusers can only be modified by other superusers");
+        }
+    }
+    if b["is_superuser"].as_bool() == Some(true) {
+        return refuse("Superuser status can only be granted by a superuser");
+    }
+    Ok(())
+}
 async fn apply_user(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
     for f in ["email", "first_name", "last_name"] {
         if let Some(v) = b[f].as_str() {
@@ -476,6 +503,7 @@ pub async fn users_create(
     Json(b): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     u.require("add_user")?;
+    guard_superusers(&st, &u, None, &b).await?;
     let un = b["username"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -499,6 +527,7 @@ pub async fn users_patch(
 ) -> ApiResult<Json<Value>> {
     u.require("change_user")?;
     user_by_id(&st, id).await?;
+    guard_superusers(&st, &u, Some(id), &b).await?;
     apply_user(&st, id, &b).await?;
     Ok(Json(user_by_id(&st, id).await?))
 }
@@ -508,6 +537,7 @@ pub async fn users_delete(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     u.require("delete_user")?;
+    guard_superusers(&st, &u, Some(id), &Value::Null).await?;
     crate::sql::query("DELETE FROM users WHERE id = ?")
         .bind(id)
         .execute(&st.pool)
@@ -938,12 +968,16 @@ pub async fn sv_delete(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     u.require("delete_savedview")?;
-    crate::sql::query("DELETE FROM saved_views WHERE id = ? AND (owner_id = ? OR ?)")
+    let n = crate::sql::query("DELETE FROM saved_views WHERE id = ? AND (owner_id = ? OR ?)")
         .bind(id)
         .bind(u.id)
         .bind(u.is_superuser as i64)
         .execute(&st.pool)
-        .await?;
+        .await?
+        .rows_affected();
+    if n == 0 {
+        return Err(ApiError::not_found());
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

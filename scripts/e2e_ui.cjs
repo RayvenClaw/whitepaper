@@ -89,6 +89,9 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.fill("input[type=search]", "Stadtwerke"); await p.keyboard.press("Enter"); await p.waitForTimeout(600);
   await p.click("button:has-text('Save view')"); await p.waitForSelector("aside .views a:has-text('Meine Ansicht')");
   check("saved view listed in the sidebar", true);
+  await p.goto(base + "/manage"); await p.click("button[role=tab]:has-text('Saved views')");
+  await p.click("tr:has-text('Meine Ansicht') button:has-text('Delete')"); await p.waitForSelector("td:has-text('No saved views')");
+  check("saved view deleted, gone from the sidebar", (await p.locator("aside .views").count()) === 0);
 
   // ---- theme
   await p.click("button.themebtn"); await p.click("button.themebtn");
@@ -116,7 +119,10 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   check("recovery code signs in", true);
 
   // ---- admin: create a limited user and sign in as them
-  await p.goto(base + "/admin"); await p.click("button:has-text('New user')");
+  await p.goto(base + "/admin"); await p.click("button:has-text('New group')"); await p.waitForSelector("tr:has-text('Meine Ansicht')");
+  await p.click("tr:has-text('Meine Ansicht') button:has-text('Delete')"); await p.waitForSelector("td:has-text('No groups')");
+  check("group created and deleted", true);
+  await p.click("button:has-text('New user')");
   await p.fill(".modal input:not([type=password]):not([type=checkbox])", "erika"); await p.fill(".modal input[type=password]", "Erika-Passwort-1");
   await p.selectOption(".modal select", { label: "Read only" }); await p.click(".modal button.primary"); await p.waitForSelector("td:has-text('erika')");
   await p.click("button:has-text('Sign out')"); await p.waitForSelector("input[name=u]");
