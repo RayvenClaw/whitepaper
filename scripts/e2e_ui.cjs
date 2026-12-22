@@ -121,6 +121,27 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.click("tr:has-text('Meine Ansicht') button:has-text('Delete')"); await p.waitForSelector("td:has-text('No saved views')");
   check("saved view deleted, gone from the sidebar", (await p.locator("aside .views").count()) === 0);
 
+  // ---- scan: two photographed pages, one turned, one cropped, saved as one PDF
+  await p.goto(base + "/upload"); await p.click("a:has-text('Photograph its pages')"); await p.waitForSelector("h1:has-text('Scan pages')");
+  await p.setInputFiles("input[type=file][multiple]", [`${fx}/rechnung_stadtwerke.png`, `${fx}/rechnung_gedreht.png`]);
+  await p.waitForFunction(() => document.querySelectorAll(".scans img").length === 2);
+  await p.locator(".scans li").nth(1).locator("button[aria-label='Turn right']").click();
+  await p.locator(".scans li").nth(0).locator("button:has-text('Crop')").click(); await p.waitForSelector(".crop img");
+  const corner = await p.locator(".crop button[aria-label='Bottom right corner']").boundingBox(); const paper = await p.locator(".crop img").boundingBox();
+  await p.mouse.move(corner.x + corner.width / 2, corner.y + corner.height / 2); await p.mouse.down(); await p.mouse.move(corner.x + corner.width / 2, paper.y + paper.height * 0.9, { steps: 4 }); await p.mouse.up();
+  await p.screenshot({ path: `${shots}/scan-crop.png` });
+  await p.click(".modal button.primary"); await p.waitForTimeout(500);
+  await p.screenshot({ path: `${shots}/scan.png` });
+  answer = false; await p.click("aside a:has-text('Tasks')"); await p.waitForTimeout(300);
+  check("scanned pages are not left without asking", (await p.locator(".scans li").count()) === 2); answer = true;
+  await p.fill("form input[maxlength='120']", "Zwei Seiten 1.2");
+  await p.route("**/api/documents/post_document/", (r) => r.abort()); await p.click("button:has-text('as PDF')"); await p.waitForSelector(".toast:has-text('still here')");
+  check("a failed upload keeps the pages", (await p.locator(".scans li").count()) === 2);
+  await p.unroute("**/api/documents/post_document/"); await p.click("button:has-text('as PDF')"); await p.waitForSelector(".uploads .st.success", { timeout: 120000 });
+  await p.click(".uploads a:has-text('open document')"); await p.waitForSelector(".detail");
+  const scan = await (await ctx.request.get(`${base}/api/documents/${p.url().match(/documents\/(\d+)/)[1]}/`)).json();
+  check("photographed pages become one searchable document", scan.title === "Zwei Seiten 1.2" && scan.page_count === 2 && /Stadtwerke/.test(scan.content), JSON.stringify([scan.title, scan.page_count, scan.content?.slice(0, 200)]));
+
   // ---- theme
   await p.click("button.themebtn"); await p.click("button.themebtn");
   check("dark theme applied and persisted", (await p.evaluate(() => document.documentElement.dataset.theme)) === "dark");

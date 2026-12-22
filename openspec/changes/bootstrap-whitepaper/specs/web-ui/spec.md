@@ -35,6 +35,17 @@ The UI SHALL offer turning, deleting, splitting and merging pages and reading th
 - **WHEN** a user turns the pages of a scanned PDF
 - **THEN** the preview shows them turned and the text stays searchable
 
+### Requirement: Scanning with the camera
+The UI SHALL turn several photographed or chosen pictures into one PDF in the browser and upload it like any other file. Pages SHALL be reorderable, turnable, croppable (by pointer and by keyboard), replaceable and removable before saving. Leaving with unsaved pages SHALL ask first, and a failed upload SHALL keep them.
+
+#### Scenario: Letter of two pages
+- **WHEN** a user photographs two pages and saves them
+- **THEN** one document with two pages is created and its text is searchable
+
+#### Scenario: Connection lost
+- **WHEN** the upload of a scan fails
+- **THEN** the pages stay on the screen and can be saved again
+
 ### Requirement: Lean and accessible
 Initial JS SHALL be ≤ 150 KB gzipped, routes code-split, UI keyboard-navigable (WCAG 2.2 AA), light/dark themes, English strings via a simple catalog designed for later i18n.
 

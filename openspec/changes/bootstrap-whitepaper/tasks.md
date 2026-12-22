@@ -41,6 +41,7 @@
 - [x] 6.1 Shell, router, API client (typed from schema), auth
 - [x] 6.2 Dashboard, list, detail (incl. custom fields), upload, entities, saved views (sidebar), trash, settings, admin
 - [x] 6.3 a11y, themes, bundle budget — semantic markup, labels, focus styles, light/dark; initial JS 11.9 KB gz. No automated a11y audit yet
+- [x] 6.4 Scanning with the camera: several photos, turned and cropped in the browser, uploaded as one PDF
 
 ## 7. Migration
 - [x] 7.1 `export` / `import` commands; 7.2 token + password continuity

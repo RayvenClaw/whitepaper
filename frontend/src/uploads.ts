@@ -41,10 +41,11 @@ function poll() {
   }, 1500);
 }
 
-export async function upload(files: File[]) {
+/** Resolves once the files are sent: true if the server took all of them. */
+export async function upload(files: File[]): Promise<boolean> {
   const added = files.map((f) => ({ f, id: ++nextId }));
   uploads.value = [...uploads.value, ...added.map(({ f, id }): Item => ({ id, name: f.name, status: "uploading" }))];
-  await Promise.all(
+  const sent = await Promise.all(
     added.map(async ({ f, id }) => {
       const fd = new FormData();
       fd.append("document", f);
@@ -54,9 +55,12 @@ export async function upload(files: File[]) {
         if (!res.ok) throw new ApiError(res.status, await res.json().catch(() => null));
         patch(id, { status: "queued", taskId: await res.json() });
         poll();
+        return true;
       } catch (e) {
         patch(id, { status: "failure", msg: errMsg(e) });
+        return false;
       }
     }),
   );
+  return sent.every(Boolean);
 }

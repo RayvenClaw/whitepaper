@@ -30,7 +30,7 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 PDFs / notes, tasks in API v9 and v10, 40 filter and search queries, edits, notes, share links, bulk and PDF operations,
 permissions for a second user, trash, statistics, config, stubs) against a real paperless-ngx 3.6.0 container and against
 whitepaper, then compares HTTP status codes, response shapes (every JSON key path and type) and selected values.
-`scripts/e2e_ui.cjs` drives the web UI in headless Chromium (28 checks). The real instance was started with
+`scripts/e2e_ui.cjs` drives the web UI in headless Chromium (31 checks). The real instance was started with
 `ghcr.io/paperless-ngx/paperless-ngx:3.6.0` + Redis; its OpenAPI schema (100 paths) was used for the route check, and its
 `document_exporter` output was imported into whitepaper (15/15 documents, files byte-identical, users, permissions, custom
 fields, saved views and share links matched, Django password hashes accepted).

@@ -85,6 +85,7 @@ const loaders = {
   documents: () => import("./views/Documents"),
   doc: () => import("./views/DocDetail"),
   upload: () => import("./views/Upload"),
+  scan: () => import("./views/Scan"),
   backup: () => import("./views/Backup"),
   trash: () => import("./views/Trash"),
   manage: () => import("./views/Manage"),
@@ -104,6 +105,7 @@ function View() {
   if (doc) return show("doc", { id: Number(doc.id) }, `doc-${doc.id}`);
   if (match("/documents", p)) return show("documents", { path: p });
   if (match("/upload", p)) return show("upload");
+  if (match("/upload/scan", p)) return show("scan");
   if (match("/manage", p)) return show("manage");
   if (match("/trash", p)) return show("trash");
   if (match("/tasks", p)) return show("tasks");

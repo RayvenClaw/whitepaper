@@ -41,6 +41,9 @@ export default function Upload() {
           }}
         />
       </div>
+      <p>
+        Paper in front of you? <Link href="/upload/scan">Photograph its pages</Link> and save them as one PDF.
+      </p>
       <ul class="uploads">
         {uploads.value.map((it) => (
           <li key={it.id}>
