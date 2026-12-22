@@ -32,6 +32,11 @@ Material 3: tonal surfaces, outlined fields, pill buttons, sheets from below, de
 Clear and Done, one page for a scan and its details) follows what PaperNext, another client for paperless-ngx, has made
 familiar. Its name, colours, icons and texts are not used.
 
+Laid out for tall phones around 420 × 933 dp with a camera hole and a gesture bar (such as the Nothing Phone (3)); the UI test
+runs at that size with those insets, and checks 320 dp width, a large system font and landscape as well. To keep it calm: one
+margin everywhere, filled shapes instead of outlines and shadows, facts as text rather than badges, one action per row, and
+nothing shown that is empty or cannot be used.
+
 ### A thin Java layer, no Gradle
 Android starts components by Java class name, so four small framework-only classes are unavoidable: `MainActivity` (extends
 `NativeActivity`: activity results, share intents, connectivity), `SyncJob` (`JobService`), `Files` (`ContentProvider` for camera

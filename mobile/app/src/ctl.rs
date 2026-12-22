@@ -1,7 +1,7 @@
 //! What the screens do. Lives on the screen's thread; everything slow runs on others.
 use crate::{
-    App, Corner, Page, Pair, Palette, PickItem, ScanPage, Sheet, Tag, Theme, ThemeChoice, Typing,
-    Ui, UploadRow, UploadState, ViewChip,
+    App, Corner, Day, Page, Pair, Palette, PickItem, ScanPage, Sheet, Tag, Theme, ThemeChoice,
+    Typing, Ui, UploadRow, UploadState, ViewChip,
     docs::{DocModel, to_buffer},
     phone::{Event, Incoming, Phone},
     viewer::Pages,
@@ -131,6 +131,7 @@ impl Worker {
     }
 }
 
+type Todo = Box<dyn FnOnce(&Rc<Ctl>)>;
 type DialogAnswer = Box<dyn FnOnce(&Rc<Ctl>, Option<String>)>;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -196,6 +197,9 @@ pub struct Ctl {
     banner: Cell<Banner>,
     stop_backup: Arc<AtomicBool>,
     toast_timer: Timer,
+    toast_do: RefCell<Option<Todo>>,
+    /// What the calendar is open for, and the month it shows.
+    month: RefCell<(String, i16, i8)>,
     search_timer: Timer,
     tick: Timer,
     refresh_queued: Cell<bool>,
@@ -360,6 +364,8 @@ impl Ctl {
             banner: Default::default(),
             stop_backup: Default::default(),
             toast_timer: Default::default(),
+            toast_do: Default::default(),
+            month: Default::default(),
             search_timer: Default::default(),
             tick: Default::default(),
             refresh_queued: Default::default(),
@@ -488,15 +494,23 @@ impl Ctl {
             c.change_filter(|f| (f.from, f.to) = new.unwrap_or_default());
             c.show_dates();
         });
-        on!(on_dates_edited, |c| {
-            // half a date is not a condition yet
-            let day = |s: SharedString| {
-                Some(s.trim().to_string())
-                    .filter(|d| util::valid_date(d))
-                    .unwrap_or_default()
-            };
-            let (from, to) = (day(c.ui().get_filter_from()), day(c.ui().get_filter_to()));
-            c.change_filter(|f| (f.from, f.to) = (from, to));
+        ui.on_nice_date(|d| util::nice_date(&d).into());
+        on!(on_calendar, |c, what| c.open_calendar(&what));
+        on!(on_calendar_move, |c, by| {
+            let (what, y, m) = c.month.borrow().clone();
+            let (y, m) = util::move_month(y, m, by);
+            c.month.replace((what, y, m));
+            c.show_calendar();
+        });
+        on!(on_calendar_pick, |c, day| c.pick_day(&day));
+        on!(on_calendar_close, |c| c.ui().set_calendar_open(false));
+        on!(on_pick_create, |c| c.create_pick());
+        on!(on_toast_clicked, |c| {
+            c.ui().set_toast("".into());
+            let f = c.toast_do.borrow_mut().take();
+            if let Some(f) = f {
+                f(&c);
+            }
         });
         on!(on_set_remember, |c, v| {
             c.ui().set_filter_remember(v);
@@ -564,25 +578,6 @@ impl Ctl {
         on!(on_scan_photo, |c| c.photograph(None));
         on!(on_scan_pictures, |c| c.ask_phone(|p| p.pick_files(true)));
         on!(on_scan_edit, |c, id| c.open_corners(id as i64));
-        on!(on_scan_move, |c, id, by| {
-            c.scan_change(move |s| s.move_scan_page(id as i64, by as i64))
-        });
-        on!(on_scan_turn, |c, id| c.scan_change(move |s| {
-            let mut p = s
-                .scan_pages()?
-                .into_iter()
-                .find(|p| p.id == id as i64)
-                .context("this page is gone")?;
-            p.turns = (p.turns + 1) % 4;
-            s.set_scan_page(&p)
-        }));
-        on!(on_scan_remove, |c, id| c.ask(
-            "Remove this page?",
-            "",
-            "Remove",
-            true,
-            move |c| { c.scan_change(move |s| s.remove_scan_page(id as i64)) }
-        ));
         on!(on_scan_save, |c| c.save_scan());
         on!(on_scan_discard, |c| c.ask(
             "Discard this scan?",
@@ -603,6 +598,28 @@ impl Ctl {
         on!(on_corner_retake, |c| {
             let id = c.corner.borrow().as_ref().map(|p| p.id);
             c.photograph(id)
+        });
+        on!(on_corner_turn, |c| {
+            if let Some(p) = &mut *c.corner.borrow_mut() {
+                p.turns = (p.turns + 1) % 4;
+            }
+            // the photo with its corners stays as it was taken; the result shows the turn
+            c.show_corner_tab(1);
+        });
+        on!(on_corner_move, |c, by| {
+            let id = c.corner.borrow().as_ref().map(|p| p.id);
+            if let Some(id) = id {
+                c.scan_change(move |s| s.move_scan_page(id, by as i64));
+            }
+        });
+        on!(on_corner_remove, |c| {
+            let id = c.corner.borrow().as_ref().map(|p| p.id);
+            if let Some(id) = id {
+                c.ask("Remove this page?", "", "Remove", true, move |c| {
+                    c.ui().set_page(Page::Scan);
+                    c.scan_change(move |s| s.remove_scan_page(id));
+                });
+            }
         });
         on!(on_corner_save, |c| c.save_corners());
         on!(on_corner_show, |c, tab| c.show_corner_tab(tab));
@@ -678,7 +695,16 @@ impl Ctl {
         }
     }
 
+    /// A message with something to do about it.
+    fn toast_with(&self, text: &str, action: &str, f: impl FnOnce(&Rc<Ctl>) + 'static) {
+        self.toast(text);
+        self.ui().set_toast_action(action.into());
+        *self.toast_do.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn toast(&self, text: &str) {
+        self.ui().set_toast_action("".into());
+        self.toast_do.take();
         self.ui().set_toast(text.into());
         let app = self.app.as_weak();
         self.toast_timer
@@ -748,6 +774,8 @@ impl Ctl {
             self.tab.set(p);
         }
         self.ui().set_sheet(Sheet::None);
+        // it was about the page before
+        self.ui().set_toast("".into());
         self.ui().set_page(p);
         self.refresh();
     }
@@ -756,6 +784,9 @@ impl Ctl {
         let ui = self.ui();
         if ui.get_dialog_open() {
             return self.answer(false);
+        }
+        if ui.get_calendar_open() {
+            return ui.set_calendar_open(false);
         }
         if ui.get_pick_open() {
             return self.close_pick(false);
@@ -905,7 +936,18 @@ impl Ctl {
             }
         }
         let revs = v.inbox.iter().map(|d| (d.id, d.thumb.clone())).collect();
-        let rows = v.inbox.iter().map(|d| self.doc_row(d)).collect();
+        // that these are in the inbox is clear from the page they are on
+        let marks: Vec<i64> = (self.names.borrow().iter())
+            .filter(|((k, _), e)| *k == "tags" && e.inbox)
+            .map(|((_, id), _)| *id)
+            .collect();
+        let rows = (v.inbox.iter())
+            .map(|d| {
+                let mut d = d.clone();
+                d.tags.retain(|t| !marks.contains(t));
+                self.doc_row(&d)
+            })
+            .collect();
         self.inbox.set(rows, revs, &v.root);
         ui.set_inbox_count(v.inbox.len() as i32);
         ui.set_total(v.counts.docs as i32);
@@ -939,7 +981,7 @@ impl Ctl {
         let front = chips
             .iter()
             .zip(&v.views)
-            .filter(|(_, w)| w.0.front || !marked)
+            .filter(|(c, w)| c.usable && (w.0.front || !marked))
             .map(|(c, _)| c.clone());
         ui.set_front_views(model(front.take(6).collect()));
         ui.set_views(model(chips));
@@ -974,7 +1016,7 @@ impl Ctl {
             (Some(s), Some(u)) => format!("{u} on {}", s.trim_start_matches("https://")).into(),
             _ => "Not connected to a server".into(),
         });
-        let last = v.synced.as_deref().map(util::local_time);
+        let last = v.synced.as_deref().map(util::nice_time);
         let line = match (&v.sync_error, &last, &v.server) {
             (_, _, None) => "Not connected to a server".to_string(),
             (Some(e), Some(t), _) => format!("{e} Last synced {t}."),
@@ -1045,7 +1087,7 @@ impl Ctl {
             id: d.id as i32,
             title: d.title.as_str().into(),
             who: name("correspondents", d.correspondent),
-            date: d.created.as_str().into(),
+            date: util::nice_date(&d.created).into(),
             kind: name("document_types", d.document_type),
             snippet: d.snippet.as_str().into(),
             tags: model(
@@ -1183,6 +1225,63 @@ impl Ctl {
         l
     }
 
+    // ---- the calendar ----
+
+    fn day_of(&self, what: &str) -> String {
+        let ui = self.ui();
+        match what {
+            "from" => ui.get_filter_from(),
+            "to" => ui.get_filter_to(),
+            "edit" => ui.get_edit_date(),
+            _ => ui.get_scan_date(),
+        }
+        .to_string()
+    }
+
+    fn open_calendar(&self, what: &str) {
+        let day = Some(self.day_of(what))
+            .filter(|d| util::valid_date(d))
+            .unwrap_or_else(util::today);
+        let year = day[..4].parse().unwrap_or(2000);
+        let month = day[5..7].parse().unwrap_or(1);
+        self.month.replace((what.to_string(), year, month));
+        self.show_calendar();
+        self.ui().set_calendar_open(true);
+    }
+
+    fn show_calendar(&self) {
+        let (what, y, m) = self.month.borrow().clone();
+        let (chosen, today) = (self.day_of(&what), util::today());
+        let ui = self.ui();
+        ui.set_calendar_title(util::month_name(y, m).into());
+        let days = util::calendar(y, m).into_iter().map(|(iso, inside)| Day {
+            number: iso[8..].parse().unwrap_or(0),
+            inside,
+            today: iso == today,
+            selected: iso == chosen,
+            iso: iso.into(),
+        });
+        ui.set_calendar_days(model(days.collect()));
+    }
+
+    /// A day was tapped, or `clear-…` a field emptied.
+    fn pick_day(self: &Rc<Self>, day: &str) {
+        let ui = self.ui();
+        ui.set_calendar_open(false);
+        let (what, day) = match day.strip_prefix("clear-") {
+            Some(w) => (w.to_string(), String::new()),
+            None if day == "today" => (self.month.borrow().0.clone(), util::today()),
+            None => (self.month.borrow().0.clone(), day.to_string()),
+        };
+        match what.as_str() {
+            "from" => self.change_filter(|f| f.from = day),
+            "to" => self.change_filter(|f| f.to = day),
+            "edit" => ui.set_edit_date(day.into()),
+            _ => ui.set_scan_date(day.into()),
+        }
+        self.show_dates();
+    }
+
     fn show_labels(&self) {
         let ui = self.ui();
         let kind =
@@ -1302,7 +1401,68 @@ impl Ctl {
                 })
                 .collect();
             ui.set_pick_items(model(items));
+            // not for filters, where a new one would match nothing, and not for storage paths
+            let creates = !matches!(
+                p.what,
+                PickFor::FilterTags
+                    | PickFor::FilterCorrespondent
+                    | PickFor::FilterType
+                    | PickFor::FilterStorage
+            );
+            let name = ui.get_pick_query().trim().to_string();
+            let exists = p
+                .all
+                .iter()
+                .any(|e| e.name.to_lowercase() == name.to_lowercase());
+            ui.set_pick_new(if creates && !exists {
+                name.into()
+            } else {
+                "".into()
+            });
         }
+    }
+
+    /// Make what was typed on the server, and choose it.
+    fn create_pick(self: &Rc<Self>) {
+        let kind = match self.pick.borrow().as_ref().map(|p| p.what) {
+            Some(PickFor::EditTags | PickFor::ScanTags) => "tags",
+            Some(PickFor::EditCorrespondent | PickFor::ScanCorrespondent) => "correspondents",
+            Some(PickFor::EditType | PickFor::ScanType) => "document_types",
+            _ => return,
+        };
+        if self.phone.network().is_none() {
+            return self.toast("Creating something new needs a connection to the server.");
+        }
+        let ui = self.ui();
+        let name = ui.get_pick_new().to_string();
+        ui.set_pick_busy(true);
+        let e = self.engine.clone();
+        std::thread::spawn(wrap(
+            move || e.create(kind, &name).map(|id| (id, name)),
+            move |c, r| {
+                let ui = c.ui();
+                ui.set_pick_busy(false);
+                match r {
+                    Ok((id, name)) => {
+                        let e = Entity {
+                            id,
+                            name,
+                            color: String::new(),
+                            count: 0,
+                            inbox: false,
+                        };
+                        // known by name at once, not only after the next look into the database
+                        c.names.borrow_mut().insert((kind, id), e.clone());
+                        if let Some(p) = &mut *c.pick.borrow_mut() {
+                            p.all.push(e);
+                        }
+                        ui.set_pick_query("".into());
+                        c.toggle_pick(id);
+                    }
+                    Err(e) => c.toast(&e.to_string()),
+                }
+            },
+        ));
     }
 
     fn toggle_pick(self: &Rc<Self>, id: i64) {
@@ -1451,7 +1611,7 @@ impl Ctl {
         drop(names);
         let mut facts = vec![
             ("Title".to_string(), d.doc.title.clone()),
-            ("Date".into(), d.doc.created.clone()),
+            ("Date".into(), util::nice_date(&d.doc.created)),
             (
                 "Correspondent".into(),
                 self.name("correspondents", d.doc.correspondent, "–"),
@@ -1469,12 +1629,13 @@ impl Ctl {
         if let Some(p) = d.pages {
             facts.push(("Pages".into(), p.to_string()));
         }
-        facts.push(("Added".into(), util::local_time(&d.doc.added)));
+        facts.push(("Added".into(), util::nice_time(&d.doc.added)));
         facts.push((
             "On this phone".into(),
             d.size
                 .map_or("Only details and text".into(), util::human_size),
         ));
+        facts.retain(|(_, v)| v != "–");
         ui.set_doc_facts(model(
             facts
                 .into_iter()
@@ -1491,8 +1652,8 @@ impl Ctl {
                     name: n.text.as_str().into(),
                     value: match (n.pending, n.user.as_str()) {
                         (true, _) => "Not sent yet".into(),
-                        (_, "") => util::local_time(&n.created).into(),
-                        (_, u) => format!("{u}, {}", util::local_time(&n.created)).into(),
+                        (_, "") => util::nice_time(&n.created).into(),
+                        (_, u) => format!("{u}, {}", util::nice_time(&n.created)).into(),
                     },
                 })
                 .collect(),
@@ -1564,16 +1725,26 @@ impl Ctl {
             .collect();
         self.with_store(
             move |s| {
-                let tags = s.detail(id)?.context("This document is gone.")?.doc.tags;
-                let rest: Vec<i64> = tags.into_iter().filter(|t| !inbox.contains(t)).collect();
-                s.edit_tags(id, &rest)
+                let before = s.detail(id)?.context("This document is gone.")?.doc.tags;
+                let rest: Vec<i64> = before
+                    .iter()
+                    .copied()
+                    .filter(|t| !inbox.contains(t))
+                    .collect();
+                s.edit_tags(id, &rest)?;
+                Ok(before)
             },
-            |c, r| {
-                c.after_edit(r);
+            move |c, r| {
+                let Some(before) = c.report(r) else { return };
                 // the open one is finished: on to the next
                 if c.ui().get_page() == Page::Document && c.tab.get() == Page::Inbox {
                     c.back();
                 }
+                c.toast_with("Removed from the inbox.", "Undo", move |c| {
+                    c.with_store(move |s| s.edit_tags(id, &before), |c, r| c.after_edit(r));
+                });
+                c.reschedule();
+                c.sync_soon();
             },
         );
     }
@@ -1804,6 +1975,7 @@ impl Ctl {
                 }
                 *known.borrow_mut() = pages.into_iter().map(|p| (p.id, p)).collect();
                 rows.set_vec(new);
+                c.number_corner_page();
                 c.show_scan_about();
             },
         );
@@ -1862,6 +2034,7 @@ impl Ctl {
         let corners = p.corners;
         *self.corner.borrow_mut() = Some(p.clone());
         self.set_corners(corners);
+        self.number_corner_page();
         ui.set_page(Page::Corners);
         self.pictures.run(
             move || render::thumbnail(&p.photo, 1200).map(|i| to_buffer(&i)),
@@ -1870,6 +2043,16 @@ impl Ctl {
                 Err(e) => c.toast(&format!("{e:#}")),
             },
         );
+    }
+
+    /// Which page of the scan is open.
+    fn number_corner_page(&self) {
+        let rows = &self.scan_models.0;
+        let id = self.corner.borrow().as_ref().map(|p| p.id as i32);
+        if let Some(i) = rows.iter().position(|r| Some(r.id) == id) {
+            self.ui().set_corner_number(i as i32 + 1);
+            self.ui().set_corner_count(rows.row_count() as i32);
+        }
     }
 
     fn set_corners(&self, k: scan::Corners) {
@@ -2625,7 +2808,7 @@ impl Snapshot {
             (Some(t), Some(b)) => {
                 let mut m = format!(
                     "Last backup {}\n{} documents, {}",
-                    util::local_time(&t),
+                    util::nice_time(&t),
                     b.documents,
                     util::human_size(b.size)
                 );

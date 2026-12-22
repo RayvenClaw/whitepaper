@@ -65,6 +65,8 @@ export global Icons {
     out property <image> gear: @image-url("icons/gear.svg");
     out property <image> scan: @image-url("icons/scan.svg");
     out property <image> view: @image-url("icons/view.svg");
+    out property <image> forward: @image-url("icons/forward.svg");
+    out property <image> backward: @image-url("icons/backward.svg");
     out property <image> prev: @image-url("icons/prev.svg");
 }
 
@@ -146,9 +148,7 @@ export component Button inherits Rectangle {
     horizontal-stretch: 1;
     vertical-stretch: 0;
     border-radius: self.height / 2;
-    background: root.primary ? (ta.pressed ? Theme.accent.darker(20%) : Theme.accent) : (ta.pressed ? Theme.pressed : transparent);
-    border-width: root.primary ? 0px : 1px;
-    border-color: root.danger ? Theme.danger : Theme.border-control;
+    background: root.primary ? (ta.pressed ? Theme.accent.darker(20%) : Theme.accent) : ta.pressed ? Theme.pressed : root.danger ? Theme.danger-bg : Theme.accent-soft;
     opacity: root.enabled ? 1 : 0.45;
     accessible-role: button;
     accessible-label: root.text;
@@ -166,7 +166,7 @@ export component Button inherits Rectangle {
         Text {
             text: root.text;
             color: root.fg;
-            font-size: 1rem;
+            font-size: min(1rem, 19px);
             font-weight: 600;
             vertical-alignment: center;
             horizontal-alignment: center;
@@ -283,7 +283,11 @@ export component PickField inherits Rectangle {
     in property <string> label;
     in property <string> value;
     in property <image> icon;
+    in property <string> placeholder: root.label;
+    // has a value; with `clearable` it can be taken away
+    in property <bool> filled: root.clearable;
     in property <bool> clearable;
+    in property <bool> compact;
     callback clicked;
     callback clear;
     height: 52px;
@@ -299,19 +303,19 @@ export component PickField inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
     HorizontalLayout {
         padding-left: 12px;
-        spacing: 12px;
+        spacing: root.compact ? 8px : 12px;
         VerticalLayout { alignment: center; Icon { width: 20px; height: 20px; source: root.icon; tint: Theme.muted; } }
         Text {
-            text: root.clearable ? root.value : root.label;
-            color: root.clearable ? Theme.text : Theme.muted;
-            font-size: 1rem;
+            text: root.filled ? root.value : root.placeholder;
+            color: root.filled ? Theme.text : Theme.muted;
+            font-size: root.compact ? 0.875rem : 1rem;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
         }
         VerticalLayout {
             alignment: center;
-            if root.clearable: IconButton { icon: Icons.close; label: "Clear " + root.label; tint: Theme.muted; clicked => { root.clear(); } }
+            if root.clearable: IconButton { width: root.compact ? 36px : Theme.control; icon: Icons.close; label: "Clear " + root.label; tint: Theme.muted; clicked => { root.clear(); } }
         }
     }
 }
@@ -326,21 +330,19 @@ export component Chip inherits Rectangle {
     callback clicked;
     height: 36px;
     width: min(230px, l.preferred-width);
-    border-radius: 8px;
-    border-width: root.active ? 0px : 1px;
-    border-color: Theme.border-control;
-    background: root.active ? Theme.accent-soft : ta.pressed ? Theme.pressed : transparent;
+    border-radius: self.height / 2;
+    background: ta.pressed ? Theme.pressed : root.active ? Theme.accent-soft : Theme.surface-2;
     accessible-role: button;
     accessible-label: root.label;
     accessible-checkable: true;
     accessible-checked: root.active;
     accessible-action-default => { ta.clicked(); }
     l := HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 12px;
+        padding-left: 14px;
+        padding-right: 14px;
         spacing: 8px;
         if root.icon.width > 0: VerticalLayout { alignment: center; Icon { width: 18px; height: 18px; source: root.icon; tint: root.active ? Theme.accent-text : Theme.muted; } }
-        Text { text: root.text; color: root.active ? Theme.accent-text : Theme.text; font-size: 0.875rem; font-weight: 600; vertical-alignment: center; overflow: elide; }
+        Text { text: root.text; color: root.active ? Theme.accent-text : Theme.text; font-size: min(0.875rem, 18px); font-weight: 500; vertical-alignment: center; overflow: elide; }
         if root.more: VerticalLayout { alignment: center; Icon { width: 16px; height: 16px; source: Icons.down; tint: Theme.muted; } }
     }
     ta := TouchArea { clicked => { root.clicked(); } }
@@ -464,10 +466,7 @@ export component Segments inherits Rectangle {
 export component Card inherits Rectangle {
     in property <length> spacing: 12px;
     background: Theme.surface;
-    border-radius: 12px;
-    drop-shadow-blur: 3px;
-    drop-shadow-offset-y: 1px;
-    drop-shadow-color: #00000030;
+    border-radius: 16px;
     vertical-stretch: 0;
     VerticalLayout {
         padding: Theme.pad;

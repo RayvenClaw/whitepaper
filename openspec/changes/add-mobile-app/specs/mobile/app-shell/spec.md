@@ -50,3 +50,14 @@ The app SHALL have four main pages: an overview with the number of documents and
 #### Scenario: Working through the inbox
 - **WHEN** the user opens a document from the inbox and marks it as done
 - **THEN** the app is back in the inbox, which no longer has that document, also without a connection
+
+#### Scenario: Ticked off by mistake
+- **WHEN** the user takes a document out of the inbox and chooses "Undo"
+- **THEN** the document is in the inbox again
+
+### Requirement: Screen sizes
+Every page SHALL be usable from 320 dp width upwards, in landscape, with the system font enlarged by half, and beside camera holes and gesture bars, without controls being cut off or covered.
+
+#### Scenario: Tall phone with a camera hole
+- **WHEN** the app runs on a phone of 420 × 933 dp with a centred camera hole
+- **THEN** no text or control is behind the hole or the gesture bar

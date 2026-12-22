@@ -40,6 +40,8 @@
 - [x] 8.1 Overview, labels and inbox pages, cards, sheets, Material 3 theme; verify: UI walkthrough incl. 320 dp, emulator
 - [x] 8.2 Details for scans, filters by date span and storage path, remembered filters; verify: tests against a real server, UI walkthrough
 - [x] 8.3 Upgrade of the database on phones with an earlier version; verify: unit test, update in the emulator
+- [x] 8.4 Calendar for dates, new labels from the picker, undo in the inbox; verify: sync test, UI walkthrough
+- [x] 8.5 Calmer pages laid out for 420 × 933 dp with camera hole and gesture bar; verify: UI walkthrough at that size, 320 dp, large font, landscape; emulator
 
 ## 9. After the first release
 - [ ] 9.1 Try the APK on a real phone (arm64, a manufacturer's keyboard and camera); verify: the scenarios of 5.3

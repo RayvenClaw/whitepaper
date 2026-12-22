@@ -647,3 +647,31 @@ fn signing_out_during_a_download_leaves_no_file() {
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(p.store().counts().unwrap().bytes, 0);
 }
+
+#[test]
+fn a_new_tag_can_be_used_at_once() {
+    let s = Server::start();
+    s.add(1, "One");
+    let p = Phone::signed_in(&s);
+    p.sync();
+    let id = p.e.create("tags", " Garden ").unwrap();
+    let mut st = p.store();
+    assert!(
+        st.entities("tags")
+            .unwrap()
+            .iter()
+            .any(|e| e.id == id && e.name == "Garden")
+    );
+    st.edit_tags(1, &[id]).unwrap();
+    assert_eq!(p.sync(), Outcome::Done);
+    assert_eq!(s.state().docs[&1]["tags"], json!([id]));
+    assert!(matches!(
+        p.e.create("tags", "Tax"),
+        Err(NetError::Refused(400, _))
+    ));
+    s.state().down = true;
+    assert!(matches!(
+        p.e.create("tags", "Later"),
+        Err(NetError::Offline(_))
+    ));
+}

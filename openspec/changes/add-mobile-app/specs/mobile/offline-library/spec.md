@@ -47,6 +47,13 @@ Title, date, correspondent, type, tags, notes and deletion SHALL be editable off
 - **WHEN** the user adds a tag offline while someone else changes the title on the server
 - **THEN** after the sync the document has both changes
 
+### Requirement: New labels
+Where a tag, correspondent or type is chosen, the app SHALL offer to create one with the typed name when none has it. Creating needs a connection, and the app SHALL say so when there is none.
+
+#### Scenario: Tag that does not exist
+- **WHEN** the user types an unknown tag name while connected and chooses to create it
+- **THEN** the tag exists on the server and is selected for the document
+
 ### Requirement: Saved views offline
 The app SHALL offer the account's saved views and apply them without a connection, selecting the same documents in the same order as the server. A view with a condition only the server can evaluate SHALL be shown as not available and SHALL NOT show other documents instead.
 

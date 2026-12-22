@@ -1356,6 +1356,16 @@ pub fn refresh(tx: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Add or replace one tag, correspondent, …
+pub fn put_entity(tx: &Connection, kind: &str, v: &Value) -> Result<()> {
+    let id = v["id"].as_i64().context("without id")?;
+    tx.execute(
+        "INSERT INTO entities (kind, id, name, raw) VALUES (?,?,?,?) ON CONFLICT (kind, id) DO UPDATE SET name = excluded.name, raw = excluded.raw",
+        params![kind, id, text(&v["name"]), v.to_string()],
+    )?;
+    Ok(())
+}
+
 /// Replace all tags, correspondents, … with what the server has.
 pub fn put_entities(tx: &Connection, kind: &str, list: &[Value]) -> Result<()> {
     let old: HashMap<i64, (String, String)> = tx
@@ -1728,5 +1738,27 @@ pub mod tests {
         // and it is usable again
         put_doc(&s.db, &server_doc(1, "New")).unwrap();
         assert_eq!(find(&s, "new"), 1);
+    }
+
+    /// The screen, the sync and the job of the system open and close the library as they like.
+    #[test]
+    fn many_can_open_and_close_it_at_once() {
+        let d = TempDir::new();
+        Store::open(&d.0).unwrap();
+        std::thread::scope(|t| {
+            for n in 0..6 {
+                let dir = &d.0;
+                t.spawn(move || {
+                    for i in 0..60 {
+                        let s = Store::open(dir).unwrap_or_else(|e| panic!("open {n}/{i}: {e:?}"));
+                        if n % 2 == 0 {
+                            s.set(&format!("k{n}"), &i.to_string())
+                                .unwrap_or_else(|e| panic!("write {n}/{i}: {e:?}"));
+                        }
+                        s.counts().unwrap_or_else(|e| panic!("read {n}/{i}: {e:?}"));
+                    }
+                });
+            }
+        });
     }
 }

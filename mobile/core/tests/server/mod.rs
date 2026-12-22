@@ -33,6 +33,8 @@ pub struct State {
     pub skip_in_list: Option<i64>,
     pub refuse_patch: bool,
     pub views: Vec<Value>,
+    /// Tags made by a client.
+    pub tags: Vec<Value>,
     /// Answer 500 to requests containing one of these.
     pub broken: Vec<String>,
     /// Seconds to wait in the middle of the next file.
@@ -165,14 +167,27 @@ impl Server {
         }
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
         match (method.as_str(), parts.as_slice()) {
-            ("GET", ["api", "tags"]) => answer(
-                c,
-                200,
-                &page(vec![
+            ("GET", ["api", "tags"]) => {
+                let mut l = vec![
                     json!({"id": 1, "name": "Inbox", "is_inbox_tag": true}),
                     json!({"id": 2, "name": "Tax"}),
-                ]),
-            ),
+                ];
+                l.extend(st.tags.clone());
+                answer(c, 200, &page(l))
+            }
+            ("POST", ["api", "tags"]) => {
+                let mut b: Value = serde_json::from_slice(&body).unwrap();
+                if b["name"] == "Tax" {
+                    return answer(
+                        c,
+                        400,
+                        &json!({"name": ["Object violates owner / name unique constraint"]}),
+                    );
+                }
+                b["id"] = json!(50 + st.tags.len());
+                st.tags.push(b.clone());
+                answer(c, 201, &b)
+            }
             ("GET", ["api", "correspondents"]) => answer(
                 c,
                 200,

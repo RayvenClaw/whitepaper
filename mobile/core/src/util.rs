@@ -33,6 +33,62 @@ pub fn local_time(ts: &str) -> String {
     }
 }
 
+/// `28 Nov 2026`; what is not a date is returned as it is.
+pub fn nice_date(day: &str) -> String {
+    match day.get(..10).unwrap_or(day).parse::<jiff::civil::Date>() {
+        Ok(d) => d.strftime("%-d %b %Y").to_string(),
+        Err(_) => day.to_string(),
+    }
+}
+
+/// A moment the way people say it: `today, 17:32`, `yesterday, 9:05`, `3 Nov, 8:00`, `3 Nov 2025`.
+pub fn nice_time(ts: &str) -> String {
+    match ts.parse::<jiff::Timestamp>() {
+        Ok(t) => {
+            let tz = jiff::tz::TimeZone::system();
+            nice_between(&t.to_zoned(tz).datetime(), &jiff::Zoned::now().datetime())
+        }
+        Err(_) => ts.to_string(),
+    }
+}
+
+fn nice_between(t: &jiff::civil::DateTime, now: &jiff::civil::DateTime) -> String {
+    let clock = t.strftime("%-H:%M");
+    let days = (now.date() - t.date()).get_days();
+    match days {
+        0 => format!("today, {clock}"),
+        1 => format!("yesterday, {clock}"),
+        _ if t.year() == now.year() => format!("{}, {clock}", t.strftime("%-d %b")),
+        _ => t.strftime("%-d %b %Y").to_string(),
+    }
+}
+
+/// The six weeks a calendar shows for a month, from a Monday, as (day, whether it is in the month).
+pub fn calendar(year: i16, month: i8) -> Vec<(String, bool)> {
+    use jiff::{ToSpan, civil::Date};
+    let Ok(first) = Date::new(year, month, 1) else {
+        return vec![];
+    };
+    let back = first.weekday().to_monday_zero_offset() as i64;
+    (0..42)
+        .filter_map(|n| first.checked_add((n - back).days()).ok())
+        .map(|d| (d.to_string(), d.month() == month))
+        .collect()
+}
+
+/// `November 2026`
+pub fn month_name(year: i16, month: i8) -> String {
+    jiff::civil::Date::new(year, month, 1)
+        .map(|d| d.strftime("%B %Y").to_string())
+        .unwrap_or_default()
+}
+
+/// Year and month `by` months away, within what makes sense for documents.
+pub fn move_month(year: i16, month: i8, by: i32) -> (i16, i8) {
+    let n = (year as i32 * 12 + month as i32 - 1 + by).clamp(1900 * 12, 2199 * 12 + 11);
+    ((n / 12) as i16, (n % 12 + 1) as i8)
+}
+
 pub fn valid_date(s: &str) -> bool {
     s.len() == 10 && s.parse::<jiff::civil::Date>().is_ok()
 }
@@ -194,6 +250,42 @@ mod tests {
         let long = safe_name(&format!("{}.pdf", "ä".repeat(300)), "x");
         assert_eq!(long.chars().count(), 120);
         assert!(long.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn dates_for_people() {
+        assert_eq!(nice_date("2026-11-08"), "8 Nov 2026");
+        assert_eq!(nice_date("2026-11-08T10:00:00Z"), "8 Nov 2026");
+        assert_eq!(nice_date("soon"), "soon");
+        let n =
+            |t: &str| nice_between(&t.parse().unwrap(), &"2026-03-01T08:00:00".parse().unwrap());
+        assert_eq!(n("2026-03-01T07:05:00"), "today, 7:05");
+        assert_eq!(n("2026-02-28T23:59:00"), "yesterday, 23:59");
+        assert_eq!(n("2026-01-31T09:00:00"), "31 Jan, 9:00");
+        assert_eq!(n("2025-12-31T09:00:00"), "31 Dec 2025");
+    }
+
+    #[test]
+    fn calendars() {
+        // starts on a Sunday, so six days of January come first
+        let c = calendar(2026, 2);
+        assert_eq!(
+            (c.len(), c[0].clone(), c[6].clone()),
+            (
+                42,
+                ("2026-01-26".into(), false),
+                ("2026-02-01".into(), true)
+            )
+        );
+        assert_eq!(calendar(2024, 2).iter().filter(|d| d.1).count(), 29);
+        assert_eq!(
+            (
+                move_month(2026, 1, -1),
+                move_month(2026, 12, 1),
+                move_month(2026, 5, -12)
+            ),
+            ((2025, 12), (2027, 1), (2025, 5))
+        );
     }
 
     #[test]

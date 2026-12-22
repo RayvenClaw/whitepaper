@@ -881,6 +881,23 @@ impl Engine {
             .ok_or_else(|| NetError::Refused(404, "The server does not have this file.".into()))
     }
 
+    /// Make a new tag, correspondent or document type; `kind` as in the API. Needs the server, which
+    /// gives it its number.
+    pub fn create(&self, kind: &str, name: &str) -> Net<i64> {
+        let mut s = self.store()?;
+        let c = self
+            .client(&s)?
+            .ok_or_else(|| NetError::Offline("Not connected to a server.".into()))?;
+        let v = c.post(&format!("/api/{kind}/"), &json!({"name": name.trim()}))?;
+        let id = v["id"]
+            .as_i64()
+            .ok_or_else(|| NetError::Refused(502, "The server did not create it.".into()))?;
+        let tx = s.tx()?;
+        store::put_entity(&tx, kind, &v)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// `Some((gone, all))` while the library is not updated because the server lost most of it.
     pub fn held(s: &Store) -> Option<(usize, usize)> {
         let v = s.get("held")?;

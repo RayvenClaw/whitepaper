@@ -127,6 +127,7 @@ fn a_day_with_the_app() {
     let ui = || s.ctl.app.global::<Ui>();
     s.shot("01-connect");
     s.narrow("01-connect");
+    s.stretched("01-connect");
     s.tap("Sign in");
     s.wait("not a valid address");
     s.write("Server address", &srv.url);
@@ -154,12 +155,14 @@ fn a_day_with_the_app() {
     s.pump(300);
     s.shot("04a-home");
     s.narrow("04a-home");
+    s.stretched("04a-home");
     s.tap("Documents");
     s.wait("10 documents");
     assert_eq!(ui().get_password(), "", "the password is not kept");
     s.pump(300);
     s.shot("04-documents");
     s.narrow("04-documents");
+    s.stretched("04-documents");
 
     // ---- searching and filtering, without a connection ----
     *s.phone.net.lock().unwrap() = None;
@@ -185,12 +188,49 @@ fn a_day_with_the_app() {
     s.wait("0 documents");
     s.tap("Last 7 days");
     s.wait("5 documents");
-    s.write("From", "2026-11-2");
-    s.wait("5 documents");
-    s.write("From", "2026-11-25");
+    let day = |field: &str, title: &str, day: &str| {
+        s.tap(field);
+        s.until("calendar", |s| s.find("Next month").is_some());
+        // from whatever month it opens at
+        for _ in 0..40 {
+            if s.has(title) {
+                break;
+            }
+            let shown = ui().get_calendar_title().to_string();
+            let key = |t: &str| {
+                let (m, y) = t.split_once(' ').unwrap();
+                let n = [
+                    "January",
+                    "February",
+                    "March",
+                    "April",
+                    "May",
+                    "June",
+                    "July",
+                    "August",
+                    "September",
+                    "October",
+                    "November",
+                    "December",
+                ]
+                .iter()
+                .position(|x| *x == m)
+                .unwrap();
+                y.parse::<usize>().unwrap() * 12 + n
+            };
+            s.tap(if key(&shown) > key(title) {
+                "Previous month"
+            } else {
+                "Next month"
+            });
+        }
+        s.tap(day);
+    };
+    day("From", "November 2026", "2026-11-25");
     s.wait("2 documents");
     s.shot("07-filter");
     s.narrow("07-filter");
+    s.stretched("07-filter");
     s.tap("Clear all filters");
     s.wait("10 documents");
     assert_eq!(ui().get_filter_from(), "");
@@ -258,6 +298,7 @@ fn a_day_with_the_app() {
     s.pump(200);
     s.shot("07d-inbox");
     s.narrow("07d-inbox");
+    s.stretched("07d-inbox");
     s.tap("Electricity bill 2026");
     s.until("page 1 drawn", |s| {
         s.has("Page 1") && !s.has("Page 1, loading")
@@ -267,6 +308,14 @@ fn a_day_with_the_app() {
     s.until("back in the inbox", |s| {
         s.ctl.app.global::<Ui>().get_page() == Page::Inbox
     });
+    s.until("one less", |s| {
+        s.ctl.app.global::<Ui>().get_inbox_count() == 4
+    });
+    s.tap("Undo");
+    s.until("back again", |s| {
+        s.ctl.app.global::<Ui>().get_inbox_count() == 5
+    });
+    s.tap("Done with Electricity bill 2026");
     s.until("one less", |s| {
         s.ctl.app.global::<Ui>().get_inbox_count() == 4
     });
@@ -332,18 +381,23 @@ fn a_day_with_the_app() {
     s.wait("Title: Rental agreement");
     s.shot("10-details");
     s.narrow("10-details");
+    s.stretched("10-details");
     s.tap("Edit");
     s.write("Title", "Rental agreement, flat 4");
-    s.write("Date", "yesterday");
-    s.tap("Save");
-    s.wait("The date must look like");
-    s.write("Date", "2026-10-01");
+    s.tap("Date");
+    s.wait("November 2026");
+    s.shot("10a-calendar");
+    s.narrow("10a-calendar");
+    s.stretched("10a-calendar");
+    s.ctl.back();
+    day("Date", "October 2026", "2026-10-01");
     s.tap("Tags");
     s.wait("Inbox");
     s.tap("Inbox");
     s.tap("Apply");
     s.shot("11-edit");
     s.narrow("11-edit");
+    s.stretched("11-edit");
     s.tap("Back");
     s.wait("Discard your changes?");
     s.tap("Cancel");
@@ -386,7 +440,8 @@ fn a_day_with_the_app() {
     });
     s.shot("14-scan");
     s.narrow("14-scan");
-    s.tap("Adjust");
+    s.stretched("14-scan");
+    s.tap("Page 1");
     s.until("photo shown", |s| s.has("Top left corner"));
     s.pump(100);
     let c0 = ui().get_corners().row_data(0).unwrap();
@@ -396,6 +451,7 @@ fn a_day_with_the_app() {
     );
     s.shot("15-corners");
     s.narrow("15-corners");
+    s.stretched("15-corners");
     let h = s.find("Top left corner").unwrap();
     let at = (
         h.absolute_position().x + 28.0,
@@ -422,17 +478,49 @@ fn a_day_with_the_app() {
     s.until("result", |s| s.ctl.app.global::<Ui>().get_corner_ready());
     s.shot("16-result");
     s.narrow("16-result");
+    // turned, then moved behind the other page
+    s.tap("Turn page");
+    s.until("turned result", |s| {
+        s.ctl.app.global::<Ui>().get_corner_ready()
+    });
+    let turned = ui().get_corner_result().size();
+    assert!(
+        turned.width > turned.height,
+        "lying on its side: {turned:?}"
+    );
+    for _ in 0..3 {
+        s.tap("Turn page");
+    }
+    s.tap("Move page to the back");
+    s.until("moved", |s| {
+        s.ctl.app.global::<Ui>().get_corner_number() == 2
+    });
+    s.tap("Move page to the front");
+    s.until("moved back", |s| {
+        s.ctl.app.global::<Ui>().get_corner_number() == 1
+    });
     s.tap("Done");
+    s.until("scan page", |s| {
+        s.ctl.app.global::<Ui>().get_page() == Page::Scan
+    });
+    // a page too many
+    s.tap("Next page");
+    s.wait("Page 3");
+    s.tap("Page 3");
+    s.wait("Remove page");
+    s.tap("Remove page");
+    s.wait("Remove this page?");
+    s.tap("Remove");
+    s.wait("Save 2 pages");
     s.write("Document title", "Doctor's letter");
-    s.write("Date", "soon");
-    s.tap("Save 2 pages");
-    s.wait("The date must look like");
-    s.write("Date", "2026-12-01");
+    day("Date", "December 2026", "2026-12-01");
+    assert_eq!(ui().get_scan_date(), "2026-12-01");
     s.tap("Save 2 pages");
     s.wait("Doctor's letter: Waiting");
     s.shot("17-uploads-waiting");
     s.narrow("17-uploads-waiting");
-    s.tap("Open");
+    s.stretched("17-uploads-waiting");
+    s.tap("Open Doctor's letter");
     s.until("queued file is shown", |s| {
         s.has("Page 1") && !s.has("Page 1, loading")
     });
@@ -461,12 +549,39 @@ fn a_day_with_the_app() {
         *s.phone.scheduled.lock().unwrap() == (false, false)
     });
 
-    // ---- settings, dark ----
+    // ---- a tag that does not exist yet ----
     s.ctl.back();
+    s.tap("Documents");
+    s.tap("Tax assessment");
+    s.tap("Edit");
+    s.tap("Tags");
+    s.write("Search", "Garden");
+    s.shot("18a-create");
+    *s.phone.net.lock().unwrap() = None;
+    s.tap("Create Garden");
+    s.wait("needs a connection");
+    *s.phone.net.lock().unwrap() = WIFI;
+    s.tap("Create Garden");
+    s.until("made and chosen", |s| {
+        s.labels().iter().any(|l| l == "Garden") && ui().get_pick_new().is_empty()
+    });
+    s.tap("Apply");
+    s.wait("Garden");
+    s.tap("Save");
+    s.until("on the server", |_| {
+        srv.state().docs[&4]["tags"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(50))
+    });
+    s.ctl.back();
+
+    // ---- settings, dark ----
     s.tap("Settings");
     s.wait("eva on");
     s.shot("19-settings");
     s.narrow("19-settings");
+    s.stretched("19-settings");
     s.scroll_tap("Dark");
     s.pump(100);
     s.shot("20-settings-dark");
@@ -486,6 +601,7 @@ fn a_day_with_the_app() {
     s.wait("Last backup");
     s.shot("22-backup");
     s.narrow("22-backup");
+    s.stretched("22-backup");
     s.tap("Weekly");
     s.wait("Folder");
     assert!(s.phone.scheduled.lock().unwrap().1);

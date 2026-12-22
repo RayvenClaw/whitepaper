@@ -191,8 +191,9 @@ pub struct Screen {
 }
 
 pub const SCALE: f32 = 2.0;
-pub const WIDTH: u32 = 412;
-pub const HEIGHT: u32 = 860;
+// a tall, large phone such as the Nothing Phone (3)
+pub const WIDTH: u32 = 420;
+pub const HEIGHT: u32 = 933;
 
 impl Screen {
     pub fn start(queue: &Queue, dir: &Path) -> Screen {
@@ -223,6 +224,10 @@ impl Screen {
             queue: queue.clone(),
             window,
         };
+        // its camera hole and gesture bar
+        i_slint_core::window::WindowInner::from_pub(s.ctl.app.window()).set_window_item_safe_area(
+            i_slint_core::lengths::LogicalEdges::new(44.0, 24.0, 0.0, 0.0),
+        );
         s.pump(50);
         s
     }
@@ -258,10 +263,8 @@ impl Screen {
     }
 
     fn draw(&self) -> Vec<Rgb8Pixel> {
-        let (w, h) = (
-            (WIDTH as f32 * SCALE) as usize,
-            (HEIGHT as f32 * SCALE) as usize,
-        );
+        let size = self.window.size();
+        let (w, h) = (size.width as usize, size.height as usize);
         let mut b = vec![Rgb8Pixel::new(255, 0, 255); w * h];
         self.window.draw_if_needed(|r| {
             r.render(&mut b, w);
@@ -276,11 +279,12 @@ impl Screen {
         self.window.request_redraw();
         let b = self.draw();
         let raw: Vec<u8> = b.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        let size = self.window.size();
         image::save_buffer(
             Path::new(&d).join(format!("{name}.png")),
             &raw,
-            (WIDTH as f32 * SCALE) as u32,
-            (HEIGHT as f32 * SCALE) as u32,
+            size.width,
+            size.height,
             image::ColorType::Rgb8,
         )
         .unwrap();
@@ -390,6 +394,23 @@ impl Screen {
         self.finger(0, to, TouchPhase::Ended);
         self.pump(50);
     }
+    /// With a system font half as large again on a small phone, and with the phone on its side.
+    pub fn stretched(&self, name: &str) {
+        let ctx = i_slint_core::window::WindowInner::from_pub(self.ctl.app.window())
+            .context()
+            .clone();
+        let size = |w: f32, h: f32| PhysicalSize::new((w * SCALE) as u32, (h * SCALE) as u32);
+        ctx.set_platform_default_font_size(Some(i_slint_core::lengths::LogicalLength::new(24.0)));
+        self.window.set_size(size(360.0, 740.0));
+        self.pump(80);
+        self.shot(&format!("{name}-large"));
+        ctx.set_platform_default_font_size(None);
+        self.window.set_size(size(HEIGHT as f32, 400.0));
+        self.pump(80);
+        self.shot(&format!("{name}-wide"));
+        self.window.set_size(size(WIDTH as f32, HEIGHT as f32));
+        self.pump(60);
+    }
     /// On the narrowest phones nothing may reach beyond the edge of the screen.
     pub fn narrow(&self, name: &str) {
         let width = 320.0;
@@ -421,7 +442,7 @@ impl Screen {
         for _ in 0..12 {
             if self
                 .find(label)
-                .is_some_and(|e| e.absolute_position().y + e.size().height < HEIGHT as f32 - 70.0)
+                .is_some_and(|e| e.absolute_position().y + e.size().height < HEIGHT as f32 - 30.0)
             {
                 self.pump(400);
                 return self.tap(label);

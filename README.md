@@ -28,10 +28,11 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
 
 * **At a glance**: four tabs. *Home* has the number of documents, the inbox, your saved views and document types with counts;
   *Documents* the list with search, views, filters and sorting; *Labels* all tags, correspondents and types; *Inbox* what still has
-  to be checked, ticked off one by one. **+** scans or adds files from everywhere.
+  to be checked, ticked off one by one, with an undo. **+** scans or adds files from everywhere.
 
 * **Library**: details, text, thumbnails and files of your documents are on the phone; search, filters, reading, editing (title,
-  date, correspondent, type, tags, notes, trash) and your saved views work offline and are synced later. Files are downloaded over Wi-Fi unless you allow
+  date, correspondent, type, tags, notes, trash) and your saved views work offline and are synced later. New tags, correspondents and
+  types can be created while there is a connection. Files are downloaded over Wi-Fi unless you allow
   mobile data; keep all of them or only those you open or mark.
 * **Uploads**: chosen files, files shared from other apps and scans wait in a queue and are sent as soon as there is a connection,
   also when the app is closed or the phone was restarted. A file is never uploaded twice.
