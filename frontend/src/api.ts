@@ -144,7 +144,7 @@ export function apiFetch(path: string, init: RequestInit = {}): Promise<Response
   return fetch(path, { ...init, headers });
 }
 
-/** Authenticated fetch -> object URL, for previews/thumbnails (the API requires the token header). */
+/** Authenticated fetch -> cached object URL, for previews and thumbnails. */
 const blobCache = new Map<string, Promise<string>>();
 export function blobUrl(path: string): Promise<string> {
   let p = blobCache.get(path);
@@ -154,15 +154,24 @@ export function blobUrl(path: string): Promise<string> {
       return URL.createObjectURL(await r.blob());
     });
     blobCache.set(path, p);
+    // a failure is not cached, so the next view tries again
+    p.catch(() => blobCache.delete(path));
     if (blobCache.size > 300) blobCache.delete(blobCache.keys().next().value as string);
   }
   return p;
 }
 
-export async function download(path: string, name: string) {
-  const url = await blobUrl(path);
+/** Offer a blob as a file download. */
+export function saveBlob(blob: Blob, name: string) {
   const a = document.createElement("a");
-  a.href = url;
+  a.href = URL.createObjectURL(blob);
   a.download = name;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+}
+
+export async function download(path: string, name: string, init?: RequestInit) {
+  const res = await apiFetch(path, init);
+  if (!res.ok) throw new ApiError(res.status, await res.json().catch(() => null));
+  saveBlob(await res.blob(), name);
 }

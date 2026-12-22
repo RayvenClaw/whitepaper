@@ -1,15 +1,16 @@
-import { useEffect, useState } from "preact/hooks";
-import { api, apiFetch, type Doc, type Page, qs } from "../api";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { ApiError, api, type Doc, download, type Page, qs } from "../api";
 import { navigate, params } from "../router";
-import { fromRules, toRules } from "../rules";
-import { can, correspondents, docTypes, loadViews, nameOf, savedViews, tags } from "../session";
-import { errMsg, fmtDate, Link, Pager, Thumb, toast } from "../ui";
+import { toRules, viewHref } from "../rules";
+import { can, correspondents, docTypes, loadViews, nameOf, savedViews, storagePaths, tags } from "../session";
+import { attempt, errMsg, fmtDate, Link, Pager, Thumb, toast } from "../ui";
 
 const SIZE = 25;
 const ORDER: [string, string][] = [
   ["-created", "Created (newest)"],
   ["created", "Created (oldest)"],
   ["-added", "Added (newest)"],
+  ["added", "Added (oldest)"],
   ["title", "Title"],
   ["correspondent__name", "Correspondent"],
   ["-score", "Relevance"],
@@ -27,24 +28,20 @@ export default function Documents({ path }: { path: string }) {
     tag: p.get("tag") ?? "",
     correspondent: p.get("correspondent") ?? "",
     type: p.get("type") ?? "",
+    storage: p.get("storage") ?? "",
     inbox: p.get("inbox") ?? "",
     ordering: p.get("ordering") ?? (p.get("query") ? "-score" : "-created"),
   };
 
-  // opening a saved view translates its rules into the regular filter URL
+  // a saved view, the menu or the Back button changes the query without this page being opened anew
+  useEffect(() => setQ(f.query), [f.query]);
+
+  // an old link to a saved view translates its rules into the regular filter URL
   const viewId = p.get("view");
   useEffect(() => {
     if (!viewId) return;
     const v = savedViews.value.find((x) => x.id === Number(viewId));
-    if (v)
-      navigate(
-        "/documents?" +
-          qs({
-            ...fromRules(v.filter_rules),
-            ordering: v.sort_field ? (v.sort_reverse ? "-" : "") + v.sort_field : "",
-          }),
-        true,
-      );
+    if (v) navigate(viewHref(v), true);
   }, [viewId, savedViews.value.length]);
   const saveView = async () => {
     const name = prompt("Name for this view");
@@ -70,7 +67,11 @@ export default function Documents({ path }: { path: string }) {
   };
   const set = (patch: Record<string, string>) =>
     navigate(`/documents?${qs({ ...f, ...patch, page: patch.page ?? "" })}`);
+  const request = useRef(0);
   const load = () => {
+    // only the newest request counts: a slow answer must not replace a later one
+    const id = ++request.current;
+    const newest = () => id === request.current;
     setBusy(true);
     api<Page<Doc>>(
       "/api/documents/?" +
@@ -79,6 +80,7 @@ export default function Documents({ path }: { path: string }) {
           tags__id__all: f.tag,
           correspondent__id: f.correspondent,
           document_type__id: f.type,
+          storage_path__id: f.storage,
           is_in_inbox: f.inbox,
           ordering: f.ordering,
           page,
@@ -87,11 +89,17 @@ export default function Documents({ path }: { path: string }) {
         }),
     )
       .then((r) => {
+        if (!newest()) return;
         setData(r);
         setSel(new Set());
       })
-      .catch((e) => toast(errMsg(e), true))
-      .finally(() => setBusy(false));
+      .catch((e) => {
+        if (!newest()) return;
+        // the last page is gone, e.g. after deleting everything on it
+        if (e instanceof ApiError && e.status === 404 && page > 1) set({ page: String(page - 1) });
+        else toast(errMsg(e), true);
+      })
+      .finally(() => newest() && setBusy(false));
   };
   useEffect(load, [path]);
 
@@ -104,22 +112,14 @@ export default function Documents({ path }: { path: string }) {
       toast(errMsg(e), true);
     }
   };
-  const zip = async () => {
-    try {
-      const res = await apiFetch("/api/documents/bulk_download/", {
+  const zip = () =>
+    attempt(() =>
+      download("/api/documents/bulk_download/", "documents.zip", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ documents: [...sel], content: "archive", compression: "deflated" }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(await res.blob());
-      a.download = "documents.zip";
-      a.click();
-    } catch (e) {
-      toast(errMsg(e), true);
-    }
-  };
+      }),
+    );
   const toggle = (id: number) => {
     const n = new Set(sel);
     n.has(id) ? n.delete(id) : n.add(id);
@@ -170,11 +170,25 @@ export default function Documents({ path }: { path: string }) {
             <option value={t.id}>{t.name}</option>
           ))}
         </select>
+        {(storagePaths.value.length > 0 || f.storage) && (
+          <select
+            aria-label="Storage path"
+            value={f.storage}
+            onChange={(e) => set({ storage: (e.target as HTMLSelectElement).value })}
+          >
+            <option value="">Any storage path</option>
+            {storagePaths.value.map((t) => (
+              <option value={t.id}>{t.name}</option>
+            ))}
+          </select>
+        )}
         <select
           aria-label="Sort"
           value={f.ordering}
           onChange={(e) => set({ ordering: (e.target as HTMLSelectElement).value })}
         >
+          {/* a saved view may sort by a field this list does not offer */}
+          {!ORDER.some(([v]) => v === f.ordering) && <option value={f.ordering}>{f.ordering.replace(/^-/, "")}</option>}
           {ORDER.map(([v, l]) => (
             <option value={v}>{l}</option>
           ))}
@@ -194,49 +208,53 @@ export default function Documents({ path }: { path: string }) {
           </button>
         )}
       </form>
-      {sel.size > 0 && can("change_document") && (
+      {sel.size > 0 && (
         <div class="bulk" role="toolbar" aria-label="Bulk actions">
           <b>{sel.size} selected</b>
-          <select
-            aria-label="Add tag"
-            onChange={(e) => {
-              const v = (e.target as HTMLSelectElement).value;
-              if (v) void bulk("add_tag", { tag: Number(v) });
-              (e.target as HTMLSelectElement).value = "";
-            }}
-          >
-            <option value="">+ tag…</option>
-            {tags.value.map((t) => (
-              <option value={t.id}>{t.name}</option>
-            ))}
-          </select>
-          <select
-            aria-label="Set correspondent"
-            onChange={(e) => {
-              const v = (e.target as HTMLSelectElement).value;
-              if (v) void bulk("set_correspondent", { correspondent: Number(v) });
-              (e.target as HTMLSelectElement).value = "";
-            }}
-          >
-            <option value="">set correspondent…</option>
-            {correspondents.value.map((t) => (
-              <option value={t.id}>{t.name}</option>
-            ))}
-          </select>
-          <select
-            aria-label="Set type"
-            onChange={(e) => {
-              const v = (e.target as HTMLSelectElement).value;
-              if (v) void bulk("set_document_type", { document_type: Number(v) });
-              (e.target as HTMLSelectElement).value = "";
-            }}
-          >
-            <option value="">set type…</option>
-            {docTypes.value.map((t) => (
-              <option value={t.id}>{t.name}</option>
-            ))}
-          </select>
-          <button onClick={zip}>Download zip</button>
+          {can("change_document") && (
+            <>
+              <select
+                aria-label="Add tag"
+                onChange={(e) => {
+                  const v = (e.target as HTMLSelectElement).value;
+                  if (v) void bulk("add_tag", { tag: Number(v) });
+                  (e.target as HTMLSelectElement).value = "";
+                }}
+              >
+                <option value="">Add tag…</option>
+                {tags.value.map((t) => (
+                  <option value={t.id}>{t.name}</option>
+                ))}
+              </select>
+              <select
+                aria-label="Set correspondent"
+                onChange={(e) => {
+                  const v = (e.target as HTMLSelectElement).value;
+                  if (v) void bulk("set_correspondent", { correspondent: Number(v) });
+                  (e.target as HTMLSelectElement).value = "";
+                }}
+              >
+                <option value="">Set correspondent…</option>
+                {correspondents.value.map((t) => (
+                  <option value={t.id}>{t.name}</option>
+                ))}
+              </select>
+              <select
+                aria-label="Set type"
+                onChange={(e) => {
+                  const v = (e.target as HTMLSelectElement).value;
+                  if (v) void bulk("set_document_type", { document_type: Number(v) });
+                  (e.target as HTMLSelectElement).value = "";
+                }}
+              >
+                <option value="">Set type…</option>
+                {docTypes.value.map((t) => (
+                  <option value={t.id}>{t.name}</option>
+                ))}
+              </select>
+            </>
+          )}
+          <button onClick={zip}>Download ZIP</button>
           {can("delete_document") && (
             <button class="danger" onClick={() => confirm(`Move ${sel.size} document(s) to trash?`) && bulk("delete")}>
               Delete
@@ -245,71 +263,75 @@ export default function Documents({ path }: { path: string }) {
         </div>
       )}
       <div class={busy ? "busy" : ""}>
-        <table class="docs">
-          <thead>
-            <tr>
-              <th>
-                <input
-                  type="checkbox"
-                  aria-label="Select all"
-                  checked={!!data && data.results.length > 0 && sel.size === data.results.length}
-                  onChange={(e) =>
-                    setSel((e.target as HTMLInputElement).checked ? new Set(data?.results.map((d) => d.id)) : new Set())
-                  }
-                />
-              </th>
-              <th></th>
-              <th>Title</th>
-              <th>Correspondent</th>
-              <th>Type</th>
-              <th>Tags</th>
-              <th>Created</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data?.results.map((d) => (
-              <tr key={d.id} class={sel.has(d.id) ? "sel" : ""}>
-                <td>
+        <div class="table">
+          <table class="docs">
+            <thead>
+              <tr>
+                <th class="check">
                   <input
                     type="checkbox"
-                    aria-label={`Select ${d.title}`}
-                    checked={sel.has(d.id)}
-                    onChange={() => toggle(d.id)}
+                    aria-label="Select all"
+                    checked={!!data && data.results.length > 0 && sel.size === data.results.length}
+                    onChange={(e) =>
+                      setSel(
+                        (e.target as HTMLInputElement).checked ? new Set(data?.results.map((d) => d.id)) : new Set(),
+                      )
+                    }
                   />
-                </td>
-                <td>
-                  <Thumb id={d.id} title="" />
-                </td>
-                <td>
-                  <Link href={`/documents/${d.id}`}>{d.title}</Link>
-                  {d.__search_hit__ && (
-                    <div class="hl" dangerouslySetInnerHTML={{ __html: sanitizeHl(d.__search_hit__.highlights) }} />
-                  )}
-                </td>
-                <td>{nameOf(correspondents.value, d.correspondent)}</td>
-                <td>{nameOf(docTypes.value, d.document_type)}</td>
-                <td>
-                  {d.tags.map((t) => {
-                    const tg = tags.value.find((x) => x.id === t);
-                    return (
-                      <span class="tag" style={{ background: tg?.color, "--tc": tg?.text_color }}>
-                        {tg?.name}
-                      </span>
-                    );
-                  })}
-                </td>
-                <td>{fmtDate(d.created_date)}</td>
+                </th>
+                <th></th>
+                <th>Title</th>
+                <th>Correspondent</th>
+                <th>Type</th>
+                <th>Tags</th>
+                <th>Created</th>
               </tr>
-            ))}
-            {data && !data.results.length && (
-              <tr>
-                <td colspan={7} class="muted">
-                  No documents match.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {data?.results.map((d) => (
+                <tr key={d.id} class={sel.has(d.id) ? "sel" : ""}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      aria-label={`Select ${d.title}`}
+                      checked={sel.has(d.id)}
+                      onChange={() => toggle(d.id)}
+                    />
+                  </td>
+                  <td>
+                    <Thumb id={d.id} title="" />
+                  </td>
+                  <td>
+                    <Link href={`/documents/${d.id}`}>{d.title}</Link>
+                    {d.__search_hit__ && (
+                      <div class="hl" dangerouslySetInnerHTML={{ __html: sanitizeHl(d.__search_hit__.highlights) }} />
+                    )}
+                  </td>
+                  <td>{nameOf(correspondents.value, d.correspondent)}</td>
+                  <td>{nameOf(docTypes.value, d.document_type)}</td>
+                  <td>
+                    {d.tags.map((t) => {
+                      const tg = tags.value.find((x) => x.id === t);
+                      return (
+                        <span key={t} class="tag" style={{ background: tg?.color, color: tg?.text_color }}>
+                          {tg?.name ?? `#${t}`}
+                        </span>
+                      );
+                    })}
+                  </td>
+                  <td class="nowrap">{fmtDate(d.created_date)}</td>
+                </tr>
+              ))}
+              {data && !data.results.length && (
+                <tr>
+                  <td colspan={7} class="muted">
+                    No documents match.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </div>
       {data && <Pager page={page} count={data.count} size={SIZE} onPage={(n) => set({ page: String(n) })} />}
     </>

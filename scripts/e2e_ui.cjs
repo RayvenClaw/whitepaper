@@ -122,7 +122,7 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.click("button:has-text('Sign out')"); await p.waitForSelector("input[name=u]");
   await login("erika", "Erika-Passwort-1"); await p.waitForSelector("text=Dashboard");
   await p.goto(base + "/documents"); await p.waitForSelector("h1:has-text('Documents')");
-  check("read-only user sees no upload/admin entries", (await p.locator("aside nav a:has-text('Upload')").count()) === 0 && (await p.locator("aside nav a:has-text('Admin')").count()) === 0);
+  check("read-only user sees no upload/users entries", (await p.locator("aside nav a:has-text('Upload')").count()) === 0 && (await p.locator("aside nav a[href='/admin']").count()) === 0);
 
   check("no uncaught JavaScript errors", errors.length === 0, errors.join("; "));
   console.log(`\n${passed} passed, ${failed} failed  (screenshots in ${shots})`);

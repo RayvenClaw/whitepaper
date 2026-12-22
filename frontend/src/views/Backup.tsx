@@ -1,6 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, apiFetch } from "../api";
-import { errMsg, fmtDate, Modal, toast } from "../ui";
+import { api, download, saveBlob } from "../api";
+import { attempt, copyText, errMsg, fmtDate, fmtDateTime, Modal, toast } from "../ui";
 
 interface Retention {
   enabled: boolean;
@@ -82,6 +82,9 @@ const size = (n?: number) =>
         ? `${(n / 1e6).toFixed(1)} MB`
         : `${Math.max(1, Math.round(n / 1e3))} KB`;
 
+const runClass = (status: string) =>
+  `st ${({ success: "success", running: "started", partial: "partial" } as Record<string, string>)[status] ?? "failure"}`;
+
 export default function Backup() {
   const [ov, setOv] = useState<Overview>();
   const [runs, setRuns] = useState<Run[]>([]);
@@ -137,6 +140,7 @@ export default function Backup() {
     }
   };
   const clearSecret = async (k: "pbs_password" | "local_passphrase") => {
+    if (k === "pbs_password" && !confirm("Remove the stored password from this server?")) return;
     if (
       k === "local_passphrase" &&
       !confirm(
@@ -144,7 +148,9 @@ export default function Backup() {
       )
     )
       return;
-    setOv(await api<Overview>("/api/backup/", { method: "PATCH", json: { secrets: { [k]: null } } }));
+    await attempt(async () =>
+      setOv(await api<Overview>("/api/backup/", { method: "PATCH", json: { secrets: { [k]: null } } })),
+    );
   };
   const runNow = async (target?: string) => {
     try {
@@ -155,25 +161,26 @@ export default function Backup() {
       toast(errMsg(e), true);
     }
   };
-  const testPbs = async () => {
-    setTest(null);
-    // a password typed into the form is stored first, so the test uses exactly what a real backup would use
-    if (secrets.pbs_password) {
-      setOv(
-        await api<Overview>("/api/backup/", {
-          method: "PATCH",
-          json: { secrets: { pbs_password: secrets.pbs_password } },
+  const testPbs = () =>
+    attempt(async () => {
+      setTest(null);
+      // a password typed into the form is stored first, so the test uses exactly what a real backup would use
+      if (secrets.pbs_password) {
+        setOv(
+          await api<Overview>("/api/backup/", {
+            method: "PATCH",
+            json: { secrets: { pbs_password: secrets.pbs_password } },
+          }),
+        );
+        setSecrets({ ...secrets, pbs_password: "" });
+      }
+      setTest(
+        await api("/api/backup/pbs/test/", {
+          method: "POST",
+          json: { pbs: { repository: s.pbs.repository, fingerprint: s.pbs.fingerprint } },
         }),
       );
-      setSecrets({ ...secrets, pbs_password: "" });
-    }
-    setTest(
-      await api("/api/backup/pbs/test/", {
-        method: "POST",
-        json: { pbs: { repository: s.pbs.repository, fingerprint: s.pbs.fingerprint } },
-      }),
-    );
-  };
+    });
   const listSnaps = async () => {
     try {
       setSnaps(await api<Snapshot[]>("/api/backup/pbs/snapshots/"));
@@ -191,29 +198,23 @@ export default function Backup() {
       toast(errMsg(e), true);
     }
   };
-  const download = async (path: string, name: string) => {
-    const r = await apiFetch(path);
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(await r.blob());
-    a.download = name;
-    a.click();
-  };
-  const verify = async (name: string) => {
-    const r = await api<{ ok: boolean; problems: string[]; files_checked?: number; documents?: number }>(
-      `/api/backup/local/${encodeURIComponent(name)}/verify/`,
-      { method: "POST", json: {} },
-    );
-    toast(
-      r.ok ? `Verified: ${r.files_checked} files, ${r.documents} documents` : `Problems: ${r.problems.join("; ")}`,
-      !r.ok,
-    );
-  };
-  const del = async (name: string) => {
-    if (confirm(`Delete ${name}?`)) {
+  const verify = (name: string) =>
+    attempt(async () => {
+      const r = await api<{ ok: boolean; problems: string[]; files_checked?: number; documents?: number }>(
+        `/api/backup/local/${encodeURIComponent(name)}/verify/`,
+        { method: "POST", json: {} },
+      );
+      toast(
+        r.ok ? `Verified: ${r.files_checked} files, ${r.documents} documents` : `Problems: ${r.problems.join("; ")}`,
+        !r.ok,
+      );
+    });
+  const del = (name: string) =>
+    confirm(`Delete ${name}?`) &&
+    attempt(async () => {
       await api(`/api/backup/local/${encodeURIComponent(name)}/`, { method: "DELETE" });
-      void load();
-    }
-  };
+      await load();
+    });
 
   return (
     <>
@@ -230,71 +231,57 @@ export default function Backup() {
           <button class="primary" disabled={ov.running} onClick={() => runNow()}>
             {ov.running ? "Backup running…" : "Back up now"}
           </button>
-          <button disabled={ov.running || !s.local.enabled} onClick={() => runNow("local")}>
+          <button disabled={ov.running || !ov.settings.local.enabled} onClick={() => runNow("local")}>
             Local only
           </button>
-          <button disabled={ov.running || !s.pbs.enabled} onClick={() => runNow("pbs")}>
+          <button disabled={ov.running || !ov.settings.pbs.enabled} onClick={() => runNow("pbs")}>
             Proxmox only
           </button>
         </div>
         {ov.last_run ? (
           <p>
-            Last run:{" "}
-            <span
-              class={
-                "st " +
-                (ov.last_run.status === "success"
-                  ? "success"
-                  : ov.last_run.status === "running"
-                    ? "started"
-                    : "failure")
-              }
-            >
-              {ov.last_run.status}
-            </span>{" "}
-            {fmtDate(ov.last_run.started)} {ov.last_run.error && <span class="err">{ov.last_run.error}</span>}
+            Last run: <span class={runClass(ov.last_run.status)}>{ov.last_run.status}</span>{" "}
+            {fmtDateTime(ov.last_run.started)} {ov.last_run.error && <span class="err">{ov.last_run.error}</span>}
           </p>
         ) : (
           <p class="muted">No backup has run yet.</p>
         )}
         {runs.length > 0 && (
-          <table>
-            <thead>
-              <tr>
-                <th>Started</th>
-                <th>Trigger</th>
-                <th>Status</th>
-                <th>Details</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runs.slice(0, 8).map((r) => (
-                <tr key={r.id}>
-                  <td>{new Date(r.started).toLocaleString()}</td>
-                  <td>{r.trigger}</td>
-                  <td>
-                    <span
-                      class={`st ${r.status === "success" ? "success" : r.status === "running" ? "started" : "failure"}`}
-                    >
-                      {r.status}
-                    </span>
-                  </td>
-                  <td>
-                    {r.targets.map((t) => (
-                      <div key={t.target}>
-                        <b>{t.target === "pbs" ? "Proxmox" : "Local"}</b>:{" "}
-                        {t.ok ? (t.file ?? t.snapshot) : <span class="err">{t.error}</span>}
-                        {t.ok && t.size ? ` (${size(t.size)})` : ""}
-                        {t.encrypted && <span class="badge ok">encrypted</span>}
-                        {t.verified && <span class="badge ok">verified</span>}
-                        {t.prune_error && <div class="err">{t.prune_error}</div>}
-                      </div>
-                    ))}
-                  </td>
+          <div class="table">
+            <table>
+              <thead>
+                <tr>
+                  <th>Started</th>
+                  <th>Trigger</th>
+                  <th>Status</th>
+                  <th>Details</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {runs.slice(0, 8).map((r) => (
+                  <tr key={r.id}>
+                    <td class="nowrap">{fmtDateTime(r.started)}</td>
+                    <td>{r.trigger}</td>
+                    <td>
+                      <span class={runClass(r.status)}>{r.status}</span>
+                    </td>
+                    <td>
+                      {r.targets.map((t) => (
+                        <div key={t.target}>
+                          <b>{t.target === "pbs" ? "Proxmox" : "Local"}</b>:{" "}
+                          {t.ok ? (t.file ?? t.snapshot) : <span class="err">{t.error}</span>}
+                          {t.ok && t.size ? ` (${size(t.size)})` : ""}
+                          {t.encrypted && <span class="badge ok">encrypted</span>}
+                          {t.verified && <span class="badge ok">verified</span>}
+                          {t.prune_error && <div class="err">{t.prune_error}</div>}
+                        </div>
+                      ))}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
 
@@ -326,6 +313,8 @@ export default function Backup() {
                 onClick={() => {
                   const cur = s.schedule.weekdays.length ? s.schedule.weekdays : [0, 1, 2, 3, 4, 5, 6];
                   const next = cur.includes(i) ? cur.filter((x) => x !== i) : [...cur, i];
+                  // an empty list means every day, so the last day cannot be switched off
+                  if (!next.length) return toast("Choose at least one day, or turn off “Run automatically”.", true);
                   set({ schedule: { ...s.schedule, weekdays: next.length === 7 ? [] : next } });
                 }}
               >
@@ -390,44 +379,50 @@ export default function Backup() {
           Archives are <code>tar.zst</code>; with a passphrase they are encrypted (age, scrypt) and named{" "}
           <code>.age</code>. Every archive is read back and verified after it is written.
         </p>
-        <table>
-          <thead>
-            <tr>
-              <th>Archive</th>
-              <th>Size</th>
-              <th>Created</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {files.map((f) => (
-              <tr key={f.name}>
-                <td>
-                  {f.name}
-                  {f.encrypted && <span class="badge ok">encrypted</span>}
-                </td>
-                <td>{size(f.size)}</td>
-                <td>{fmtDate(f.modified)}</td>
-                <td class="right">
-                  <button onClick={() => verify(f.name)}>Verify</button>{" "}
-                  <button onClick={() => download(`/api/backup/local/${encodeURIComponent(f.name)}/download/`, f.name)}>
-                    Download
-                  </button>{" "}
-                  <button class="danger" onClick={() => del(f.name)}>
-                    Delete
-                  </button>
-                </td>
-              </tr>
-            ))}
-            {!files.length && (
+        <div class="table">
+          <table>
+            <thead>
               <tr>
-                <td colspan={4} class="muted">
-                  No archives yet.
-                </td>
+                <th>Archive</th>
+                <th>Size</th>
+                <th>Created</th>
+                <th></th>
               </tr>
-            )}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {files.map((f) => (
+                <tr key={f.name}>
+                  <td>
+                    {f.name}
+                    {f.encrypted && <span class="badge ok">encrypted</span>}
+                  </td>
+                  <td class="nowrap">{size(f.size)}</td>
+                  <td class="nowrap">{fmtDateTime(f.modified)}</td>
+                  <td class="right">
+                    <button onClick={() => verify(f.name)}>Verify</button>{" "}
+                    <button
+                      onClick={() =>
+                        attempt(() => download(`/api/backup/local/${encodeURIComponent(f.name)}/download/`, f.name))
+                      }
+                    >
+                      Download
+                    </button>{" "}
+                    <button class="danger" onClick={() => del(f.name)}>
+                      Delete
+                    </button>
+                  </td>
+                </tr>
+              ))}
+              {!files.length && (
+                <tr>
+                  <td colspan={4} class="muted">
+                    No archives yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </section>
 
       <section>
@@ -523,33 +518,35 @@ export default function Backup() {
           </p>
         )}
         {snaps && (
-          <table>
-            <thead>
-              <tr>
-                <th>Snapshot</th>
-                <th>Size</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {snaps.map((x) => (
-                <tr key={x.snapshot}>
-                  <td>{x.snapshot}</td>
-                  <td>{size(x.size)}</td>
-                  <td>
-                    {x.encrypted ? <span class="badge ok">encrypted</span> : <span class="badge">not encrypted</span>}
-                  </td>
-                </tr>
-              ))}
-              {!snaps.length && (
+          <div class="table">
+            <table>
+              <thead>
                 <tr>
-                  <td colspan={3} class="muted">
-                    No snapshots.
-                  </td>
+                  <th>Snapshot</th>
+                  <th>Size</th>
+                  <th></th>
                 </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {snaps.map((x) => (
+                  <tr key={x.snapshot}>
+                    <td>{x.snapshot}</td>
+                    <td>{size(x.size)}</td>
+                    <td>
+                      {x.encrypted ? <span class="badge ok">encrypted</span> : <span class="badge">not encrypted</span>}
+                    </td>
+                  </tr>
+                ))}
+                {!snaps.length && (
+                  <tr>
+                    <td colspan={3} class="muted">
+                      No snapshots.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         )}
 
         <h3>Client-side encryption</h3>
@@ -565,7 +562,11 @@ export default function Backup() {
           <div class="note-box">
             Key fingerprint <code>{ov.pbs_key.fingerprint?.slice(0, 23)}…</code> · created {fmtDate(ov.pbs_key.created)}
             <div class="row">
-              <button onClick={() => download("/api/backup/pbs/key/download/", "whitepaper-pbs-encryption-key.json")}>
+              <button
+                onClick={() =>
+                  attempt(() => download("/api/backup/pbs/key/download/", "whitepaper-pbs-encryption-key.json"))
+                }
+              >
                 Download key
               </button>
               <button
@@ -587,9 +588,10 @@ export default function Backup() {
           </div>
         )}
         {importing !== "" && !ov.pbs_key.exists && (
-          <div>
+          <div class="row">
             <textarea
               rows={5}
+              aria-label="Encryption key"
               placeholder='{"kdf": null, "data": "…", "fingerprint": "…"}'
               value={importing.trim() === "" ? "" : importing}
               onInput={(e) => setImporting((e.target as HTMLTextAreaElement).value || " ")}
@@ -615,7 +617,7 @@ export default function Backup() {
           <div class="row">
             {(["keep_last", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"] as const).map((k) => (
               <label key={k}>
-                {k.replace("keep_", "").replace("_", " ")}
+                {k.replace("keep_", "Keep ")}
                 <input
                   type="number"
                   min={0}
@@ -660,16 +662,19 @@ PAPERLESS_DATA_DIR=/restore/data PAPERLESS_MEDIA_ROOT=/restore/media whitepaper 
             <b>This is the only time the key is shown in full.</b> Snapshots encrypted with it cannot be restored
             without it. Store a copy outside this server.
           </p>
-          <textarea readOnly rows={7} value={keyModal} onFocus={(e) => (e.target as HTMLTextAreaElement).select()} />
+          <textarea
+            readOnly
+            rows={7}
+            aria-label="Encryption key"
+            value={keyModal}
+            onFocus={(e) => (e.target as HTMLTextAreaElement).select()}
+          />
           <div class="row">
-            <button onClick={() => navigator.clipboard?.writeText(keyModal).then(() => toast("Copied"))}>Copy</button>
+            <button onClick={() => copyText(keyModal)}>Copy</button>
             <button
-              onClick={() => {
-                const a = document.createElement("a");
-                a.href = URL.createObjectURL(new Blob([keyModal], { type: "application/json" }));
-                a.download = "whitepaper-pbs-encryption-key.json";
-                a.click();
-              }}
+              onClick={() =>
+                saveBlob(new Blob([keyModal], { type: "application/json" }), "whitepaper-pbs-encryption-key.json")
+              }
             >
               Download
             </button>

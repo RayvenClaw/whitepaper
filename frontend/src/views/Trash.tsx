@@ -3,11 +3,13 @@ import { api, type Doc, type Page } from "../api";
 import { can } from "../session";
 import { errMsg, fmtDate, toast } from "../ui";
 
+type Trashed = Doc & { deleted_at: string };
+
 export default function Trash() {
-  const [docs, setDocs] = useState<Doc[]>([]);
+  const [docs, setDocs] = useState<Trashed[]>([]);
   const [sel, setSel] = useState<Set<number>>(new Set());
   const load = () =>
-    api<Page<Doc & { deleted_at: string }>>("/api/trash/?page_size=200")
+    api<Page<Trashed>>("/api/trash/?page_size=200")
       .then((r) => {
         setDocs(r.results);
         setSel(new Set());
@@ -51,38 +53,49 @@ export default function Trash() {
           </button>
         )}
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th></th>
-            <th>Title</th>
-            <th>Deleted</th>
-          </tr>
-        </thead>
-        <tbody>
-          {docs.map((d) => (
-            <tr key={d.id}>
-              <td>
+      <div class="table">
+        <table>
+          <thead>
+            <tr>
+              <th class="check">
                 <input
                   type="checkbox"
-                  aria-label={`Select ${d.title}`}
-                  checked={sel.has(d.id)}
-                  onChange={() => toggle(d.id)}
+                  aria-label="Select all"
+                  checked={docs.length > 0 && sel.size === docs.length}
+                  onChange={(e) =>
+                    setSel((e.target as HTMLInputElement).checked ? new Set(docs.map((d) => d.id)) : new Set())
+                  }
                 />
-              </td>
-              <td>{d.title}</td>
-              <td>{fmtDate((d as { deleted_at?: string }).deleted_at)}</td>
+              </th>
+              <th>Title</th>
+              <th>Deleted</th>
             </tr>
-          ))}
-          {!docs.length && (
-            <tr>
-              <td colspan={3} class="muted">
-                The trash is empty.
-              </td>
-            </tr>
-          )}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {docs.map((d) => (
+              <tr key={d.id} class={sel.has(d.id) ? "sel" : ""}>
+                <td>
+                  <input
+                    type="checkbox"
+                    aria-label={`Select ${d.title}`}
+                    checked={sel.has(d.id)}
+                    onChange={() => toggle(d.id)}
+                  />
+                </td>
+                <td>{d.title}</td>
+                <td class="nowrap">{fmtDate(d.deleted_at)}</td>
+              </tr>
+            ))}
+            {!docs.length && (
+              <tr>
+                <td colspan={3} class="muted">
+                  The trash is empty.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
     </>
   );
 }

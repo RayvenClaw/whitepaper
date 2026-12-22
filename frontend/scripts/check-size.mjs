@@ -1,5 +1,5 @@
 // Fails the build when the initial JS (entry chunk, gzipped) exceeds the budget in the performance spec.
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 
 const BUDGET = 150 * 1024;
@@ -12,4 +12,3 @@ if (total > BUDGET) {
   console.error("initial JS budget exceeded");
   process.exit(1);
 }
-void readdirSync;

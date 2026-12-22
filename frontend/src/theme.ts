@@ -40,7 +40,7 @@ export function setTheme(t: Theme, settings?: Record<string, unknown>) {
 
 /** First visit on this browser: adopt the choice stored with the account. */
 export function adoptServerTheme(settings: Record<string, unknown>) {
-  if (localStorage.getItem("wp_theme") !== null) return;
+  if (stored() !== "system") return;
   const dm = settings.dark_mode as { use_system?: boolean; enabled?: boolean } | undefined;
   if (dm && dm.use_system === false) {
     theme.value = dm.enabled ? "dark" : "light";

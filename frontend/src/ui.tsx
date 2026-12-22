@@ -1,6 +1,6 @@
 import { signal } from "@preact/signals";
 import type { ComponentChildren, JSX } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { blobUrl } from "./api";
 import { navigate } from "./router";
 
@@ -22,6 +22,55 @@ export const errMsg = (e: unknown) => {
   return e instanceof Error ? e.message : String(e);
 };
 
+/** Run an action; a failure becomes a message instead of an unhandled rejection. */
+export async function attempt(action: () => Promise<unknown>) {
+  try {
+    await action();
+  } catch (e) {
+    toast(errMsg(e), true);
+  }
+}
+
+/** Copy text. Browsers offer navigator.clipboard on HTTPS and localhost only, so plain HTTP takes the old way. */
+export async function copyText(text: string) {
+  try {
+    if (navigator.clipboard) await navigator.clipboard.writeText(text);
+    else {
+      const t = document.createElement("textarea");
+      t.value = text;
+      t.style.cssText = "position:fixed;opacity:0";
+      document.body.append(t);
+      t.select();
+      const ok = document.execCommand("copy");
+      t.remove();
+      if (!ok) throw new Error();
+    }
+    toast("Copied");
+  } catch {
+    toast("Could not copy. Select the text and copy it yourself.", true);
+  }
+}
+
+/** The mark (a page on the brand tile) with the name beside it. */
+export function Logo() {
+  return (
+    <span class="logo">
+      <svg viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="9" />
+        <path
+          d="M10 7.5h8l4.5 4.5v12.5H10zM18 7.5V12h4.5M13.5 16.5H19M13.5 20.5H19"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+      whitepaper
+    </span>
+  );
+}
+
 export function Toasts() {
   return (
     <div class="toasts" role="status" aria-live="polite">
@@ -34,11 +83,23 @@ export function Toasts() {
   );
 }
 
-export function Link({ href, children, class: c }: { href: string; children: ComponentChildren; class?: string }) {
+export function Link({
+  href,
+  children,
+  class: c,
+  current,
+}: {
+  href: string;
+  children: ComponentChildren;
+  class?: string;
+  /** This link is the page being shown (navigation menus). */
+  current?: boolean;
+}) {
   return (
     <a
       href={href}
-      class={c}
+      class={current ? "active" : c}
+      aria-current={current ? "page" : undefined}
       onClick={(e: MouseEvent) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
         e.preventDefault();
@@ -69,13 +130,23 @@ export function Async<P extends object>({
   ...props
 }: { load: () => Promise<{ default: (p: P) => JSX.Element }> } & P) {
   const [C, setC] = useState<((p: P) => JSX.Element) | null>(null);
+  const [failed, setFailed] = useState(false);
   useEffect(() => {
     let on = true;
-    load().then((m) => on && setC(() => m.default));
+    load()
+      .then((m) => on && setC(() => m.default))
+      .catch(() => on && setFailed(true));
     return () => {
       on = false;
     };
   }, [load]);
+  // typically the server was updated and the old page's files are gone
+  if (failed)
+    return (
+      <p>
+        This page could not be loaded. <button onClick={() => location.reload()}>Reload</button>
+      </p>
+    );
   return C ? <C {...(props as unknown as P)} /> : <p class="muted">Loading…</p>;
 }
 
@@ -88,14 +159,39 @@ export function Modal({
   onClose: () => void;
   children: ComponentChildren;
 }) {
-  useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+  const box = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  // Focus moves into the dialog, stays there (Tab wraps around) and returns to where it was.
+  // Before paint, so that a key pressed right after opening already lands inside.
+  useLayoutEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    const stops = () =>
+      [...box.current!.querySelectorAll<HTMLElement>("a[href],button,input,select,textarea")].filter(
+        (e) => !(e as HTMLButtonElement).disabled,
+      );
+    (stops()[0] ?? box.current!).focus();
+    const k = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close.current();
+      if (e.key !== "Tab") return;
+      const all = stops();
+      const at = document.activeElement as HTMLElement;
+      const edge = e.shiftKey ? all[0] : all[all.length - 1];
+      if (at === edge || !box.current!.contains(at)) {
+        e.preventDefault();
+        (e.shiftKey ? all[all.length - 1] : all[0])?.focus();
+      }
+    };
     addEventListener("keydown", k);
-    return () => removeEventListener("keydown", k);
-  }, [onClose]);
+    return () => {
+      removeEventListener("keydown", k);
+      before?.focus();
+    };
+  }, []);
+  // A click beside the dialog does not close it: it would throw away what was typed, or a key shown only once.
   return (
-    <div class="modal-bg" onClick={onClose}>
-      <div class="modal" role="dialog" aria-modal="true" aria-label={title} onClick={(e) => e.stopPropagation()}>
+    <div class="modal-bg">
+      <div class="modal" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} ref={box}>
         <h2>{title}</h2>
         {children}
       </div>
@@ -121,7 +217,7 @@ export function Pager({
         ‹ Prev
       </button>
       <span>
-        Page {page} / {pages} · {count} items
+        Page {page} / {pages} · {count} {count === 1 ? "item" : "items"}
       </span>
       <button disabled={page >= pages} onClick={() => onPage(page + 1)}>
         Next ›
@@ -130,4 +226,8 @@ export function Pager({
   );
 }
 
-export const fmtDate = (s: string | null | undefined) => (s ? new Date(s).toLocaleDateString() : "");
+/** A bare date ("2025-01-15") is that day everywhere; `new Date` would read it as UTC and show the day before in America. */
+export const fmtDate = (s: string | null | undefined) =>
+  s ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00` : s).toLocaleDateString() : "";
+export const fmtDateTime = (s: string | null | undefined) =>
+  s ? new Date(s).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "";

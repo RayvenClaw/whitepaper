@@ -4,10 +4,31 @@ import { can, correspondents, docTypes, loadEntities, storagePaths, tags } from 
 import { errMsg, Link, Modal, toast } from "../ui";
 
 const KINDS = [
-  { key: "tags", label: "Tags", list: tags, perm: "tag" },
-  { key: "correspondents", label: "Correspondents", list: correspondents, perm: "correspondent" },
-  { key: "document_types", label: "Document types", list: docTypes, perm: "documenttype" },
-  { key: "storage_paths", label: "Storage paths", list: storagePaths, perm: "storagepath" },
+  { key: "tags", label: "Tags", one: "tag", filter: "tag", list: tags, perm: "tag" },
+  {
+    key: "correspondents",
+    label: "Correspondents",
+    one: "correspondent",
+    filter: "correspondent",
+    list: correspondents,
+    perm: "correspondent",
+  },
+  {
+    key: "document_types",
+    label: "Document types",
+    one: "document type",
+    filter: "type",
+    list: docTypes,
+    perm: "documenttype",
+  },
+  {
+    key: "storage_paths",
+    label: "Storage paths",
+    one: "storage path",
+    filter: "storage",
+    list: storagePaths,
+    perm: "storagepath",
+  },
 ] as const;
 const ALGO = ["None", "Any word", "All words", "Exact", "Regular expression", "Fuzzy", "Auto"];
 
@@ -33,6 +54,7 @@ export default function Manage() {
     try {
       await api(`/api/${kind.key}/${e.id}/`, { method: "DELETE" });
       await loadEntities();
+      toast("Deleted");
     } catch (err) {
       toast(errMsg(err), true);
     }
@@ -42,6 +64,7 @@ export default function Manage() {
       {label}
       <input
         type="text"
+        required={k === "name" || k === "path"}
         value={String(edit?.[k] ?? "")}
         onInput={(e) => setEdit({ ...edit, [k]: (e.target as HTMLInputElement).value })}
       />
@@ -52,7 +75,15 @@ export default function Manage() {
       <h1>Manage</h1>
       <div class="tabs" role="tablist">
         {KINDS.map((k) => (
-          <button role="tab" aria-selected={k === kind} class={k === kind ? "on" : ""} onClick={() => setKind(k)}>
+          <button
+            role="tab"
+            aria-selected={k === kind}
+            class={k === kind ? "on" : ""}
+            onClick={() => {
+              setKind(k);
+              setFilter("");
+            }}
+          >
             {k.label}
           </button>
         ))}
@@ -69,62 +100,66 @@ export default function Manage() {
           <button
             class="primary"
             onClick={() =>
-              setEdit({ name: "", match: "", matching_algorithm: 1, is_insensitive: true, color: "#a6cee3" })
+              setEdit({
+                name: "",
+                match: "",
+                matching_algorithm: 1,
+                is_insensitive: true,
+                ...(kind.key === "tags" && { color: "#a6cee3" }),
+              })
             }
           >
             New
           </button>
         )}
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Matching</th>
-            <th>Documents</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((e) => (
-            <tr key={e.id}>
-              <td>
-                {e.color && <span class="dot" style={{ background: e.color }} />}
-                {e.name}
-                {e.is_inbox_tag && <small> (inbox)</small>}
-              </td>
-              <td>
-                {ALGO[e.matching_algorithm]}
-                {e.match ? `: ${e.match}` : ""}
-              </td>
-              <td>
-                <Link
-                  href={`/documents?${kind.key === "tags" ? "tag" : kind.key === "correspondents" ? "correspondent" : "type"}=${e.id}`}
-                >
-                  {e.document_count}
-                </Link>
-              </td>
-              <td class="right">
-                {can(`change_${kind.perm}`) && <button onClick={() => setEdit(e)}>Edit</button>}{" "}
-                {can(`delete_${kind.perm}`) && (
-                  <button class="danger" onClick={() => del(e)}>
-                    Delete
-                  </button>
-                )}
-              </td>
-            </tr>
-          ))}
-          {!rows.length && (
+      <div class="table">
+        <table>
+          <thead>
             <tr>
-              <td colspan={4} class="muted">
-                Nothing here.
-              </td>
+              <th>Name</th>
+              <th>Matching</th>
+              <th>Documents</th>
+              <th></th>
             </tr>
-          )}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((e) => (
+              <tr key={e.id}>
+                <td>
+                  {e.color && <span class="dot" style={{ background: e.color }} />}
+                  {e.name}
+                  {e.is_inbox_tag && <span class="badge">inbox</span>}
+                </td>
+                <td>
+                  {ALGO[e.matching_algorithm]}
+                  {e.match ? `: ${e.match}` : ""}
+                </td>
+                <td>
+                  <Link href={`/documents?${kind.filter}=${e.id}`}>{e.document_count}</Link>
+                </td>
+                <td class="right">
+                  {can(`change_${kind.perm}`) && <button onClick={() => setEdit(e)}>Edit</button>}{" "}
+                  {can(`delete_${kind.perm}`) && (
+                    <button class="danger" onClick={() => del(e)}>
+                      Delete
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {!rows.length && (
+              <tr>
+                <td colspan={4} class="muted">
+                  Nothing here.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
       {edit && (
-        <Modal title={edit.id ? "Edit" : "New"} onClose={() => setEdit(null)}>
+        <Modal title={`${edit.id ? "Edit" : "New"} ${kind.one}`} onClose={() => setEdit(null)}>
           <form
             onSubmit={(e) => {
               e.preventDefault();

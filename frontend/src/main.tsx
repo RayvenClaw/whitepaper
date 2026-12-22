@@ -1,10 +1,11 @@
-import { render } from "preact";
+import { type JSX, render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { ApiError, api, authed, login, logout } from "./api";
 import { match, navigate, path } from "./router";
+import { viewHref } from "./rules";
 import { can, loadEntities, type Me, me, savedViews } from "./session";
 import { adoptServerTheme, setTheme, type Theme, theme } from "./theme";
-import { Async, errMsg, Link, Toasts, toast } from "./ui";
+import { Async, errMsg, Link, Logo, Toasts, toast } from "./ui";
 import "./style.css";
 
 function Login() {
@@ -28,7 +29,9 @@ function Login() {
   return (
     <main class="login">
       <form onSubmit={onSubmit} aria-label="Sign in">
-        <h1>whitepaper</h1>
+        <h1>
+          <Logo />
+        </h1>
         <label>
           Username
           <input name="u" autocomplete="username" autofocus={!needCode} required readOnly={needCode} />
@@ -69,15 +72,11 @@ const nav: [string, string, string?][] = [
   ["/upload", "Upload", "add_document"],
   ["/manage", "Manage"],
   ["/trash", "Trash", "view_document"],
-  ["/tasks", "Tasks"],
+  ["/tasks", "Tasks", "view_paperlesstask"],
   ["/backup", "Backup", "@admin"],
   ["/settings", "Settings"],
-  ["/admin", "Admin", "view_user"],
+  ["/admin", "Users & groups", "view_user"],
 ];
-
-const routes: [string, () => JSX.Element][] = [];
-
-import type { JSX } from "preact";
 
 const A = <P extends object>(load: () => Promise<{ default: (p: P) => JSX.Element }>, props?: P) => (
   <Async load={load} {...(props as P)} />
@@ -94,7 +93,6 @@ const loaders = {
   settings: () => import("./views/Settings"),
   admin: () => import("./views/Admin"),
 };
-void routes;
 
 function View() {
   const p = path.value;
@@ -119,17 +117,21 @@ function Shell() {
     if (path.value === "/") navigate("/dashboard", true);
   }, []);
   const active = path.value.split("?")[0];
+  const page = nav.find(([href]) => active.startsWith(href))?.[1];
+  useEffect(() => {
+    document.title = page ? `${page} · whitepaper` : "whitepaper";
+  }, [active]);
   return (
     <div class="shell">
       <aside>
         <Link href="/dashboard" class="brand">
-          whitepaper
+          <Logo />
         </Link>
         <nav aria-label="Main">
           {nav
             .filter(([, , perm]) => !perm || (perm === "@admin" ? !!me.value?.user.is_superuser : can(perm)))
             .map(([href, label]) => (
-              <Link key={href} href={href} class={active.startsWith(href) ? "active" : ""}>
+              <Link key={href} href={href} current={active.startsWith(href)}>
                 {label}
               </Link>
             ))}
@@ -138,11 +140,7 @@ function Shell() {
           <nav aria-label="Saved views" class="views">
             <small>Saved views</small>
             {savedViews.value.map((v) => (
-              <Link
-                key={v.id}
-                href={`/documents?view=${v.id}`}
-                class={path.value === `/documents?view=${v.id}` ? "active" : ""}
-              >
+              <Link key={v.id} href={viewHref(v)} current={path.value === viewHref(v)}>
                 {v.name}
               </Link>
             ))}
@@ -175,8 +173,10 @@ function Shell() {
 }
 
 function App() {
+  const [failed, setFailed] = useState("");
   // who am I? (the session cookie is HttpOnly, so ask the server)
-  useEffect(() => {
+  const load = () => {
+    setFailed("");
     api<Me>("/api/ui_settings/")
       .then((m) => {
         me.value = m;
@@ -184,25 +184,45 @@ function App() {
         adoptServerTheme(m.settings);
         void loadEntities();
       })
-      .catch(() => {
-        authed.value = false;
+      .catch((e) => {
+        if (e instanceof ApiError && e.status === 401) authed.value = false;
+        else setFailed(errMsg(e));
       });
-  }, []);
+  };
+  useEffect(load, []);
   useEffect(() => {
-    if (authed.value && !me.value)
-      api<Me>("/api/ui_settings/")
-        .then((m) => {
-          me.value = m;
-          adoptServerTheme(m.settings);
-          void loadEntities();
-        })
-        .catch(() => {});
-    if (authed.value === false) me.value = null;
+    if (authed.value && !me.value) load();
+    if (authed.value === false) {
+      me.value = null;
+      document.title = "whitepaper";
+    }
   }, [authed.value]);
-  if (authed.value === null) return <p class="muted pad">Loading…</p>;
+  let page = <p class="muted pad">Loading…</p>;
+  if (authed.value === false) page = <Login />;
+  else if (me.value) page = <Shell />;
+  // e.g. the server is down, or the account may not read its own settings
+  else if (failed)
+    page = (
+      <main class="login">
+        <form onSubmit={(e) => e.preventDefault()}>
+          <h1>
+            <Logo />
+          </h1>
+          <p class="err" role="alert">
+            Could not load your account: {failed}
+          </p>
+          <button type="button" class="primary" onClick={load}>
+            Try again
+          </button>
+          <button type="button" onClick={() => void logout()}>
+            Sign out
+          </button>
+        </form>
+      </main>
+    );
   return (
     <>
-      {!authed.value ? <Login /> : me.value ? <Shell /> : <p class="muted pad">Loading…</p>}
+      {page}
       <Toasts />
     </>
   );

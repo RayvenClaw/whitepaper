@@ -1,8 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
-import { api } from "../api";
+import { api, saveBlob } from "../api";
 import { me } from "../session";
 import { setTheme, type Theme, theme } from "../theme";
-import { errMsg, fmtDate, toast } from "../ui";
+import { attempt, copyText, errMsg, fmtDateTime, toast } from "../ui";
 
 interface Profile {
   email: string;
@@ -183,16 +183,11 @@ function EnableTotp({ onDone }: { onDone: () => void }) {
           ))}
         </ul>
         <div class="row">
-          <button onClick={() => navigator.clipboard?.writeText(codes.join("\n")).then(() => toast("Copied"))}>
-            Copy
-          </button>
+          <button onClick={() => copyText(codes.join("\n"))}>Copy</button>
           <button
-            onClick={() => {
-              const a = document.createElement("a");
-              a.href = URL.createObjectURL(new Blob([`${codes.join("\n")}\n`], { type: "text/plain" }));
-              a.download = "whitepaper-recovery-codes.txt";
-              a.click();
-            }}
+            onClick={() =>
+              saveBlob(new Blob([`${codes.join("\n")}\n`], { type: "text/plain" }), "whitepaper-recovery-codes.txt")
+            }
           >
             Download
           </button>
@@ -303,15 +298,17 @@ function Sessions() {
   useEffect(() => {
     void load();
   }, []);
-  const revoke = async (id: string) => {
-    await api(`/api/profile/sessions/${id}/`, { method: "DELETE" });
-    void load();
-  };
-  const others = async () => {
-    await api("/api/profile/sessions/", { method: "DELETE" });
-    toast("Signed out everywhere else");
-    void load();
-  };
+  const revoke = (id: string) =>
+    attempt(async () => {
+      await api(`/api/profile/sessions/${id}/`, { method: "DELETE" });
+      void load();
+    });
+  const others = () =>
+    attempt(async () => {
+      await api("/api/profile/sessions/", { method: "DELETE" });
+      toast("Signed out everywhere else");
+      void load();
+    });
   const label = (ua: string) =>
     (/Firefox/.test(ua)
       ? "Firefox"
@@ -335,7 +332,7 @@ function Sessions() {
               {s.current && <span class="badge ok">this browser</span>}
               <br />
               <small class="muted">
-                {s.ip && `${s.ip} · `}last active {fmtDate(s.last_used)}
+                {s.ip && `${s.ip} · `}last active {fmtDateTime(s.last_used)}
               </small>
             </span>
             {!s.current && <button onClick={() => revoke(s.id)}>Sign out</button>}
@@ -370,10 +367,9 @@ function AppearanceTab() {
 
 function ApiTab() {
   const [tok, setTok] = useState("");
-  const gen = async () => {
-    if (confirm("This invalidates your existing API tokens (e.g. in phone apps). Continue?"))
-      setTok(await api<string>("/api/profile/generate_auth_token/", { method: "POST" }));
-  };
+  const gen = () =>
+    confirm("This invalidates your existing API tokens (e.g. in phone apps). Continue?") &&
+    attempt(async () => setTok(await api<string>("/api/profile/generate_auth_token/", { method: "POST" })));
   return (
     <div class="narrow">
       <h2>API token</h2>
@@ -383,8 +379,9 @@ function ApiTab() {
       </p>
       <button onClick={gen}>Generate new token</button>
       {tok && (
-        <p>
+        <p class="row">
           <input readOnly value={tok} aria-label="API token" onFocus={(e) => (e.target as HTMLInputElement).select()} />
+          <button onClick={() => copyText(tok)}>Copy</button>
         </p>
       )}
     </div>

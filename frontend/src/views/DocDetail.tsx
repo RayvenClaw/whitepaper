@@ -2,7 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api, blobUrl, type Doc, download } from "../api";
 import { navigate } from "../router";
 import { can, correspondents, customFields, docTypes, loadEntities, storagePaths, tags } from "../session";
-import { errMsg, fmtDate, toast } from "../ui";
+import { attempt, errMsg, fmtDate, toast } from "../ui";
 
 export default function DocDetail({ id }: { id: number }) {
   const [doc, setDoc] = useState<Doc>();
@@ -11,11 +11,14 @@ export default function DocDetail({ id }: { id: number }) {
   const [mime, setMime] = useState("application/pdf");
   const [note, setNote] = useState("");
   const [shareUrl, setShareUrl] = useState("");
+  const [failed, setFailed] = useState("");
+  const [noPreview, setNoPreview] = useState(false);
 
   const load = () =>
     api<Doc>(`/api/documents/${id}/`)
       .then((d) => {
         setDoc(d);
+        document.title = `${d.title} · whitepaper`;
         setForm({
           title: d.title,
           created: d.created_date,
@@ -27,21 +30,34 @@ export default function DocDetail({ id }: { id: number }) {
           custom_fields: d.custom_fields,
         });
       })
-      .catch((e) => toast(errMsg(e), true));
+      .catch((e) => setFailed(errMsg(e)));
   useEffect(() => {
+    setDoc(undefined);
+    setSrc(undefined);
+    setShareUrl("");
+    setNote("");
+    setFailed("");
+    setNoPreview(false);
     void load();
   }, [id]);
   useEffect(() => {
     if (!doc) return;
     blobUrl(`/api/documents/${id}/preview/`)
       .then(setSrc)
-      .catch(() => {});
+      .catch(() => setNoPreview(true));
     setMime(doc.archived_file_name || !doc.mime_type.startsWith("image/") ? "application/pdf" : doc.mime_type);
   }, [doc?.id]);
 
+  if (failed)
+    return (
+      <>
+        <h1>Document #{id}</h1>
+        <p class="err">{failed}</p>
+      </>
+    );
   if (!doc) return <p class="muted">Loading…</p>;
   const edit = doc.user_can_change && can("change_document");
-  const set = <K extends keyof Doc>(k: K, v: Doc[K] | null) => setForm({ ...form, [k]: v });
+  const set = <K extends keyof Doc>(k: K, v: Doc[K] | null) => setForm((cur) => ({ ...cur, [k]: v }));
   const num = (v: string) => (v === "" ? null : Number(v));
   const save = async () => {
     try {
@@ -70,10 +86,13 @@ export default function DocDetail({ id }: { id: number }) {
       toast(errMsg(e), true);
     }
   };
-  const delNote = async (nid: number) => {
-    const notes = await api<Doc["notes"]>(`/api/documents/${id}/notes/?id=${nid}`, { method: "DELETE" });
-    setDoc({ ...doc, notes });
-  };
+  const delNote = (nid: number) =>
+    confirm("Delete this note?") &&
+    attempt(async () => {
+      const notes = await api<Doc["notes"]>(`/api/documents/${id}/notes/?id=${nid}`, { method: "DELETE" });
+      setDoc({ ...doc, notes });
+    });
+  const original = doc.original_file_name ?? doc.title;
   const share = async () => {
     try {
       const s = await api<{ slug: string }>("/api/share_links/", {
@@ -91,7 +110,7 @@ export default function DocDetail({ id }: { id: number }) {
     try {
       const e = await api<{ id: number }>(`/api/${kind}/`, { method: "POST", json: { name } });
       await loadEntities();
-      if (kind === "tags") set("tags", [...(form.tags ?? []), e.id]);
+      if (kind === "tags") setForm((cur) => ({ ...cur, tags: [...(cur.tags ?? []), e.id] }));
       else if (kind === "correspondents") set("correspondent", e.id);
       else set("document_type", e.id);
     } catch (e) {
@@ -197,7 +216,12 @@ export default function DocDetail({ id }: { id: number }) {
           ))}
         </select>
         {add && edit && (
-          <button type="button" title={`New ${label.toLowerCase()}`} onClick={add}>
+          <button
+            type="button"
+            title={`New ${label.toLowerCase()}`}
+            aria-label={`New ${label.toLowerCase()}`}
+            onClick={add}
+          >
             +
           </button>
         )}
@@ -215,7 +239,7 @@ export default function DocDetail({ id }: { id: number }) {
             <iframe src={src} title={doc.title} />
           )
         ) : (
-          <p class="muted">Loading preview…</p>
+          <p class="muted">{noPreview ? "No preview available." : "Loading preview…"}</p>
         )}
       </section>
       <section class="meta">
@@ -271,9 +295,11 @@ export default function DocDetail({ id }: { id: number }) {
           <fieldset>
             <legend>
               Tags{" "}
-              <button type="button" title="New tag" disabled={!edit} onClick={() => newEntity("tags")}>
-                +
-              </button>
+              {edit && (
+                <button type="button" title="New tag" aria-label="New tag" onClick={() => newEntity("tags")}>
+                  +
+                </button>
+              )}
             </legend>
             <div class="chips">
               {tags.value.map((t) => {
@@ -285,7 +311,7 @@ export default function DocDetail({ id }: { id: number }) {
                     class={`chip${on ? " on" : ""}`}
                     aria-pressed={!!on}
                     disabled={!edit}
-                    style={on ? { background: t.color, color: t.text_color } : {}}
+                    style={{ "--chip-bg": t.color, "--chip-fg": t.text_color }}
                     onClick={() =>
                       set("tags", on ? form.tags!.filter((x) => x !== t.id) : [...(form.tags ?? []), t.id])
                     }
@@ -330,7 +356,7 @@ export default function DocDetail({ id }: { id: number }) {
                     (e.target as HTMLSelectElement).value = "";
                   }}
                 >
-                  <option value="">+ add field…</option>
+                  <option value="">Add field…</option>
                   {customFields.value
                     .filter((f) => !cfs.some((c) => c.field === f.id))
                     .map((f) => (
@@ -351,26 +377,28 @@ export default function DocDetail({ id }: { id: number }) {
             </div>
           )}
         </form>
-        <div class="row actions">
+        <div class="row">
           <button
             onClick={() =>
-              download(`/api/documents/${id}/download/`, `${doc.original_file_name?.replace(/\.[^.]+$/, "")}.pdf`)
+              attempt(() =>
+                download(
+                  `/api/documents/${id}/download/`,
+                  doc.archived_file_name ? `${original.replace(/\.[^.]+$/, "")}.pdf` : original,
+                ),
+              )
             }
           >
             Download
           </button>
-          <button
-            onClick={() =>
-              download(`/api/documents/${id}/download/?original=true`, doc.original_file_name ?? "document")
-            }
-          >
-            Original
+          <button onClick={() => attempt(() => download(`/api/documents/${id}/download/?original=true`, original))}>
+            Download original
           </button>
           {can("add_sharelink") && <button onClick={share}>Share link</button>}
         </div>
         {shareUrl && (
           <p>
             <input
+              class="share"
               readOnly
               value={shareUrl}
               onFocus={(e) => (e.target as HTMLInputElement).select()}
@@ -394,7 +422,8 @@ export default function DocDetail({ id }: { id: number }) {
             <div class="note" key={n.id}>
               <p>{n.note}</p>
               <small>
-                {n.user?.username} · {fmtDate(n.created)}
+                {n.user && `${n.user.username} · `}
+                {fmtDate(n.created)}
               </small>
               {edit && (
                 <button onClick={() => delNote(n.id)} aria-label="Delete note">
@@ -409,6 +438,7 @@ export default function DocDetail({ id }: { id: number }) {
                 value={note}
                 onInput={(e) => setNote((e.target as HTMLTextAreaElement).value)}
                 placeholder="Add a note"
+                aria-label="New note"
               />
               <button onClick={addNote}>Add</button>
             </div>

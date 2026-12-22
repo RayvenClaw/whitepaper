@@ -1,6 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Page, type User } from "../api";
-import { errMsg, Modal, toast } from "../ui";
+import { can } from "../session";
+import { attempt, errMsg, Modal, toast } from "../ui";
 
 interface Group {
   id: number;
@@ -62,18 +63,18 @@ export default function Admin() {
       toast(errMsg(e), true);
     }
   };
-  const resetMfa = async (u: User) => {
-    if (confirm(`Turn off two-factor authentication for ${u.username}? They can set it up again after signing in.`)) {
+  const resetMfa = (u: User) =>
+    confirm(`Turn off two-factor authentication for ${u.username}? They can set it up again after signing in.`) &&
+    attempt(async () => {
       await api(`/api/users/${u.id}/deactivate_totp/`, { method: "POST" });
       load();
-    }
-  };
-  const del = async (u: User) => {
-    if (confirm(`Delete user ${u.username}?`)) {
+    });
+  const del = (u: User) =>
+    confirm(`Delete user ${u.username}?`) &&
+    attempt(async () => {
       await api(`/api/users/${u.id}/`, { method: "DELETE" });
       load();
-    }
-  };
+    });
   const addGroup = async () => {
     const name = prompt("Group name");
     if (name) {
@@ -89,46 +90,52 @@ export default function Admin() {
     <>
       <h1>Users &amp; groups</h1>
       <div class="row">
-        <button
-          class="primary"
-          onClick={() => setEdit({ username: "", password: "", is_active: true, preset: "standard" })}
-        >
-          New user
-        </button>
-        <button onClick={addGroup}>New group</button>
+        {can("add_user") && (
+          <button
+            class="primary"
+            onClick={() => setEdit({ username: "", password: "", is_active: true, preset: "standard" })}
+          >
+            New user
+          </button>
+        )}
+        {can("add_group") && <button onClick={addGroup}>New group</button>}
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>User</th>
-            <th>Name</th>
-            <th>Role</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {users.map((u) => (
-            <tr key={u.id}>
-              <td>{u.username}</td>
-              <td>
-                {u.first_name} {u.last_name}
-              </td>
-              <td>
-                {u.is_superuser ? "Superuser" : u.is_staff ? "Staff" : "User"}
-                {!u.is_active && " (disabled)"}
-                {u.is_mfa_enabled && <span class="badge ok">2FA</span>}
-              </td>
-              <td class="right">
-                <button onClick={() => setEdit({ ...u, password: "" })}>Edit</button>{" "}
-                {u.is_mfa_enabled && <button onClick={() => resetMfa(u)}>Reset 2FA</button>}{" "}
-                <button class="danger" onClick={() => del(u)}>
-                  Delete
-                </button>
-              </td>
+      <div class="table">
+        <table>
+          <thead>
+            <tr>
+              <th>User</th>
+              <th>Name</th>
+              <th>Role</th>
+              <th></th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {users.map((u) => (
+              <tr key={u.id}>
+                <td>{u.username}</td>
+                <td>
+                  {u.first_name} {u.last_name}
+                </td>
+                <td>
+                  {u.is_superuser ? "Superuser" : u.is_staff ? "Staff" : "User"}
+                  {!u.is_active && <span class="badge">disabled</span>}
+                  {u.is_mfa_enabled && <span class="badge ok">2FA</span>}
+                </td>
+                <td class="right">
+                  {can("change_user") && <button onClick={() => setEdit({ ...u, password: "" })}>Edit</button>}{" "}
+                  {u.is_mfa_enabled && can("change_user") && <button onClick={() => resetMfa(u)}>Reset 2FA</button>}{" "}
+                  {can("delete_user") && (
+                    <button class="danger" onClick={() => del(u)}>
+                      Delete
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
       <h2>Groups</h2>
       <ul>
         {groups.map((g) => (
@@ -170,7 +177,9 @@ export default function Admin() {
                   onChange={(e) => setEdit({ ...edit, preset: (e.target as HTMLSelectElement).value })}
                 >
                   {Object.entries(PRESETS).map(([k, v]) => (
-                    <option value={k}>{v.label}</option>
+                    <option key={k} value={k}>
+                      {v.label}
+                    </option>
                   ))}
                 </select>
               </label>

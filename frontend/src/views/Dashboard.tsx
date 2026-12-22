@@ -34,8 +34,10 @@ export default function Dashboard() {
     <li key={d.id}>
       <Link href={`/documents/${d.id}`}>
         <Thumb id={d.id} title={d.title} />
-        <span>{d.title}</span>
-        <small>{fmtDate(d.added)}</small>
+        <span>
+          {d.title}
+          <small>{fmtDate(d.added)}</small>
+        </span>
       </Link>
     </li>
   );
@@ -64,10 +66,10 @@ export default function Dashboard() {
           </div>
           <div>
             <b>{stats.document_type_count}</b>
-            <span>Types</span>
+            <span>Document types</span>
           </div>
           <div>
-            <b>{(stats.character_count / 1000).toFixed(0)}k</b>
+            <b>{stats.character_count.toLocaleString("en", { notation: "compact" })}</b>
             <span>Characters</span>
           </div>
         </div>
@@ -85,7 +87,13 @@ export default function Dashboard() {
             recent.map(row)
           ) : (
             <li class="muted">
-              No documents yet. <Link href="/upload">Upload one</Link>.
+              No documents yet.
+              {can("add_document") && (
+                <>
+                  {" "}
+                  <Link href="/upload">Upload one</Link>.
+                </>
+              )}
             </li>
           )}
         </ul>
