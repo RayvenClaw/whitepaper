@@ -1,0 +1,246 @@
+//! The connection to Android. The Java side (`android/java`) is one method for requests and one for events.
+use crate::{
+    ctl::{self, Ctl},
+    phone::{Event, Incoming, Phone},
+};
+use anyhow::{Result, anyhow, bail};
+use jni::{
+    Env, EnvUnowned, JavaVM,
+    errors::LogErrorAndDefault,
+    jni_sig, jni_str,
+    objects::{JClass, JString, JValue},
+    refs::Global,
+    sys::jboolean,
+};
+use serde_json::Value;
+use std::{
+    fs::File,
+    os::fd::FromRawFd,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
+use whitepaper_mobile_core::{Engine, backup::Folder, sync::Connection};
+
+/// Threads made by Rust do not find the app's classes by name, so the class is kept from the first call.
+struct Bridge {
+    vm: JavaVM,
+    class: Global<JClass<'static>>,
+    engine: Arc<Engine>,
+}
+static BRIDGE: OnceLock<Bridge> = OnceLock::new();
+
+fn call(op: &str, args: [&str; 3]) -> Result<String> {
+    let b = BRIDGE.get().ok_or_else(|| anyhow!("not started"))?;
+    let r = b.vm.attach_current_thread(|env: &mut Env| -> jni::errors::Result<String> {
+        env.with_local_frame(8, |env| {
+            let s = [op, args[0], args[1], args[2]].map(|a| JString::from_str(env, a));
+            let [op, a, c, d] = s;
+            let (op, a, c, d) = (op?, a?, c?, d?);
+            let out = env
+                .call_static_method(
+                    &b.class,
+                    jni_str!("call"),
+                    jni_sig!("(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"),
+                    &[JValue::Object(&op), JValue::Object(&a), JValue::Object(&c), JValue::Object(&d)],
+                )?
+                .l()?;
+            env.cast_local::<JString>(out)?.try_to_string(env)
+        })
+    })?;
+    match r.strip_prefix('!') {
+        Some(e) => bail!("{e}"),
+        None => Ok(r),
+    }
+}
+
+fn open(op: &str, a: &str, mode: &str) -> Result<File> {
+    let fd: i32 = call(op, [a, mode, ""])?.parse()?;
+    // SAFETY: Java detached this descriptor for us; nobody else owns or closes it.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+pub struct Android;
+
+struct Tree;
+impl Folder for Tree {
+    fn list(&self) -> Result<Vec<String>> {
+        Ok(serde_json::from_str(&call("folder-list", [""; 3])?)?)
+    }
+    fn create(&self, name: &str) -> Result<File> {
+        open("folder-create", name, "")
+    }
+    fn open(&self, name: &str) -> Result<File> {
+        open("folder-open", name, "")
+    }
+    fn delete(&self, name: &str) -> Result<()> {
+        call("folder-delete", [name, "", ""]).map(|_| ())
+    }
+}
+
+impl Phone for Android {
+    fn network(&self) -> Option<Connection> {
+        match call("network", [""; 3]).ok()?.as_str() {
+            "" => None,
+            n => Some(Connection { free: n == "free" }),
+        }
+    }
+    fn dark(&self) -> bool {
+        call("dark", [""; 3]).is_ok_and(|v| v == "1")
+    }
+    fn take_photo(&self, to: &Path) -> Result<()> {
+        call("photo", [&to.to_string_lossy(), "", ""]).map(|_| ())
+    }
+    fn pick_files(&self, pictures: bool) -> Result<()> {
+        call(if pictures { "pictures" } else { "files" }, [""; 3]).map(|_| ())
+    }
+    fn pick_backup_target(&self, name: &str) -> Result<()> {
+        call("backup-to", [name, "", ""]).map(|_| ())
+    }
+    fn pick_backup(&self) -> Result<()> {
+        call("restore-from", [""; 3]).map(|_| ())
+    }
+    fn pick_folder(&self) -> Result<()> {
+        call("folder", [""; 3]).map(|_| ())
+    }
+    fn open_chosen(&self, handle: &str, write: bool) -> Result<File> {
+        open("open", handle, if write { "wt" } else { "r" })
+    }
+    fn delete_chosen(&self, handle: &str) {
+        let _ = call("delete", [handle, "", ""]);
+    }
+    fn folder(&self) -> Option<Box<dyn Folder>> {
+        call("folder-set", [""; 3])
+            .is_ok_and(|v| v == "1")
+            .then(|| Box::new(Tree) as Box<dyn Folder>)
+    }
+    fn hand_over(&self, file: &Path, _name: &str, mime: &str, share: bool) -> Result<()> {
+        call(
+            "hand-over",
+            [
+                &file.to_string_lossy(),
+                mime,
+                if share { "share" } else { "view" },
+            ],
+        )
+        .map(|_| ())
+    }
+    fn schedule(&self, waiting: bool, backups: bool) {
+        let f = |b: bool| if b { "1" } else { "" };
+        if let Err(e) = call("schedule", [f(waiting), f(backups), ""]) {
+            log::error!("scheduling: {e:#}");
+        }
+    }
+    fn leave(&self) {
+        let _ = call("leave", [""; 3]);
+    }
+}
+
+// ---- called by Java ----
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_start<'a>(
+    mut env: EnvUnowned<'a>,
+    class: JClass<'a>,
+    dir: JString<'a>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_tag("whitepaper")
+                .with_max_level(log::LevelFilter::Info),
+        );
+        std::panic::set_hook(Box::new(|p| log::error!("{p}")));
+        let dir = PathBuf::from(dir.try_to_string(env)?);
+        let bridge = Bridge {
+            vm: env.get_java_vm()?,
+            class: env.new_global_ref(class)?,
+            engine: crate::engine(&dir),
+        };
+        let _ = BRIDGE.set(bridge);
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+fn incoming(data: &str) -> Vec<Incoming> {
+    let v: Vec<Value> = serde_json::from_str(data).unwrap_or_default();
+    v.iter()
+        .map(|f| {
+            let s = |k: &str| f[k].as_str().unwrap_or_default().to_string();
+            Incoming {
+                path: s("path").into(),
+                name: s("name"),
+                mime: s("mime"),
+            }
+        })
+        .collect()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_event<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    kind: JString<'a>,
+    data: JString<'a>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let (kind, data) = (kind.try_to_string(env)?, data.try_to_string(env)?);
+        ctl::event(match kind.as_str() {
+            "photo" => Event::Photo,
+            "files" => Event::Files(incoming(&data)),
+            "pictures" => Event::Pictures(incoming(&data)),
+            "backup-to" => Event::BackupTo(data),
+            "restore-from" => Event::RestoreFrom(data),
+            "folder" => Event::Folder(data),
+            "network" => Event::Network,
+            "resumed" => Event::Resumed,
+            "back" => Event::Back,
+            "dark" => Event::Dark,
+            _ => Event::Problem(data),
+        });
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_run<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+) -> jboolean {
+    env.with_env(|_| -> jni::errors::Result<jboolean> {
+        Ok(BRIDGE
+            .get()
+            .is_some_and(|b| ctl::background(&b.engine, &Android)))
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_stop<'a>(
+    _: EnvUnowned<'a>,
+    _: JClass<'a>,
+) {
+    if let Some(b) = BRIDGE.get() {
+        b.engine.stop();
+    }
+}
+
+#[unsafe(no_mangle)]
+fn android_main(app: slint::android::AndroidApp) {
+    let run = || -> Result<()> {
+        slint::android::init(app)?;
+        let b = BRIDGE
+            .get()
+            .ok_or_else(|| anyhow!("the Java side did not start"))?;
+        let c = Ctl::start(b.engine.clone(), Arc::new(Android))?;
+        slint::ComponentHandle::run(&c.app)?;
+        Ok(())
+    };
+    if let Err(e) = run() {
+        log::error!("{e:#}");
+    }
+    // Android may recreate the activity in the same process (e.g. for a new wallpaper's colours):
+    // then this runs again on another thread, so nothing of this window may stay behind.
+    ctl::closed();
+}

@@ -1,0 +1,186 @@
+use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub fn hex(b: impl AsRef<[u8]>) -> String {
+    data_encoding::HEXLOWER.encode(b.as_ref())
+}
+
+/// Now, as RFC 3339 in UTC with whole seconds.
+pub fn now() -> String {
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+pub fn unix_now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+/// `2026-12-22 14:05` in the phone's time zone, for showing. Unreadable input is returned as it is.
+pub fn local_time(ts: &str) -> String {
+    match ts.parse::<jiff::Timestamp>() {
+        Ok(t) => t
+            .to_zoned(jiff::tz::TimeZone::system())
+            .strftime("%Y-%m-%d %H:%M")
+            .to_string(),
+        Err(_) => ts.to_string(),
+    }
+}
+
+pub fn valid_date(s: &str) -> bool {
+    s.len() == 10 && s.parse::<jiff::civil::Date>().is_ok()
+}
+
+pub fn today() -> String {
+    jiff::Zoned::now().date().to_string()
+}
+
+/// A name no other call in this or an earlier run of the app has returned.
+pub fn unique() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{:x}-{:x}-{:x}",
+        jiff::Timestamp::now().as_nanosecond(),
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A file name without path separators, control characters and the like; never empty.
+pub fn safe_name(name: &str, fallback: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let s = s.trim().trim_matches('.').trim();
+    if s.is_empty() {
+        return fallback.to_string();
+    }
+    // keep the extension when shortening
+    let n = s.chars().count();
+    if n <= 120 {
+        return s.to_string();
+    }
+    match s.rsplit_once('.') {
+        Some((stem, ext)) if ext.chars().count() <= 8 => {
+            let keep = 119 - ext.chars().count();
+            format!("{}.{ext}", stem.chars().take(keep).collect::<String>())
+        }
+        _ => s.chars().take(120).collect(),
+    }
+}
+
+pub fn human_size(n: u64) -> String {
+    let mut v = n as f64;
+    for unit in ["B", "KB", "MB", "GB"] {
+        if v < 1000.0 {
+            return if unit == "B" || v >= 100.0 {
+                format!("{v:.0} {unit}")
+            } else {
+                format!("{v:.1} {unit}")
+            };
+        }
+        v /= 1000.0;
+    }
+    format!("{v:.1} TB")
+}
+
+pub fn free_space(dir: &Path) -> Result<u64> {
+    let s = rustix::fs::statvfs(dir)?;
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
+}
+
+pub fn sha256_file(p: &Path) -> Result<String> {
+    let mut f = File::open(p).with_context(|| format!("opening {}", p.display()))?;
+    let mut h = Sha256::new();
+    copy_with(&mut f, |b| {
+        h.update(b);
+        Ok(())
+    })?;
+    Ok(hex(h.finalize()))
+}
+
+/// Read to the end in chunks.
+pub fn copy_with(r: &mut dyn Read, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<u64> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut n = 0u64;
+    loop {
+        let k = match r.read(&mut buf) {
+            Ok(0) => return Ok(n),
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        each(&buf[..k])?;
+        n += k as u64;
+    }
+}
+
+/// Make the renames inside `dir` survive a power cut.
+pub fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+/// Copy `r` into `dest` so that `dest` is either complete or absent; returns size and SHA-256.
+pub fn store_file(r: &mut dyn Read, dest: &Path) -> Result<(u64, String)> {
+    let dir = dest.parent().context("no parent directory")?;
+    std::fs::create_dir_all(dir)?;
+    let tmp: PathBuf = dir.join(format!("{}.part", unique()));
+    let mut run = || -> Result<(u64, String)> {
+        let mut f = File::create(&tmp)?;
+        let mut h = Sha256::new();
+        let n = copy_with(r, |b| {
+            h.update(b);
+            f.write_all(b)?;
+            Ok(())
+        })?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, dest)?;
+        sync_dir(dir);
+        Ok((n, hex(h.finalize())))
+    };
+    let res = run();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_safe_and_keep_their_extension() {
+        assert_eq!(safe_name("../../etc/passwd", "x"), "-..-etc-passwd");
+        assert_eq!(safe_name(" . ", "Scan"), "Scan");
+        assert_eq!(safe_name("Rechnung März.pdf", "x"), "Rechnung März.pdf");
+        let long = safe_name(&format!("{}.pdf", "ä".repeat(300)), "x");
+        assert_eq!(long.chars().count(), 120);
+        assert!(long.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn dates_and_sizes() {
+        assert!(valid_date("2024-02-29"));
+        assert!(!valid_date("2023-02-29"));
+        assert!(!valid_date("2024-2-9"));
+        assert_eq!(human_size(999), "999 B");
+        assert_eq!(human_size(1_540_000), "1.5 MB");
+        assert_ne!(unique(), unique());
+    }
+}

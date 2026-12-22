@@ -1,0 +1,45 @@
+# `cargo deny check` (supply chain): advisories, licences, sources.
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # All of these are "unmaintained" notices without a known vulnerability, on crates we do not choose ourselves.
+    { id = "RUSTSEC-2026-0543", reason = "chrono, only through slint" },
+    { id = "RUSTSEC-2026-0441", reason = "pin-utils, only through slint's compiler; not in the app" },
+    { id = "RUSTSEC-2026-0374", reason = "basic-toml, only through age, at build time; as for the server" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser, only in tests that draw text (imageproc)" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    # Slint, used under its royalty-free licence: the app shows the "Made with Slint" badge under About.
+    "LicenseRef-Slint-Royalty-free-2.0",
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+
+[licenses.private]
+# the app itself (publish = false): only dependencies are checked.
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

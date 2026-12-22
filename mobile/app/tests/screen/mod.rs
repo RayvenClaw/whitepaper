@@ -1,0 +1,434 @@
+//! Runs the app's real screens without a display: finds controls by their accessible label, taps
+//! them with pointer events, and stores pictures of what is drawn.
+use i_slint_backend_testing::{ElementHandle, ElementQuery};
+use i_slint_core::{input::TouchPhase, lengths::logical_point_from_api, platform::InternalEvent};
+use slint::{
+    ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel,
+    platform::{
+        EventLoopProxy, Platform, WindowAdapter, WindowEvent,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    },
+};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use whitepaper_app::{
+    ctl::{self, Ctl},
+    phone::{Event, Incoming, Phone},
+};
+use whitepaper_mobile_core::{Engine, backup::Folder, sync::Connection, util};
+
+type Queue = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
+
+struct Proxy(Queue);
+impl EventLoopProxy for Proxy {
+    fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> {
+        Ok(())
+    }
+    fn invoke_from_event_loop(
+        &self,
+        f: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), slint::EventLoopError> {
+        self.0.lock().unwrap().push(f);
+        Ok(())
+    }
+}
+struct Headless {
+    window: RefCell<Option<Rc<MinimalSoftwareWindow>>>,
+    queue: Queue,
+    start: Instant,
+}
+thread_local!(static WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) });
+impl Platform for Headless {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+        let w = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        *self.window.borrow_mut() = Some(w.clone());
+        WINDOW.set(Some(w.clone()));
+        Ok(w)
+    }
+    fn duration_since_start(&self) -> Duration {
+        self.start.elapsed()
+    }
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(Proxy(self.queue.clone())))
+    }
+}
+
+/// Once per process.
+pub fn init() -> Queue {
+    let queue = Queue::default();
+    slint::platform::set_platform(Box::new(Headless {
+        window: Default::default(),
+        queue: queue.clone(),
+        start: Instant::now(),
+    }))
+    .unwrap();
+    queue
+}
+
+pub struct FakePhone {
+    pub dir: PathBuf,
+    pub net: Mutex<Option<Connection>>,
+    pub photo: Mutex<Option<Vec<u8>>>,
+    pub files: Mutex<Vec<(String, Vec<u8>)>>,
+    pub scheduled: Mutex<(bool, bool)>,
+    pub handed_over: Mutex<Option<(PathBuf, String, bool)>>,
+    pub left: Mutex<usize>,
+}
+struct Dir(PathBuf);
+impl Folder for Dir {
+    fn list(&self) -> anyhow::Result<Vec<String>> {
+        Ok(std::fs::read_dir(&self.0)?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect())
+    }
+    fn create(&self, n: &str) -> anyhow::Result<std::fs::File> {
+        Ok(std::fs::File::create(self.0.join(n))?)
+    }
+    fn open(&self, n: &str) -> anyhow::Result<std::fs::File> {
+        Ok(std::fs::File::open(self.0.join(n))?)
+    }
+    fn delete(&self, n: &str) -> anyhow::Result<()> {
+        Ok(std::fs::remove_file(self.0.join(n))?)
+    }
+}
+impl Phone for FakePhone {
+    fn network(&self) -> Option<Connection> {
+        *self.net.lock().unwrap()
+    }
+    fn dark(&self) -> bool {
+        false
+    }
+    fn take_photo(&self, to: &Path) -> anyhow::Result<()> {
+        if let Some(p) = self.photo.lock().unwrap().as_ref() {
+            std::fs::write(to, p)?;
+        }
+        ctl::event(Event::Photo);
+        Ok(())
+    }
+    fn pick_files(&self, pictures: bool) -> anyhow::Result<()> {
+        let dir = self.dir.join("incoming");
+        std::fs::create_dir_all(&dir)?;
+        let l = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, b)| {
+                let path = dir.join(util::unique());
+                std::fs::write(&path, b).unwrap();
+                Incoming {
+                    path,
+                    name: name.clone(),
+                    mime: "application/octet-stream".into(),
+                }
+            })
+            .collect();
+        ctl::event(if pictures {
+            Event::Pictures(l)
+        } else {
+            Event::Files(l)
+        });
+        Ok(())
+    }
+    fn pick_backup_target(&self, name: &str) -> anyhow::Result<()> {
+        ctl::event(Event::BackupTo(
+            self.dir.parent().unwrap().join(name).display().to_string(),
+        ));
+        Ok(())
+    }
+    fn pick_backup(&self) -> anyhow::Result<()> {
+        let d = self.dir.parent().unwrap();
+        let mut l: Vec<PathBuf> = std::fs::read_dir(d)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.display().to_string().contains(".tar.zst"))
+            .collect();
+        l.sort();
+        ctl::event(Event::RestoreFrom(l.pop().unwrap().display().to_string()));
+        Ok(())
+    }
+    fn pick_folder(&self) -> anyhow::Result<()> {
+        ctl::event(Event::Folder("Documents/Backups".into()));
+        Ok(())
+    }
+    fn open_chosen(&self, h: &str, write: bool) -> anyhow::Result<std::fs::File> {
+        Ok(if write {
+            std::fs::File::create(h)?
+        } else {
+            std::fs::File::open(h)?
+        })
+    }
+    fn delete_chosen(&self, h: &str) {
+        let _ = std::fs::remove_file(h);
+    }
+    fn folder(&self) -> Option<Box<dyn Folder>> {
+        Some(Box::new(Dir(self.dir.parent().unwrap().join("auto"))))
+    }
+    fn hand_over(&self, f: &Path, name: &str, _mime: &str, share: bool) -> anyhow::Result<()> {
+        *self.handed_over.lock().unwrap() = Some((f.to_path_buf(), name.into(), share));
+        Ok(())
+    }
+    fn schedule(&self, waiting: bool, backups: bool) {
+        *self.scheduled.lock().unwrap() = (waiting, backups);
+    }
+    fn leave(&self) {
+        *self.left.lock().unwrap() += 1;
+    }
+}
+
+pub struct Screen {
+    pub ctl: Rc<Ctl>,
+    pub phone: Arc<FakePhone>,
+    pub engine: Arc<Engine>,
+    queue: Queue,
+    window: Rc<MinimalSoftwareWindow>,
+}
+
+pub const SCALE: f32 = 2.0;
+pub const WIDTH: u32 = 412;
+pub const HEIGHT: u32 = 860;
+
+impl Screen {
+    pub fn start(queue: &Queue, dir: &Path) -> Screen {
+        let phone = Arc::new(FakePhone {
+            dir: dir.to_path_buf(),
+            net: Mutex::new(Some(Connection { free: true })),
+            photo: Default::default(),
+            files: Default::default(),
+            scheduled: Default::default(),
+            handed_over: Default::default(),
+            left: Default::default(),
+        });
+        let engine = whitepaper_app::engine(dir);
+        let ctl = Ctl::start(engine.clone(), phone.clone()).unwrap();
+        ctl.app.show().unwrap();
+        let window = WINDOW.with_borrow(|w| w.clone()).unwrap();
+        window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: SCALE,
+        });
+        window.set_size(PhysicalSize::new(
+            (WIDTH as f32 * SCALE) as u32,
+            (HEIGHT as f32 * SCALE) as u32,
+        ));
+        let s = Screen {
+            ctl,
+            phone,
+            engine,
+            queue: queue.clone(),
+            window,
+        };
+        s.pump(50);
+        s
+    }
+
+    fn turn(&self) {
+        let q: Vec<_> = std::mem::take(&mut *self.queue.lock().unwrap());
+        for f in q {
+            f();
+        }
+        slint::platform::update_timers_and_animations();
+    }
+    pub fn pump(&self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            self.turn();
+            self.draw();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    pub fn until(&self, what: &str, f: impl Fn(&Screen) -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !f(self) {
+            if Instant::now() > end {
+                self.shot("failed");
+                panic!(
+                    "waited in vain for: {what}\non the screen: {:#?}",
+                    self.labels()
+                );
+            }
+            self.pump(10);
+        }
+        self.pump(20);
+    }
+
+    fn draw(&self) -> Vec<Rgb8Pixel> {
+        let (w, h) = (
+            (WIDTH as f32 * SCALE) as usize,
+            (HEIGHT as f32 * SCALE) as usize,
+        );
+        let mut b = vec![Rgb8Pixel::new(255, 0, 255); w * h];
+        self.window.draw_if_needed(|r| {
+            r.render(&mut b, w);
+        });
+        b
+    }
+    pub fn shot(&self, name: &str) {
+        let Some(d) = std::env::var_os("SCREENSHOTS") else {
+            return;
+        };
+        std::fs::create_dir_all(&d).unwrap();
+        self.window.request_redraw();
+        let b = self.draw();
+        let raw: Vec<u8> = b.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        image::save_buffer(
+            Path::new(&d).join(format!("{name}.png")),
+            &raw,
+            (WIDTH as f32 * SCALE) as u32,
+            (HEIGHT as f32 * SCALE) as u32,
+            image::ColorType::Rgb8,
+        )
+        .unwrap();
+    }
+
+    fn all(&self) -> Vec<ElementHandle> {
+        ElementQuery::from_root(&self.ctl.app)
+            .match_descendants()
+            .find_all()
+    }
+    pub fn labels(&self) -> Vec<String> {
+        let mut l: Vec<String> = self
+            .all()
+            .iter()
+            .filter(|e| self.visible(e))
+            .filter_map(|e| e.accessible_label())
+            .map(|l| l.to_string())
+            .collect();
+        // an element of an element has the same label
+        l.dedup();
+        l
+    }
+    fn visible(&self, e: &ElementHandle) -> bool {
+        let (p, s) = (e.absolute_position(), e.size());
+        let (x, y) = (p.x + s.width / 2.0, p.y + s.height / 2.0);
+        s.width > 0.0
+            && s.height > 0.0
+            && x >= 0.0
+            && y >= 0.0
+            && x <= WIDTH as f32
+            && y <= HEIGHT as f32
+    }
+    pub fn find(&self, label: &str) -> Option<ElementHandle> {
+        // the last one is the one on top
+        self.all()
+            .into_iter()
+            .rfind(|e| e.accessible_label().is_some_and(|l| l == label) && self.visible(e))
+    }
+    pub fn has(&self, label: &str) -> bool {
+        self.labels().iter().any(|l| l.contains(label))
+    }
+    pub fn wait(&self, label: &str) {
+        self.until(label, |s| s.has(label));
+    }
+    /// The way fingers arrive on Android.
+    fn finger(&self, id: i32, at: (f32, f32), phase: TouchPhase) {
+        self.ctl
+            .app
+            .window()
+            .dispatch_event(WindowEvent::internal(InternalEvent::Touch {
+                id,
+                position: logical_point_from_api(LogicalPosition::new(at.0, at.1)),
+                phase,
+                event_time: None,
+                history: Default::default(),
+            }));
+    }
+    pub fn tap_at(&self, x: f32, y: f32) {
+        self.finger(0, (x, y), TouchPhase::Started);
+        self.turn();
+        self.finger(0, (x, y), TouchPhase::Ended);
+        self.pump(30);
+    }
+    pub fn double_tap(&self, x: f32, y: f32) {
+        for _ in 0..2 {
+            self.finger(0, (x, y), TouchPhase::Started);
+            self.turn();
+            self.finger(0, (x, y), TouchPhase::Ended);
+            self.turn();
+        }
+        self.pump(200);
+    }
+    /// Two fingers around `c` moving apart from `from` to `to`.
+    pub fn pinch(&self, c: (f32, f32), from: f32, to: f32) {
+        let at = |d: f32| ((c.0 - d / 2.0, c.1), (c.0 + d / 2.0, c.1));
+        let (a, b) = at(from);
+        self.finger(0, a, TouchPhase::Started);
+        self.finger(1, b, TouchPhase::Started);
+        for i in 1..=10 {
+            let (a, b) = at(from + (to - from) * i as f32 / 10.0);
+            self.finger(0, a, TouchPhase::Moved);
+            self.finger(1, b, TouchPhase::Moved);
+            self.pump(12);
+        }
+        let (a, b) = at(to);
+        self.finger(1, b, TouchPhase::Ended);
+        self.finger(0, a, TouchPhase::Ended);
+        self.pump(200);
+    }
+    pub fn tap(&self, label: &str) {
+        self.until(label, |s| s.find(label).is_some());
+        let e = self.find(label).unwrap();
+        let (p, s) = (e.absolute_position(), e.size());
+        self.tap_at(p.x + s.width / 2.0, p.y + s.height / 2.0);
+    }
+    pub fn drag(&self, from: (f32, f32), to: (f32, f32)) {
+        self.finger(0, from, TouchPhase::Started);
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            self.finger(
+                0,
+                (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t),
+                TouchPhase::Moved,
+            );
+            self.pump(12);
+        }
+        self.finger(0, to, TouchPhase::Ended);
+        self.pump(50);
+    }
+    /// On the narrowest phones nothing may reach beyond the edge of the screen.
+    pub fn narrow(&self, name: &str) {
+        let width = 320.0;
+        let size = |w: f32| PhysicalSize::new((w * SCALE) as u32, (HEIGHT as f32 * SCALE) as u32);
+        self.window.set_size(size(width));
+        self.pump(60);
+        let mut wide = vec![];
+        for e in self.all() {
+            let (x, w) = (e.absolute_position().x, e.size().width);
+            // elements of the page behind and list rows not in use have no size or a place far away
+            if let Some(l) = e.accessible_label()
+                && w > 0.0
+                && (x < -0.5 || x + w > width + 0.5)
+            {
+                wide.push(format!("{l}: {x} + {w}"));
+            }
+        }
+        assert!(wide.is_empty(), "{name} at {width}: {wide:#?}");
+        self.window.set_size(size(WIDTH as f32));
+        self.pump(60);
+    }
+    /// Scroll until the control is on the screen, then tap it.
+    pub fn scroll_tap(&self, label: &str) {
+        for _ in 0..12 {
+            if self
+                .find(label)
+                .is_some_and(|e| e.absolute_position().y + e.size().height < HEIGHT as f32 - 70.0)
+            {
+                self.pump(400);
+                return self.tap(label);
+            }
+            self.drag((206.0, 640.0), (206.0, 400.0));
+            self.pump(300);
+        }
+        panic!("{label} is nowhere: {:#?}", self.labels());
+    }
+    pub fn write(&self, field: &str, text: &str) {
+        self.until(field, |s| s.find(field).is_some());
+        self.find(field).unwrap().set_accessible_value(text);
+        self.pump(20);
+    }
+}

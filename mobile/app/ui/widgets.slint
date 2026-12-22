@@ -1,0 +1,473 @@
+// The palette, radii and control sizes of the web UI (frontend/src/style.css), and the few controls the app needs.
+export enum ThemeChoice { system, light, dark }
+
+export global Theme {
+    in property <bool> dark;
+    out property <color> bg: dark ? #121311 : #f7f6f3;
+    out property <color> bar: dark ? #0d0e0c : #f0eee9;
+    out property <color> surface: dark ? #1a1c19 : #ffffff;
+    out property <color> surface-2: dark ? #222420 : #f2f0eb;
+    out property <color> pressed: dark ? #2b2d29 : #e9e6e0;
+    out property <color> border: dark ? #2b2d28 : #e7e4dd;
+    out property <color> border-control: dark ? #77746b : #86817a;
+    out property <color> text: dark ? #ecebe6 : #1c1b19;
+    out property <color> muted: dark ? #a4a198 : #5f5b53;
+    out property <color> accent: dark ? #4fb5ad : #0b6e6a;
+    out property <color> accent-contrast: dark ? #0a1413 : #ffffff;
+    out property <color> accent-soft: dark ? #12302d : #e2f0ee;
+    out property <color> accent-text: dark ? #6cc7bf : #0b6e6a;
+    out property <color> ok: dark ? #6fcf8f : #1f6b3a;
+    out property <color> warn: dark ? #e0b35a : #86570a;
+    out property <color> warn-bg: dark ? #2b230e : #f7efdb;
+    out property <color> danger: dark ? #ef8a8f : #b4232c;
+    out property <color> danger-bg: dark ? #331719 : #fbe9e8;
+    out property <color> overlay: dark ? #000000a0 : #14120e80;
+    out property <length> radius: 10px;
+    out property <length> control: 48px;
+    out property <length> pad: 16px;
+}
+
+export global Icons {
+    out property <image> back: @image-url("icons/back.svg");
+    out property <image> search: @image-url("icons/search.svg");
+    out property <image> filter: @image-url("icons/filter.svg");
+    out property <image> plus: @image-url("icons/plus.svg");
+    out property <image> camera: @image-url("icons/camera.svg");
+    out property <image> upload: @image-url("icons/upload.svg");
+    out property <image> doc: @image-url("icons/doc.svg");
+    out property <image> settings: @image-url("icons/settings.svg");
+    out property <image> check: @image-url("icons/check.svg");
+    out property <image> close: @image-url("icons/close.svg");
+    out property <image> trash: @image-url("icons/trash.svg");
+    out property <image> turn: @image-url("icons/turn.svg");
+    out property <image> share: @image-url("icons/share.svg");
+    out property <image> pin: @image-url("icons/pin.svg");
+    out property <image> phone: @image-url("icons/phone.svg");
+    out property <image> up: @image-url("icons/up.svg");
+    out property <image> down: @image-url("icons/down.svg");
+    out property <image> next: @image-url("icons/next.svg");
+    out property <image> crop: @image-url("icons/crop.svg");
+    out property <image> image: @image-url("icons/image.svg");
+    out property <image> sync: @image-url("icons/sync.svg");
+    out property <image> cloud: @image-url("icons/cloud.svg");
+}
+
+// Keyboards put words together before they hand them over. When the focus moves to a field of another
+// kind meanwhile, Slint 1.19 lets the unfinished word of the field before end up in the new one, e.g.
+// the user name in front of the password. No finger types a whole word at once, so it can be told apart.
+export global Typing {
+    // the text of the field that had the focus before
+    in-out property <string> left;
+    pure callback stray(/* text before the edit */ string, /* and after it */ string, /* left */ string) -> bool;
+}
+
+export component Label inherits Text {
+    color: Theme.text;
+    font-size: 1rem;
+    wrap: word-wrap;
+}
+export component Muted inherits Text {
+    color: Theme.muted;
+    font-size: 0.875rem;
+    wrap: word-wrap;
+}
+export component Heading inherits Text {
+    color: Theme.text;
+    font-size: 1.0625rem;
+    font-weight: 600;
+    wrap: word-wrap;
+}
+
+export component Icon inherits Image {
+    in property <color> tint: Theme.text;
+    width: 24px;
+    height: 24px;
+    colorize: tint;
+}
+
+export component IconButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <color> tint: Theme.text;
+    in property <int> badge;
+    callback clicked;
+    width: Theme.control;
+    height: Theme.control;
+    border-radius: self.width / 2;
+    background: ta.pressed ? Theme.pressed : transparent;
+    opacity: root.enabled ? 1 : 0.35;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { ta.clicked(); }
+    Icon { source: root.icon; tint: root.tint; }
+    if root.badge > 0: Rectangle {
+        x: parent.width - self.width - 4px;
+        y: 4px;
+        width: max(18px, b.preferred-width + 8px);
+        height: 18px;
+        border-radius: 9px;
+        background: Theme.accent;
+        b := Text { text: root.badge; color: Theme.accent-contrast; font-size: 11px; font-weight: 700; }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Button inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback clicked;
+    private property <color> fg: root.primary ? Theme.accent-contrast : root.danger ? Theme.danger : Theme.text;
+    min-height: Theme.control;
+    min-width: 72px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    border-radius: Theme.radius;
+    background: root.primary ? (ta.pressed ? Theme.accent.darker(20%) : Theme.accent) : (ta.pressed ? Theme.pressed : Theme.surface);
+    border-width: root.primary ? 0px : 1px;
+    border-color: root.danger ? Theme.danger : Theme.border-control;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { ta.clicked(); }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        alignment: center;
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Icon { source: root.icon; tint: root.fg; }
+        }
+        Text {
+            text: root.text;
+            color: root.fg;
+            font-size: 1rem;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> hint;
+    in property <InputType> input-type;
+    // for names, codes and the like: the keyboard shall take what is typed as it is
+    in property <bool> verbatim;
+    in property <bool> enabled: true;
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    callback accepted;
+    spacing: 6px;
+    vertical-stretch: 0;
+    forward-focus: input;
+    if root.label != "": Text { text: root.label; color: Theme.muted; font-size: 0.875rem; font-weight: 600; }
+    Rectangle {
+        height: Theme.control;
+        border-radius: Theme.radius;
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? Theme.accent : Theme.border-control;
+        background: Theme.surface;
+        clip: true;
+        TouchArea { clicked => { input.focus(); } }
+        if input.text == "" && input.preedit-text == "": Text {
+            x: 14px;
+            width: parent.width - 28px;
+            text: root.placeholder;
+            color: Theme.muted;
+            font-size: 1rem;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        input := TextInput {
+            // follows the cursor when the text is longer than the field
+            property <length> shift;
+            property <string> before;
+            property <duration> since;
+            x: 14px + self.shift;
+            y: 0;
+            width: max(parent.width - 28px, self.preferred-width + 2px);
+            height: parent.height;
+            vertical-alignment: center;
+            color: Theme.text;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.accent-contrast;
+            font-size: 1rem;
+            single-line: true;
+            input-type: root.input-type;
+            input-method-hints: {
+                capitalization: root.verbatim ? CapitalizationMode.none : CapitalizationMode.sentences,
+                auto-correct: !root.verbatim,
+                auto-complete: !root.verbatim,
+            };
+            changed has-focus => {
+                if (self.has-focus) {
+                    self.before = self.text;
+                    self.since = animation-tick();
+                } else {
+                    Typing.left = self.text;
+                }
+            }
+            enabled: root.enabled;
+            accessible-role: text-input;
+            accessible-label: root.label != "" ? root.label : root.placeholder;
+            accessible-value: self.text;
+            accessible-action-set-value(v) => { self.text = v; root.edited(v); }
+            edited => {
+                if (animation-tick() - self.since < 3s && Typing.stray(self.before, self.text, Typing.left)) {
+                    self.text = self.before;
+                    return;
+                }
+                self.before = self.text;
+                root.edited(self.text);
+            }
+            accepted => { root.accepted(); self.clear-focus(); }
+            cursor-position-changed(p) => {
+                if (p.x + self.shift > parent.width - 28px) {
+                    self.shift = parent.width - 28px - p.x - 2px;
+                } else if (p.x + self.shift < 0px) {
+                    self.shift = -p.x;
+                }
+            }
+        }
+    }
+    if root.hint != "": Muted { text: root.hint; }
+}
+
+export component Toggle inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> checked;
+    callback toggled(bool);
+    min-height: Theme.control;
+    accessible-role: switch;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { ta.clicked(); }
+    HorizontalLayout {
+        spacing: 12px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Label { text: root.text; }
+            if root.hint != "": Muted { text: root.hint; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 48px;
+                height: 28px;
+                border-radius: 14px;
+                background: root.checked ? Theme.accent : Theme.border-control;
+                Rectangle {
+                    x: root.checked ? 23px : 3px;
+                    width: 22px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: root.checked ? Theme.accent-contrast : white;
+                    animate x { duration: 120ms; }
+                }
+            }
+        }
+    }
+    ta := TouchArea { clicked => { root.toggled(!root.checked); } }
+}
+
+export component Choice inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> checked;
+    callback clicked;
+    min-height: Theme.control;
+    accessible-role: radio-button;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { ta.clicked(); }
+    HorizontalLayout {
+        spacing: 12px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                border-width: 2px;
+                border-color: root.checked ? Theme.accent : Theme.border-control;
+                if root.checked: Rectangle { width: 12px; height: 12px; border-radius: 6px; background: Theme.accent; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Label { text: root.text; }
+            if root.hint != "": Muted { text: root.hint; }
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component Segments inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    callback selected(int);
+    height: Theme.control;
+    vertical-stretch: 0;
+    border-radius: Theme.radius;
+    background: Theme.surface-2;
+    HorizontalLayout {
+        padding: 4px;
+        spacing: 4px;
+        for o[i] in root.options: Rectangle {
+            horizontal-stretch: 1;
+            border-radius: Theme.radius - 3px;
+            background: i == root.current ? Theme.surface : transparent;
+            border-width: i == root.current ? 1px : 0px;
+            border-color: Theme.border;
+            accessible-role: tab;
+            accessible-label: o;
+            accessible-item-selected: i == root.current;
+            accessible-action-default => { ta.clicked(); }
+            Text {
+                text: o;
+                width: parent.width;
+                horizontal-alignment: center;
+                color: i == root.current ? Theme.text : Theme.muted;
+                font-size: 0.9375rem;
+                font-weight: i == root.current ? 600 : 400;
+                overflow: elide;
+            }
+            ta := TouchArea { clicked => { root.selected(i); } }
+        }
+    }
+}
+
+export component Card inherits Rectangle {
+    in property <length> spacing: 12px;
+    background: Theme.surface;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.border;
+    vertical-stretch: 0;
+    VerticalLayout {
+        padding: Theme.pad;
+        spacing: root.spacing;
+        @children
+    }
+}
+
+export component LinkRow inherits Rectangle {
+    in property <string> text;
+    in property <string> value;
+    in property <bool> clearable;
+    callback clicked;
+    callback clear;
+    min-height: Theme.control;
+    vertical-stretch: 0;
+    background: ta.pressed ? Theme.pressed : transparent;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-value: root.value;
+    accessible-action-default => { ta.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text { text: root.text; color: Theme.muted; font-size: 0.875rem; font-weight: 600; }
+            if root.value != "": Label { text: root.value; }
+        }
+        VerticalLayout {
+            alignment: center;
+            if !root.clearable: Icon { source: Icons.next; tint: Theme.muted; }
+            if root.clearable: IconButton { icon: Icons.close; label: "Clear " + root.text; tint: Theme.muted; clicked => { root.clear(); } }
+        }
+    }
+}
+
+export component Banner inherits Rectangle {
+    in property <string> text;
+    in property <string> action;
+    in property <string> second;
+    in property <bool> danger;
+    callback clicked;
+    callback second-clicked;
+    vertical-stretch: 0;
+    background: root.danger ? Theme.danger-bg : Theme.warn-bg;
+    VerticalLayout {
+        padding: 12px;
+        padding-left: Theme.pad;
+        padding-right: Theme.pad;
+        spacing: 8px;
+        Text { text: root.text; color: root.danger ? Theme.danger : Theme.warn; font-size: 0.9375rem; wrap: word-wrap; }
+        if root.action != "": HorizontalLayout {
+            spacing: 8px;
+            Button { text: root.action; clicked => { root.clicked(); } }
+            if root.second != "": Button { text: root.second; clicked => { root.second-clicked(); } }
+        }
+    }
+}
+
+// A page's title bar; the space above it belongs to the status bar.
+export component TopBar inherits Rectangle {
+    in property <string> title;
+    in property <bool> can-go-back: true;
+    callback back;
+    height: 56px;
+    background: Theme.bar;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        padding: 4px;
+        spacing: 2px;
+        if root.can-go-back: IconButton { icon: Icons.back; label: "Back"; clicked => { root.back(); } }
+        if !root.can-go-back: Rectangle { width: 10px; }
+        Text {
+            text: root.title;
+            color: Theme.text;
+            font-size: 1.1875rem;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        @children
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+}
+
+export component Scroll inherits Flickable {
+    in property <length> spacing: 12px;
+    content-width: self.width;
+    content-height: max(self.height, l.preferred-height);
+    l := VerticalLayout {
+        width: root.width;
+        padding: Theme.pad;
+        spacing: root.spacing;
+        alignment: start;
+        @children
+    }
+}

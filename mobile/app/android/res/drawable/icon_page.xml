@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the mark of the web UI (frontend/public/favicon.svg) inside the part of the icon that is always visible -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="20.25" android:translateY="22" android:scaleX="2.08" android:scaleY="2.08">
+        <path android:pathData="M10,7.500h8l4.500,4.500v12.500H10zM18,7.500V12h4.500M13.500,16.500H19M13.500,20.500H19"
+            android:strokeColor="#ffffff" android:strokeWidth="2" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    </group>
+</vector>

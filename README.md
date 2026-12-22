@@ -21,9 +21,43 @@ docker compose up -d        # http://localhost:8000  (admin / the password from 
 * **Migration**: `whitepaper import <paperless-ngx export dir>` keeps IDs, notes, custom fields, saved views, share links,
   users, password hashes and API tokens (apps stay logged in). `whitepaper export <dir>` writes the same format.
 
+## Android app
+
+[`mobile/`](mobile) is a native app in Rust (no web view). Every release has a signed APK: download `whitepaper-v….apk` from the
+release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps working without a connection:
+
+* **Library**: details, text, thumbnails and files of your documents are on the phone; search, filters, reading, editing (title,
+  date, correspondent, type, tags, notes, trash) and your saved views work offline and are synced later. Files are downloaded over Wi-Fi unless you allow
+  mobile data; keep all of them or only those you open or mark.
+* **Uploads**: chosen files, files shared from other apps and scans wait in a queue and are sent as soon as there is a connection,
+  also when the app is closed or the phone was restarted. A file is never uploaded twice.
+* **Scanning**: photograph the pages; the sheet is found and straightened, shadows are removed, and all pages become one PDF. All on
+  the phone; the server recognises the text after the upload.
+* **Backup**: one file with everything on the phone, optionally encrypted, by hand or daily/weekly into a folder. Restore it in the
+  app, without any server, or on a new server with `whitepaper import`.
+* **Safety**: if the server suddenly lacks most documents (e.g. it was set up anew), the phone keeps its copy and asks.
+  A certificate the phone does not know is used only after you compared its fingerprint.
+
+Known limits: the app has no screen reader (TalkBack) support, because its UI toolkit has none on Android yet; background work runs
+when Android allows it, which some manufacturers delay; custom field editing, PDF tools and administration are in the web UI, as are saved views with custom field conditions or search operators.
+
+**Releasing.** The `android` workflow builds the APK for every `v*` tag. It needs the signing key once:
+`sh mobile/new-signing-key.sh ~/whitepaper-key` makes it and prints the two repository secrets to set
+(`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`). Keep the key: Android installs updates only if they are signed with the same one.
+
+**Developing.** Everything runs in the image of `docker/mobile.Dockerfile`:
+
+```sh
+docker build -f docker/mobile.Dockerfile -t whitepaper-mobile-dev .
+run="docker run --rm -v $PWD/mobile:/src -v wp-mobile-cargo:/cargo -v wp-mobile-target:/target --user 0:0 whitepaper-mobile-dev"
+$run sh check.sh                                  # format, licences, clippy, tests including the screens
+$run env SCREENSHOTS=/src/target/shots cargo test -p whitepaper-mobile   # pictures of every screen
+$run env VERSION=v0.0.1 sh build-apk.sh /src/app-unsigned.apk            # ABI=x86_64 for an emulator; then sign-apk.sh
+```
+
 ## CLI
 
-`serve` · `import <dir>` · `export <dir>` · `reindex` · `user create|passwd|reset-mfa` · `backup run|list|verify|key` · `restore`
+`serve` · `import <dir or phone backup>` · `export <dir>` · `reindex` · `user create|passwd|reset-mfa` · `backup run|list|verify|key` · `restore`
 
 ## Configuration
 

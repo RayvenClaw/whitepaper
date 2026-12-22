@@ -1,0 +1,472 @@
+//! The app as a user meets it: real screens, real library, a server that comes and goes.
+mod screen;
+#[allow(dead_code)]
+#[path = "../../core/tests/server/mod.rs"]
+mod server;
+
+use screen::{Screen, init};
+use server::Server;
+use slint::ComponentHandle;
+use std::path::PathBuf;
+use whitepaper_app::{Page, Ui, phone::Event};
+use whitepaper_mobile_core::{scan::PdfWriter, sync::Connection, util};
+
+const WIFI: Option<Connection> = Some(Connection { free: true });
+
+fn pdf(pages: usize) -> Vec<u8> {
+    let mut w = PdfWriter::new(vec![]).unwrap();
+    for n in 0..pages {
+        let img = image::RgbImage::from_fn(600, 850, |x, y| {
+            let line = (80..780).contains(&y)
+                && y % 30 < 9
+                && (60..540 - (y / 30 * 37) % 200).contains(&x)
+                && x % 23 > 3;
+            image::Rgb(if line {
+                [50, 50, 55]
+            } else if y < 40 {
+                [11, 60 + n as u8 * 12, 106]
+            } else {
+                [255; 3]
+            })
+        });
+        w.page(&img.into()).unwrap();
+    }
+    w.finish().unwrap()
+}
+
+fn photo() -> Vec<u8> {
+    use imageproc::geometric_transformations::*;
+    let sheet = image::RgbImage::from_fn(800, 1130, |x, y| {
+        let line =
+            y % 40 > 28 && (80..720).contains(&x) && (100..1030).contains(&y) && (x / 9) % 5 != 0;
+        image::Rgb(if line { [40, 40, 45] } else { [236, 233, 225] })
+    });
+    let p = Projection::from_control_points(
+        [(0.0, 0.0), (799.0, 0.0), (799.0, 1129.0), (0.0, 1129.0)],
+        [
+            (216.0, 192.0),
+            (1020.0, 272.0),
+            (960.0, 1440.0),
+            (120.0, 1344.0),
+        ],
+    )
+    .unwrap();
+    let mut out = image::RgbImage::new(1200, 1600);
+    warp_into(
+        &sheet,
+        p,
+        Interpolation::Bilinear,
+        Border::Constant(image::Rgb([90, 70, 55])),
+        &mut out,
+    );
+    let mut b = vec![];
+    out.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+        &mut b, 90,
+    ))
+    .unwrap();
+    b
+}
+
+#[test]
+fn a_day_with_the_app() {
+    let queue = init();
+    let base = std::env::temp_dir().join(format!("wp-ui-{}", util::unique()));
+    let dir: PathBuf = base.join("data");
+    std::fs::create_dir_all(base.join("auto")).unwrap();
+    let srv = Server::start();
+    let titles = [
+        "Electricity bill 2026",
+        "Rental agreement",
+        "Insurance policy with a very long title that does not fit",
+        "Tax assessment",
+        "Invoice bicycle",
+        "Vaccination record",
+        "Contract internet",
+        "Payslip November",
+        "Warranty washing machine",
+        "Letter from school",
+    ];
+    for (i, t) in titles.iter().enumerate() {
+        let id = i as i64 + 1;
+        srv.add(id, t);
+        let mut s = srv.state();
+        let f = pdf(1 + i % 3 * 6);
+        let d = s.docs.get_mut(&id).unwrap();
+        d["tags"] = serde_json::json!(if i % 2 == 0 { vec![1, 2] } else { vec![2] });
+        d["created"] = serde_json::json!(format!("2026-11-{:02}", 28 - i));
+        d["versions"][0]["checksum"] = serde_json::json!(server::sha(&f));
+        d["page_count"] = serde_json::json!(1 + i % 3 * 6);
+        s.files.insert(id, f);
+    }
+
+    {
+        let t = image::RgbImage::from_fn(250, 350, |x, y| {
+            image::Rgb(if y % 14 < 4 && (30..200).contains(&x) && y > 40 {
+                [90; 3]
+            } else {
+                [255; 3]
+            })
+        });
+        let mut b = std::io::Cursor::new(vec![]);
+        t.write_to(&mut b, image::ImageFormat::Png).unwrap();
+        srv.state().thumb = Some(b.into_inner());
+    }
+
+    srv.state().views = vec![
+        serde_json::json!({"id": 1, "name": "Inbox", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 5, "value": "true"}]}),
+        serde_json::json!({"id": 2, "name": "Bicycle", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 0, "value": "bicycle"}]}),
+        serde_json::json!({"id": 3, "name": "Amount over 100", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 42, "value": "[1,\"gt\",100]"}]}),
+    ];
+
+    // ---- signing in ----
+    let s = Screen::start(&queue, &dir);
+    let ui = || s.ctl.app.global::<Ui>();
+    s.shot("01-connect");
+    s.narrow("01-connect");
+    s.tap("Sign in");
+    s.wait("not a valid address");
+    s.write("Server address", &srv.url);
+    s.write("User name", "eva");
+    s.write("Password", "wrong");
+    s.tap("Sign in");
+    s.wait("Connect without encryption?");
+    s.shot("02-no-encryption");
+    s.tap("Continue");
+    s.wait("User name or password is not right.");
+    s.write("Password", "right");
+    s.tap("Sign in");
+    s.tap("Continue");
+    s.wait("Two-factor code");
+    s.write("Two-factor code", "123456");
+    s.shot("03-code");
+    s.narrow("03-code");
+    s.tap("Sign in");
+    s.tap("Continue");
+    s.wait("Electricity bill 2026");
+    s.until("sync done", |s| {
+        s.engine.store().unwrap().counts().unwrap().files == 10 && !s.engine.progress().running
+    });
+    s.wait("10 documents");
+    assert_eq!(ui().get_password(), "", "the password is not kept");
+    s.pump(300);
+    s.shot("04-documents");
+    s.narrow("04-documents");
+
+    // ---- searching and filtering, without a connection ----
+    *s.phone.net.lock().unwrap() = None;
+    srv.state().down = true;
+    s.write("Search documents", "washing");
+    s.wait("1 document");
+    s.pump(100);
+    s.shot("05-search");
+    s.write("Search documents", "zzz");
+    s.wait("0 documents");
+    s.tap("Clear search");
+    s.wait("10 documents");
+    s.tap("Filter");
+    s.tap("Tags");
+    s.wait("Inbox");
+    s.tap("Inbox");
+    s.shot("06-pick-tags");
+    s.tap("Apply");
+    s.wait("Show 5 documents");
+    s.shot("07-filter");
+    s.narrow("07-filter");
+    s.tap("Show 5 documents");
+    s.wait("5 documents");
+    s.tap("Filter");
+    s.tap("Clear all filters");
+    s.wait("Show 10 documents");
+    s.tap("Back");
+
+    // ---- saved views, and the inbox ----
+    s.tap("View Bicycle");
+    s.wait("1 document");
+    s.shot("07b-view");
+    s.tap("View Bicycle");
+    s.wait("10 documents");
+    s.tap("View Amount over 100");
+    s.wait("only the web interface");
+    s.wait("10 documents");
+    s.tap("View Inbox");
+    s.wait("5 documents");
+    s.tap("Electricity bill 2026");
+    s.tap("Details");
+    s.shot("07c-inbox");
+    s.tap("Done, remove from inbox");
+    s.until("no longer in the inbox", |s| {
+        !s.has("Done, remove from inbox")
+    });
+    s.tap("Back");
+    s.wait("4 documents");
+    s.tap("View Inbox");
+    s.wait("10 documents");
+
+    // ---- reading ----
+    s.tap("Rental agreement");
+    s.until("page 1 drawn", |s| {
+        s.has("Page 1") && !s.has("Page 1, loading")
+    });
+    s.shot("08-document");
+    let before = ui().get_view_pages();
+    use slint::Model;
+    assert_eq!(before.row_count(), 7);
+    s.drag((200.0, 700.0), (200.0, 200.0));
+    s.until("a later page drawn", |s| {
+        s.ctl
+            .app
+            .global::<Ui>()
+            .get_view_pages()
+            .row_data(2)
+            .unwrap()
+            .ready
+    });
+    assert!(
+        !ui().get_view_pages().row_data(6).unwrap().ready,
+        "pages far away are not drawn"
+    );
+    // double tap zooms in
+    s.double_tap(200.0, 400.0);
+    assert_eq!(ui().get_view_zoom(), 2.5);
+    s.pump(300);
+    s.shot("09-zoomed");
+    s.double_tap(200.0, 400.0);
+    assert_eq!(ui().get_view_zoom(), 1.0);
+    // two fingers; the gesture counts from where it is recognised, at a distance of about 100
+    s.pinch((200.0, 400.0), 80.0, 240.0);
+    assert!(
+        (ui().get_view_zoom() - 2.42).abs() < 0.1,
+        "{}",
+        ui().get_view_zoom()
+    );
+    s.pinch((200.0, 400.0), 300.0, 60.0);
+    assert_eq!(ui().get_view_zoom(), 1.0);
+    s.tap("Share");
+    s.until("handed over", |s| {
+        s.phone.handed_over.lock().unwrap().is_some()
+    });
+    let (f, name, share) = s.phone.handed_over.lock().unwrap().clone().unwrap();
+    assert!(share && f.starts_with(dir.join("share")) && name == "2.pdf");
+
+    s.tap("Text");
+    s.wait("content of Rental agreement");
+
+    // ---- editing without a connection ----
+    s.tap("Details");
+    s.wait("Title: Rental agreement");
+    s.shot("10-details");
+    s.narrow("10-details");
+    s.scroll_tap("Edit");
+    s.write("Title", "Rental agreement, flat 4");
+    s.write("Date", "yesterday");
+    s.tap("Save");
+    s.wait("The date must look like");
+    s.write("Date", "2026-10-01");
+    s.tap("Tags");
+    s.wait("Inbox");
+    s.tap("Inbox");
+    s.tap("Apply");
+    s.shot("11-edit");
+    s.narrow("11-edit");
+    s.tap("Back");
+    s.wait("Discard your changes?");
+    s.tap("Cancel");
+    s.tap("Save");
+    s.wait("Title: Rental agreement, flat 4");
+    s.ctl.back();
+    // its new date moved it to the end of the list
+    s.write("Search documents", "flat 4");
+    s.wait("1 document");
+    s.pump(100);
+    s.shot("12-edited-offline");
+    s.tap("Clear search");
+    assert!(
+        s.phone.scheduled.lock().unwrap().0,
+        "a background job is waiting for a connection"
+    );
+
+    // ---- scanning without a connection ----
+    s.tap("Scan");
+    s.shot("13-scan-empty");
+    *s.phone.photo.lock().unwrap() = Some(photo());
+    s.tap("Take photo");
+    s.wait("Save 1 page");
+    s.tap("Photograph next page");
+    s.wait("Page 2");
+    s.until("previews", |s| {
+        s.ctl
+            .app
+            .global::<Ui>()
+            .get_scan_pages()
+            .iter()
+            .all(|p| p.ready)
+    });
+    s.shot("14-scan");
+    s.narrow("14-scan");
+    s.tap("Adjust");
+    s.until("photo shown", |s| s.has("Top left corner"));
+    s.pump(100);
+    let c0 = ui().get_corners().row_data(0).unwrap();
+    assert!(
+        (c0.x - 0.18).abs() < 0.02 && (c0.y - 0.12).abs() < 0.02,
+        "the sheet was found: {c0:?}"
+    );
+    s.shot("15-corners");
+    s.narrow("15-corners");
+    let h = s.find("Top left corner").unwrap();
+    let at = (
+        h.absolute_position().x + 28.0,
+        h.absolute_position().y + 28.0,
+    );
+    s.drag(at, (at.0 - 30.0, at.1 - 40.0));
+    let c1 = ui().get_corners().row_data(0).unwrap();
+    assert!(c1.x < c0.x - 0.04 && c1.y < c0.y - 0.04, "{c0:?} -> {c1:?}");
+    s.tap("Find sheet");
+    s.until("found again", |s| {
+        (s.ctl
+            .app
+            .global::<Ui>()
+            .get_corners()
+            .row_data(0)
+            .unwrap()
+            .x
+            - c0.x)
+            .abs()
+            < 0.001
+    });
+    s.tap("Result");
+    s.tap("B/W");
+    s.until("result", |s| s.ctl.app.global::<Ui>().get_corner_ready());
+    s.shot("16-result");
+    s.narrow("16-result");
+    s.tap("Done");
+    s.write("Title", "Doctor's letter");
+    s.scroll_tap("Save 2 pages");
+    s.wait("Doctor's letter: Waiting");
+    s.shot("17-uploads-waiting");
+    s.narrow("17-uploads-waiting");
+    s.tap("Open");
+    s.until("queued file is shown", |s| {
+        s.has("Page 1") && !s.has("Page 1, loading")
+    });
+    s.tap("Back");
+    *s.phone.files.lock().unwrap() =
+        vec![("notes.pdf".into(), pdf(2)), ("empty.pdf".into(), vec![])];
+    s.tap("Add files");
+    s.wait("notes.pdf: Waiting");
+    s.wait("empty.pdf");
+
+    // ---- the connection returns ----
+    srv.state().down = false;
+    *s.phone.net.lock().unwrap() = WIFI;
+    s.ctl.event(Event::Network);
+    s.wait("Doctor's letter: In the library");
+    s.wait("notes.pdf: In the library");
+    s.shot("18-uploads-done");
+    {
+        let st = srv.state();
+        assert_eq!(st.docs[&2]["title"], "Rental agreement, flat 4");
+        assert_eq!(st.docs[&2]["created"], "2026-10-01");
+        assert_eq!(st.docs[&2]["tags"], serde_json::json!([2, 1]));
+        assert!(st.docs.values().any(|d| d["title"] == "Doctor's letter"));
+    }
+    s.until("nothing left to do", |s| {
+        *s.phone.scheduled.lock().unwrap() == (false, false)
+    });
+
+    // ---- settings, dark ----
+    s.tap("Settings");
+    s.wait("eva on");
+    s.shot("19-settings");
+    s.narrow("19-settings");
+    s.scroll_tap("Dark");
+    s.pump(100);
+    s.shot("20-settings-dark");
+    s.tap("Documents");
+    s.pump(200);
+    s.shot("21-documents-dark");
+
+    // ---- backup, encrypted; then a new phone without a server ----
+    s.tap("Settings");
+    s.scroll_tap("Backup");
+    s.write("Passphrase", "correct horse");
+    s.tap("Back up now");
+    s.wait("Last backup");
+    s.shot("22-backup");
+    s.narrow("22-backup");
+    s.tap("Weekly");
+    s.wait("Folder");
+    assert!(s.phone.scheduled.lock().unwrap().1);
+    let left = whitepaper_app::ctl::background(&s.engine, &*s.phone);
+    assert!(!left);
+    assert_eq!(std::fs::read_dir(base.join("auto")).unwrap().count(), 1);
+    whitepaper_app::ctl::background(&s.engine, &*s.phone);
+    assert_eq!(
+        std::fs::read_dir(base.join("auto")).unwrap().count(),
+        1,
+        "not due again"
+    );
+    s.ctl.back();
+    s.until("the message is gone", |s| {
+        s.ctl.app.global::<Ui>().get_toast().is_empty()
+    });
+    s.scroll_tap("Sign out and erase this phone's copy");
+    s.wait("Sign out?");
+    assert!(!s.has("lost for good"), "everything is on the server");
+    s.tap("Cancel");
+    s.tap("Scan");
+    s.tap("Take photo");
+    s.wait("Save 1 page");
+    s.tap("Settings");
+    s.scroll_tap("Sign out and erase this phone's copy");
+    s.wait("lost for good: 1 scanned page.");
+    s.tap("Sign out");
+    s.wait("Server address");
+    assert_eq!(s.engine.store().unwrap().counts().unwrap().docs, 0);
+    srv.state().down = true;
+    s.tap("Restore a backup instead");
+    s.wait("Encrypted backup");
+    s.write("Passphrase", "wrong");
+    s.shot("23-passphrase");
+    s.tap("Restore");
+    s.wait("not right");
+    s.write("Passphrase", "correct horse");
+    s.tap("Restore");
+    s.wait("12 documents");
+    s.wait("not connected to a server");
+    s.pump(200);
+    s.shot("24-restored");
+    s.tap("Electricity bill 2026");
+    s.until("page 1 drawn", |s| {
+        s.has("Page 1") && !s.has("Page 1, loading")
+    });
+    s.ctl.back();
+
+    // ---- signing in again; the server has lost everything ----
+    srv.state().down = false;
+    srv.state().docs.clear();
+    s.tap("Sign in");
+    s.write("Password", "right");
+    s.write("User name", "eva");
+    s.tap("Sign in");
+    s.tap("Continue");
+    s.write("Two-factor code", "123456");
+    s.tap("Sign in");
+    s.tap("Continue");
+    s.wait("Follow server");
+    s.wait("12 documents");
+    s.shot("25-held");
+    s.narrow("25-held");
+    s.tap("Follow server");
+    s.tap("Remove them");
+    s.wait("0 documents");
+    s.wait("No documents yet");
+
+    // ---- back leaves the app only from the first screen ----
+    s.tap("Settings");
+    s.ctl.back();
+    assert_eq!(ui().get_page(), Page::Documents);
+    s.ctl.back();
+    assert_eq!(*s.phone.left.lock().unwrap(), 1);
+    let _ = std::fs::remove_dir_all(&base);
+}

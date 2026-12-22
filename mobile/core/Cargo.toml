@@ -1,0 +1,30 @@
+[package]
+name = "whitepaper-mobile-core"
+description = "Library, sync, upload queue, scanning and backup of the whitepaper app; no UI, no Android"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+age = "0.13.0"
+anyhow = "1.0.105"
+data-encoding = "2.11.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "tiff"] }
+imageproc = { version = "0.27.0", default-features = false }
+jiff = "0.2"
+pdfium-render = "0.9.8"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "gzip", "json", "multipart", "query", "rustls-no-provider"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustix = { version = "1", features = ["fs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tar = { version = "0.4.47", default-features = false }
+zstd = { version = "0.13", default-features = false }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# draws the paper that the end-to-end test photographs
+ab_glyph = "0.2"
+imageproc = { version = "0.27.0", default-features = false, features = ["text"] }

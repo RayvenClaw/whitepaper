@@ -10,3 +10,4 @@ consume/
 .env
 frontend/node_modules/
 frontend/dist/
+*.apk

@@ -561,16 +561,19 @@ pub fn write_archive(
 }
 
 fn open_archive_reader(path: &Path, passphrase: Option<&str>) -> Result<Box<dyn Read>> {
-    let f = std::io::BufReader::new(
+    let mut f = std::io::BufReader::new(
         std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?,
     );
-    let is_age = path.extension().is_some_and(|e| e == "age");
+    // by content: a file copied from a phone may have lost its name
+    let is_age = std::io::BufRead::fill_buf(&mut f)?.starts_with(b"age-encryption.org/");
     let inner: Box<dyn Read> = if is_age {
         let pass = passphrase
             .ok_or_else(|| anyhow!("this backup is encrypted: a passphrase is required"))?;
         let dec =
             age::Decryptor::new(f).map_err(|e| anyhow!("not a valid encrypted backup: {e}"))?;
-        let ident = age::scrypt::Identity::new(SecretString::from(pass.to_string()));
+        let mut ident = age::scrypt::Identity::new(SecretString::from(pass.to_string()));
+        // the default refuses archives written by a faster machine than this one
+        ident.set_max_work_factor(22);
         Box::new(
             dec.decrypt(std::iter::once(&ident as &dyn age::Identity))
                 .map_err(|_| anyhow!("wrong passphrase or damaged encrypted backup"))?,
@@ -708,6 +711,59 @@ pub fn restore_archive(
         e.unpack(&dest)?;
     }
     Ok(report)
+}
+
+/// Unpack a backup made by the Android app: an export bundle for `import`, plus `phone.json` with the
+/// checksum of every file. Returns the uploads that had not reached a server as (file, name).
+pub fn unpack_phone_backup(
+    path: &Path,
+    to: &Path,
+    passphrase: Option<&str>,
+) -> Result<Vec<(PathBuf, String)>> {
+    let mut ar = tar::Archive::new(open_archive_reader(path, passphrase)?);
+    let mut sums: std::collections::HashMap<String, String> = Default::default();
+    for e in ar.entries()? {
+        let mut e = e.context("the backup is damaged")?;
+        let name = e.path()?.to_string_lossy().to_string();
+        // never write outside the target (tar entries are untrusted input)
+        let plain = Path::new(&name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !plain || !e.header().entry_type().is_file() {
+            bail!("unexpected entry in archive: {name}");
+        }
+        let dest = to.join(&name);
+        if let Some(p) = dest.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::io::copy(&mut e, &mut std::fs::File::create(&dest)?)
+            .context("the backup is damaged")?;
+        sums.insert(name, file_sha256(&dest)?);
+    }
+    let phone = std::fs::read(to.join("phone.json"))
+        .context("this is not a complete backup of the whitepaper app (a server's own backup is restored with `whitepaper restore`)")?;
+    let phone: Value = serde_json::from_slice(&phone).context("phone.json is damaged")?;
+    if phone["format"].as_u64() != Some(1) {
+        bail!("this backup was made by a newer version of the app");
+    }
+    let files = phone["files"]
+        .as_object()
+        .context("phone.json is damaged")?;
+    for (name, sum) in files {
+        if sums.get(name).map(String::as_str) != sum.as_str() {
+            bail!("the backup is damaged: {name}");
+        }
+    }
+    Ok(phone["uploads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|u| {
+            let file = u["path"].as_str().filter(|p| files.contains_key(*p))?;
+            let name = Path::new(u["name"].as_str()?).file_name()?;
+            Some((to.join(file), name.to_string_lossy().to_string()))
+        })
+        .collect())
 }
 
 // ---- Proxmox Backup Server -----------------------------------------------------------------------------------------
@@ -1447,5 +1503,68 @@ mod tests {
         key_delete(&cfg).unwrap();
         assert_eq!(key_status(&cfg).unwrap()["exists"], false);
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    /// What the Android app writes: files first, `phone.json` with their checksums last.
+    fn phone_backup(path: &Path, files: &[(&str, &[u8])], sums: Option<&str>, pass: Option<&str>) {
+        let mut tar = tar::Builder::new(vec![]);
+        let mut add = |name: &str, b: &[u8]| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(b.len() as u64);
+            h.set_mode(0o600);
+            // set directly: `append_data` refuses the paths this test is about
+            h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+            h.set_cksum();
+            tar.append(&h, b).unwrap();
+        };
+        let mut listed = serde_json::Map::new();
+        for (n, b) in files {
+            add(n, b);
+            let sum = crate::enc::hex(Sha256::digest(b));
+            listed.insert(n.to_string(), sums.unwrap_or(&sum).into());
+        }
+        let phone = json!({"format": 1, "files": listed,
+            "uploads": [{"path": "uploads/0000", "name": "../../evil.pdf"}]});
+        add("phone.json", phone.to_string().as_bytes());
+        let z = zstd::encode_all(&tar.into_inner().unwrap()[..], 1).unwrap();
+        let out = match pass {
+            None => z,
+            Some(p) => {
+                let e = age::Encryptor::with_user_passphrase(SecretString::from(p.to_string()));
+                let mut w = e.wrap_output(vec![]).unwrap();
+                w.write_all(&z).unwrap();
+                w.finish().unwrap()
+            }
+        };
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn unpacks_phone_backups_and_refuses_bad_ones() {
+        let root = std::env::temp_dir().join(format!("wp-phone-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        // no .age in the name: it is recognised by its contents
+        let f = root.join("download");
+        let files: &[(&str, &[u8])] = &[("manifest.json", b"[]"), ("uploads/0000", b"%PDF")];
+        let to = |n: &str| root.join(n);
+
+        phone_backup(&f, files, None, Some("pw"));
+        let up = unpack_phone_backup(&f, &to("a"), Some("pw")).unwrap();
+        assert_eq!(
+            up,
+            [(to("a").join("uploads/0000"), "evil.pdf".to_string())],
+            "only the name of the file counts, not its path"
+        );
+        assert!(unpack_phone_backup(&f, &to("b"), Some("no")).is_err());
+        assert!(unpack_phone_backup(&f, &to("b"), None).is_err());
+
+        phone_backup(&f, files, Some("00"), None);
+        let e = unpack_phone_backup(&f, &to("c"), None).unwrap_err();
+        assert!(e.to_string().contains("damaged"), "{e}");
+        phone_backup(&f, &[("../outside", b"x")], None, None);
+        let e = unpack_phone_backup(&f, &to("d"), None).unwrap_err();
+        assert!(e.to_string().contains("unexpected entry"), "{e}");
+        assert!(!to("outside").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

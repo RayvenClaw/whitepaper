@@ -1,0 +1,256 @@
+package at.linuxio.whitepaper;
+
+import android.app.job.JobInfo;
+import android.app.job.JobScheduler;
+import android.content.ClipData;
+import android.content.ComponentName;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.Configuration;
+import android.database.Cursor;
+import android.net.ConnectivityManager;
+import android.net.NetworkCapabilities;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
+import android.provider.DocumentsContract.Document;
+import android.provider.MediaStore;
+import java.io.File;
+import java.io.FileNotFoundException;
+import java.lang.ref.WeakReference;
+import org.json.JSONArray;
+
+/** Everything the Rust side asks of Android goes through {@link #call}, everything it is told through {@link #event}. */
+final class Bridge {
+    static {
+        System.loadLibrary("whitepaper_app");
+    }
+
+    static final int PHOTO = 1, FILES = 2, PICTURES = 3, BACKUP_TO = 4, RESTORE_FROM = 5, FOLDER = 6;
+    /** Sending what waits; keeping the library fresh; scheduled backups. */
+    static final int JOB_SEND = 1, JOB_REFRESH = 2, JOB_BACKUP = 3;
+
+    private static final long HOUR = 3600_000L;
+
+    private static Context app;
+    static WeakReference<MainActivity> activity = new WeakReference<>(null);
+
+    /** Called by every component before anything else; the first call starts the Rust side. */
+    static synchronized void init(Context c) {
+        if (app == null) {
+            app = c.getApplicationContext();
+            start(app.getFilesDir().getAbsolutePath());
+        }
+    }
+
+    private static native void start(String dir);
+
+    static native void event(String kind, String data);
+
+    /** Runs a sync and a backup if one is due; true if something still waits. */
+    static native boolean run();
+
+    static native void stop();
+
+    /** An answer starting with "!" is an error message. */
+    static String call(String op, String a, String b, String c) {
+        try {
+            String r = dispatch(op, a, b, c);
+            return r == null ? "" : r;
+        } catch (Exception e) {
+            String m = e.getMessage();
+            return "!" + (m == null || m.isEmpty() ? e.getClass().getSimpleName() : m);
+        }
+    }
+
+    private static String dispatch(String op, String a, String b, String c) throws Exception {
+        switch (op) {
+            case "network":
+                return network();
+            case "dark":
+                return (app.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                        == Configuration.UI_MODE_NIGHT_YES ? "1" : "";
+            case "photo": {
+                Uri uri = Files.uri(new File(a));
+                Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(MediaStore.EXTRA_OUTPUT, uri);
+                i.setClipData(ClipData.newRawUri("", uri));
+                i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                return ask(i, PHOTO, "There is no camera app on this phone.");
+            }
+            case "files":
+                return ask(open("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), FILES, null);
+            case "pictures":
+                return ask(open("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICTURES, null);
+            case "backup-to":
+                return ask(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/octet-stream")
+                        .putExtra(Intent.EXTRA_TITLE, a), BACKUP_TO, null);
+            case "restore-from":
+                return ask(open("*/*"), RESTORE_FROM, null);
+            case "folder":
+                return ask(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), FOLDER, null);
+            case "open":
+                return fd(Uri.parse(a), b);
+            case "delete":
+                DocumentsContract.deleteDocument(app.getContentResolver(), Uri.parse(a));
+                return "";
+            case "hand-over": {
+                Uri uri = Files.uri(new File(a));
+                boolean share = c.equals("share");
+                Intent i = new Intent(share ? Intent.ACTION_SEND : Intent.ACTION_VIEW);
+                if (share) {
+                    i.setType(b).putExtra(Intent.EXTRA_STREAM, uri);
+                } else {
+                    i.setDataAndType(uri, b);
+                }
+                i.setClipData(ClipData.newRawUri("", uri));
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                return ask(Intent.createChooser(i, null), 0, "No app on this phone can open this file.");
+            }
+            case "schedule":
+                schedule(a.equals("1"), b.equals("1"));
+                return "";
+            case "leave": {
+                MainActivity m = activity.get();
+                if (m != null) m.runOnUiThread(() -> m.moveTaskToBack(true));
+                return "";
+            }
+            case "folder-set":
+                return folder() == null ? "" : "1";
+            case "folder-list": {
+                JSONArray l = new JSONArray();
+                try (Cursor q = children()) {
+                    while (q.moveToNext()) l.put(q.getString(1));
+                }
+                return l.toString();
+            }
+            case "folder-create": {
+                Uri f = DocumentsContract.createDocument(
+                        app.getContentResolver(), folderDocument(), "application/octet-stream", a);
+                if (f == null) throw new FileNotFoundException("The backup folder cannot be written to.");
+                return fd(f, "w");
+            }
+            case "folder-open":
+                return fd(child(a), "r");
+            case "folder-delete":
+                DocumentsContract.deleteDocument(app.getContentResolver(), child(a));
+                return "";
+            default:
+                throw new IllegalArgumentException(op);
+        }
+    }
+
+    private static Intent open(String type) {
+        return new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type);
+    }
+
+    private static String ask(Intent i, int code, String none) {
+        MainActivity m = activity.get();
+        if (m == null) throw new IllegalStateException("The app is not open.");
+        m.runOnUiThread(() -> {
+            try {
+                if (code == 0) m.startActivity(i);
+                else m.startActivityForResult(i, code);
+            } catch (RuntimeException e) {
+                event("problem", none != null ? none : "This phone has no app for choosing files.");
+            }
+        });
+        return "";
+    }
+
+    /** The descriptor's owner is the caller from here on. */
+    private static String fd(Uri uri, String mode) throws Exception {
+        ParcelFileDescriptor p = app.getContentResolver().openFileDescriptor(uri, mode);
+        if (p == null) throw new FileNotFoundException("The file cannot be opened.");
+        return Integer.toString(p.detachFd());
+    }
+
+    private static String network() {
+        ConnectivityManager cm = app.getSystemService(ConnectivityManager.class);
+        NetworkCapabilities n = cm.getNetworkCapabilities(cm.getActiveNetwork());
+        if (n == null) return "";
+        return n.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ? "free" : "metered";
+    }
+
+    // ---- the folder for scheduled backups ----
+
+    static void setFolder(Uri tree) {
+        ContentResolver r = app.getContentResolver();
+        int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION;
+        r.takePersistableUriPermission(tree, flags);
+        Uri old = folder();
+        app.getSharedPreferences("bridge", 0).edit().putString("folder", tree.toString()).apply();
+        if (old != null && !old.equals(tree)) {
+            try {
+                r.releasePersistableUriPermission(old, flags);
+            } catch (SecurityException e) {
+                // the permission was already gone
+            }
+        }
+    }
+
+    private static Uri folder() {
+        String s = app.getSharedPreferences("bridge", 0).getString("folder", null);
+        return s == null ? null : Uri.parse(s);
+    }
+
+    static Uri folderDocument() throws FileNotFoundException {
+        Uri t = folder();
+        if (t == null) throw new FileNotFoundException("No folder was chosen for backups.");
+        return DocumentsContract.buildDocumentUriUsingTree(t, DocumentsContract.getTreeDocumentId(t));
+    }
+
+    private static Cursor children() throws FileNotFoundException {
+        Uri t = folder();
+        if (t == null) throw new FileNotFoundException("No folder was chosen for backups.");
+        Uri list = DocumentsContract.buildChildDocumentsUriUsingTree(t, DocumentsContract.getTreeDocumentId(t));
+        Cursor q = app.getContentResolver().query(
+                list, new String[] {Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME}, null, null, null);
+        if (q == null) throw new FileNotFoundException("The backup folder is not available.");
+        return q;
+    }
+
+    private static Uri child(String name) throws FileNotFoundException {
+        try (Cursor q = children()) {
+            while (q.moveToNext()) {
+                if (name.equals(q.getString(1))) {
+                    return DocumentsContract.buildDocumentUriUsingTree(folder(), q.getString(0));
+                }
+            }
+        }
+        throw new FileNotFoundException(name + " is not in the backup folder.");
+    }
+
+    // ---- background work ----
+
+    private static void schedule(boolean waiting, boolean backups) {
+        JobScheduler s = app.getSystemService(JobScheduler.class);
+        // scheduling a job again would stop it if it is running, so only if it is not there
+        if (!waiting) {
+            s.cancel(JOB_SEND);
+        } else if (s.getPendingJob(JOB_SEND) == null) {
+            s.schedule(job(JOB_SEND)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setBackoffCriteria(30_000, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
+                    .build());
+        }
+        if (s.getPendingJob(JOB_REFRESH) == null) {
+            s.schedule(job(JOB_REFRESH)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPeriodic(6 * HOUR)
+                    .build());
+        }
+        if (!backups) {
+            s.cancel(JOB_BACKUP);
+        } else if (s.getPendingJob(JOB_BACKUP) == null) {
+            s.schedule(job(JOB_BACKUP).setRequiresBatteryNotLow(true).setPeriodic(6 * HOUR).build());
+        }
+    }
+
+    private static JobInfo.Builder job(int id) {
+        // persisted: also after the phone was restarted
+        return new JobInfo.Builder(id, new ComponentName(app, SyncJob.class)).setPersisted(true);
+    }
+}

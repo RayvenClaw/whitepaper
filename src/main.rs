@@ -49,9 +49,14 @@ struct Cli {
 enum Cmd {
     /// Run the server (default)
     Serve,
-    /// Import a paperless-ngx exporter bundle (or a whitepaper export)
+    /// Import a paperless-ngx exporter bundle, a whitepaper export, or a backup file of the Android app
     Import {
+        /// directory with manifest.json, or a whitepaper-phone-….tar.zst[.age] file
+        #[arg(value_name = "DIR|FILE")]
         dir: std::path::PathBuf,
+        /// file containing the passphrase of an encrypted backup file (or PAPERLESS_BACKUP_PASSPHRASE)
+        #[arg(long)]
+        passphrase_file: Option<std::path::PathBuf>,
         /// import even if checksums fail or the database is not empty
         #[arg(long)]
         force: bool,
@@ -389,9 +394,21 @@ async fn main() -> Result<()> {
             let st = state_from_env().await?;
             migrate::export(&st, &dir).await?;
         }
-        Cmd::Import { dir, force } => {
+        Cmd::Import {
+            dir,
+            passphrase_file,
+            force,
+        } => {
             let st = state_from_env().await?;
-            migrate::import(&st, &dir, force).await?;
+            if dir.is_file() {
+                let pass = match passphrase_file {
+                    Some(p) => Some(std::fs::read_to_string(p)?.trim().to_string()),
+                    None => backup::local_passphrase(&st.cfg),
+                };
+                migrate::import_phone_backup(&st, &dir, pass.as_deref(), force).await?;
+            } else {
+                migrate::import(&st, &dir, force).await?;
+            }
         }
     }
     Ok(())

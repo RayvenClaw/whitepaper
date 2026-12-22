@@ -1,0 +1,106 @@
+# Checks the Android app, builds and signs its APK, and attaches it to the release of the tag.
+#
+# Runs only when a v* tag is pushed, next to the `container` workflow: a failure here does not keep the
+# server image from being published. The APK's version is the tag (v1.2.3 -> 1.2.3, code 1002003).
+#
+# Repository secrets:
+#   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD   the signing key; `sh mobile/new-signing-key.sh DIR` makes one.
+#       Always the same: Android installs an update only over an app signed with the same key.
+#   RELEASE_TOKEN   only if the job's own token may not write releases: a personal access token with write:repository.
+#
+# As in container.yaml, jobs use the runner host's Docker daemon without bind mounts: sources go in as a
+# tar stream on stdin, the APK comes out on stdout.
+name: android
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ gitea.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # Through the environment, never spliced into a script's text: a tag name may hold `$(...)`.
+      VERSION: ${{ gitea.ref_name }}
+      IMAGE: whitepaper-mobile-dev:ci-${{ gitea.run_id }}
+      # Crates and build output persist between runs, see RUST_CACHE in container.yaml.
+      CACHE: >-
+        -v whitepaper-ci-mobile-cargo:/cargo
+        -v whitepaper-ci-mobile-target:/target
+        -e CARGO_INCREMENTAL=0
+        -e CARGO_PROFILE_DEV_DEBUG=line-tables-only
+      SANDBOX: --rm -i --cap-drop ALL --security-opt no-new-privileges
+    steps:
+      # First: a missing key should fail in seconds, not after the build.
+      - name: Check the version tag and the signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -eu
+          printf '%s' "$VERSION" | grep -Eq '^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}([-+.][0-9A-Za-z._+-]{1,60})?$' \
+            || { echo "::error::The app needs a tag like v1.2.3, not $VERSION"; exit 1; }
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Repository secrets ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD are not set. Make a key with: sh mobile/new-signing-key.sh DIRECTORY"
+            exit 1
+          fi
+      - name: Check out
+        env:
+          GITEA_TOKEN: ${{ gitea.token }}
+        run: |
+          set -eu
+          git init -q .
+          auth=$(printf 'x-access-token:%s' "$GITEA_TOKEN" | base64 | tr -d '\n')
+          git -c http.extraHeader="Authorization: Basic $auth" fetch -q --depth 1 \
+            "${{ gitea.server_url }}/${{ gitea.repository }}.git" "${{ gitea.sha }}"
+          git checkout -q FETCH_HEAD
+      - name: Build the toolchain image
+        run: docker build -q -f docker/mobile.Dockerfile -t "$IMAGE" .
+      - name: Trim the build cache
+        run: |
+          docker run $SANDBOX --network none $CACHE "$IMAGE" \
+            sh -euc 'mb=$(du -sm /target | cut -f1); echo "build cache: ${mb} MB"
+              if [ "$mb" -gt 10240 ]; then find /target -mindepth 1 -delete; echo "build cache cleared"; fi' </dev/null
+      - name: fmt, deny
+        run: |
+          git archive HEAD:mobile | docker run $SANDBOX $CACHE "$IMAGE" \
+            sh -euc 'mkdir /tmp/src && tar -x -m -C /tmp/src && cd /tmp/src && sh check.sh lint'
+      # tests keep their databases under /tmp: in memory, because the runner's disk is slow to sync
+      - name: clippy, tests
+        run: |
+          git archive HEAD:mobile | docker run $SANDBOX $CACHE \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777,size=2g "$IMAGE" \
+            sh -euc 'mkdir /tmp/src && tar -x -m -C /tmp/src && cd /tmp/src && sh check.sh build'
+      - name: Build the APK
+        run: |
+          set -eu
+          git archive HEAD:mobile | docker run $SANDBOX $CACHE -e VERSION "$IMAGE" \
+            sh -euc 'mkdir /tmp/src && tar -x -m -C /tmp/src && cd /tmp/src && sh build-apk.sh /tmp/app.apk >&2 && cat /tmp/app.apk' >unsigned.apk
+      # Apart from the build and without a network: only Android's own tool sees the key.
+      - name: Sign the APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -eu
+          tar -c unsigned.apk -C mobile sign-apk.sh | docker run $SANDBOX --network none --tmpfs /key:mode=1777 \
+            -e KEYSTORE_BASE64 -e KEYSTORE_PASSWORD "$IMAGE" \
+            sh -euc 'cd /tmp && tar -x && printf %s "$KEYSTORE_BASE64" | base64 -d >/key/key.p12
+              KEYSTORE=/key/key.p12 sh sign-apk.sh unsigned.apk /tmp/signed.apk >&2 && cat /tmp/signed.apk' >"whitepaper-$VERSION.apk"
+          sha256sum "whitepaper-$VERSION.apk" | tee "whitepaper-$VERSION.apk.sha256"
+      - name: Attach the APK to the release
+        env:
+          TOKEN: ${{ secrets.RELEASE_TOKEN || gitea.token }}
+          API: ${{ gitea.server_url }}/api/v1/repos/${{ gitea.repository }}
+        run: TAG="$VERSION" sh mobile/attach-release.sh "whitepaper-$VERSION.apk" "whitepaper-$VERSION.apk.sha256"
+      - name: Remove the image
+        if: always()
+        run: docker image rm -f "$IMAGE" || true

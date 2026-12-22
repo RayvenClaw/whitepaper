@@ -1,0 +1,2467 @@
+//! What the screens do. Lives on the screen's thread; everything slow runs on others.
+use crate::{
+    App, Corner, Page, Pair, Palette, PickItem, ScanPage, Tag, Theme, ThemeChoice, Typing, Ui,
+    UploadRow, UploadState, ViewChip,
+    docs::{DocModel, to_buffer},
+    phone::{Event, Incoming, Phone},
+    viewer::Pages,
+};
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Map, Value, json};
+use slint::{
+    Color, ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
+};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    fs::File,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+use whitepaper_mobile_core::{
+    Engine, Store,
+    api::{self, NetError},
+    backup, render, scan,
+    store::{DocDetail, Entity, Filter, Order},
+    sync::{Outcome, Progress},
+    tls, util,
+};
+
+thread_local! {
+    static CTL: RefCell<Option<Rc<Ctl>>> = const { RefCell::new(None) };
+    /// What to do with the answers of other threads; these closures never leave this thread.
+    static ANSWERS: RefCell<HashMap<u64, Answer>> = Default::default();
+}
+type Answer = Box<dyn FnOnce(&Rc<Ctl>, Box<dyn Any>)>;
+
+/// Run `f` on the screen's thread, if there is a screen.
+pub fn on_screen(f: impl FnOnce(&Rc<Ctl>) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let c = CTL.with_borrow(|c| c.clone());
+        if let Some(c) = c {
+            f(&c);
+        }
+    });
+}
+
+/// What happened before the screen was there, e.g. files shared to an app that was closed.
+static EARLY: Mutex<Option<Vec<Event>>> = Mutex::new(Some(Vec::new()));
+
+pub fn event(e: Event) {
+    if let Some(early) = &mut *EARLY.lock().unwrap_or_else(|e| e.into_inner()) {
+        early.push(e);
+        return;
+    }
+    on_screen(move |c| c.event(e));
+}
+
+/// The page to return to when the window is made anew in the same process.
+static TAB: Mutex<Page> = Mutex::new(Page::Documents);
+
+/// The window is gone. What happens until there is another one is kept for it.
+pub fn closed() {
+    let c = CTL.take();
+    if let Some(c) = &c {
+        let p = c.ui().get_page();
+        let tab = [Page::Scan, Page::Uploads, Page::Settings]
+            .into_iter()
+            .find(|t| *t == p);
+        *TAB.lock().unwrap_or_else(|e| e.into_inner()) = tab.unwrap_or(Page::Documents);
+    }
+    EARLY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_default();
+    ANSWERS.take();
+    drop(c);
+}
+
+fn wrap<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+    done: impl FnOnce(&Rc<Ctl>, T) + 'static,
+) -> impl FnOnce() + Send + 'static {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    ANSWERS.with_borrow_mut(|a| {
+        a.insert(
+            id,
+            Box::new(move |c, v| {
+                if let Ok(v) = v.downcast::<T>() {
+                    done(c, *v);
+                }
+            }),
+        )
+    });
+    move || {
+        let v = work();
+        on_screen(move |c| {
+            let f = ANSWERS.with_borrow_mut(|a| a.remove(&id));
+            if let Some(f) = f {
+                f(c, Box::new(v));
+            }
+        });
+    }
+}
+
+/// A thread doing one thing after the other.
+pub struct Worker(mpsc::Sender<Box<dyn FnOnce() + Send>>);
+impl Worker {
+    pub fn new(name: &str) -> Worker {
+        let (tx, rx) = mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                for f in rx {
+                    // one broken document must not end the thread
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+                }
+            })
+            .expect("start a thread");
+        Worker(tx)
+    }
+    pub fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&Rc<Ctl>, T) + 'static,
+    ) {
+        let _ = self.0.send(Box::new(wrap(work, done)));
+    }
+}
+
+type DialogAnswer = Box<dyn FnOnce(&Rc<Ctl>, Option<String>)>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum PickFor {
+    FilterTags,
+    FilterCorrespondent,
+    FilterType,
+    EditTags,
+    EditCorrespondent,
+    EditType,
+    ScanTags,
+}
+struct Pick {
+    what: PickFor,
+    all: Vec<Entity>,
+    chosen: Vec<i64>,
+}
+
+#[derive(Clone, Default)]
+struct Edit {
+    doc: i64,
+    title: String,
+    date: String,
+    correspondent: Option<i64>,
+    document_type: Option<i64>,
+    tags: Vec<i64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Nothing,
+    Doc(i64),
+    Upload(i64),
+}
+
+pub struct Ctl {
+    pub app: App,
+    engine: Arc<Engine>,
+    phone: Arc<dyn Phone>,
+    db: Worker,
+    pictures: Worker,
+    pub docs: Rc<DocModel>,
+    pub pages: Pages,
+    filter: RefCell<Filter>,
+    dialog: RefCell<Option<DialogAnswer>>,
+    pick: RefCell<Option<Pick>>,
+    shown: Cell<Shown>,
+    detail: RefCell<Option<DocDetail>>,
+    edit: RefCell<(Edit, Edit)>,
+    scan_tags: RefCell<Vec<i64>>,
+    scan_models: (Rc<VecModel<ScanPage>>, RefCell<HashMap<i64, scan::Page>>),
+    corner: RefCell<Option<scan::Page>>,
+    /// Counts previews asked for; only the last answer is shown.
+    corner_job: Cell<u64>,
+    /// The page "Retake" is for.
+    names: RefCell<HashMap<(&'static str, i64), Entity>>,
+    banner: Cell<Banner>,
+    stop_backup: Arc<AtomicBool>,
+    toast_timer: Timer,
+    search_timer: Timer,
+    tick: Timer,
+    refresh_queued: Cell<bool>,
+    /// What the running sync was doing when the list was last read.
+    step: RefCell<(String, usize)>,
+    soon: Timer,
+    /// Failed syncs in a row, and when to try again on our own.
+    pause: Cell<(u32, i64)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+enum Banner {
+    #[default]
+    None,
+    SignIn,
+    Held,
+    Notice(i64),
+    Storage,
+}
+
+fn ids(v: &[i64]) -> Value {
+    json!(v)
+}
+
+fn hex_color(s: &str) -> Option<Color> {
+    let n = u32::from_str_radix(s.strip_prefix('#')?, 16).ok()?;
+    (s.len() == 7).then(|| Color::from_argb_encoded(0xff00_0000 | n))
+}
+
+fn tag(e: &Entity) -> Tag {
+    let bg = hex_color(&e.color).unwrap_or(Color::from_rgb_u8(0xa6, 0xce, 0xe3));
+    let light = 0.299 * bg.red() as f32 + 0.587 * bg.green() as f32 + 0.114 * bg.blue() as f32;
+    Tag {
+        id: e.id as i32,
+        name: e.name.as_str().into(),
+        bg,
+        fg: if light > 140.0 {
+            Color::from_rgb_u8(0x1c, 0x1b, 0x19)
+        } else {
+            Color::from_rgb_u8(255, 255, 255)
+        },
+    }
+}
+
+fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
+    ModelRc::from(Rc::new(VecModel::from(v)))
+}
+
+/// Text in pieces of whole lines, about a screenful each.
+pub fn pieces(text: &str) -> ModelRc<SharedString> {
+    let mut out: Vec<String> = vec![];
+    for line in text.lines() {
+        // text without line breaks exists too
+        let chars: Vec<char> = line.chars().collect();
+        for (n, part) in chars
+            .chunks(1000)
+            .map(|c| c.iter().collect::<String>())
+            .enumerate()
+        {
+            match out
+                .last_mut()
+                .filter(|l| n == 0 && l.len() + part.len() < 1000)
+            {
+                Some(l) => {
+                    l.push('\n');
+                    l.push_str(&part);
+                }
+                None => out.push(part),
+            }
+        }
+        if chars.is_empty()
+            && let Some(l) = out.last_mut()
+        {
+            l.push('\n');
+        }
+    }
+    model(out.iter().map(SharedString::from).collect())
+}
+
+/// Whether an edit from `before` to `now` put in the last word of the field that had the focus before.
+fn stray(before: &str, now: &str, left: &str) -> bool {
+    let word = left.split_whitespace().next_back().unwrap_or("");
+    if word.chars().count() < 2 || now.len() != before.len() + word.len() {
+        return false;
+    }
+    now.match_indices(word).any(|(i, _)| {
+        before.get(..i) == Some(&now[..i]) && before.get(i..) == Some(&now[i + word.len()..])
+    })
+}
+
+fn default_scan_title() -> String {
+    format!("Scan {}", util::local_time(&util::now()).replace(':', "."))
+}
+
+/// Put files from outside into the queue; returns how many and what went wrong.
+fn enqueue(s: &mut Store, files: Vec<Incoming>) -> (usize, Option<String>) {
+    let (mut n, mut problem) = (0, None);
+    for f in files {
+        let res = (|| -> Result<()> {
+            let mut head = [0u8; 64];
+            let k = std::io::Read::read(&mut File::open(&f.path)?, &mut head)?;
+            let mime = render::sniff(&head[..k], &f.name)
+                .map(str::to_string)
+                .unwrap_or(f.mime.clone());
+            s.enqueue(&mut File::open(&f.path)?, &f.name, &mime, None, &[])?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&f.path);
+        match res {
+            Ok(()) => n += 1,
+            Err(e) => problem = Some(format!("{}: {e:#}", f.name)),
+        }
+    }
+    (n, problem)
+}
+
+impl Ctl {
+    /// Build the window and fill it. Call on the thread that runs the event loop.
+    pub fn start(engine: Arc<Engine>, phone: Arc<dyn Phone>) -> Result<Rc<Ctl>> {
+        let app = App::new()?;
+        let c = Rc::new(Ctl {
+            app,
+            engine,
+            phone,
+            db: Worker::new("library"),
+            pictures: Worker::new("pictures"),
+            docs: Rc::new(DocModel::new()),
+            pages: Pages::new(),
+            filter: Default::default(),
+            dialog: Default::default(),
+            pick: Default::default(),
+            shown: Cell::new(Shown::Nothing),
+            detail: Default::default(),
+            edit: Default::default(),
+            scan_tags: Default::default(),
+            scan_models: Default::default(),
+            corner: Default::default(),
+            corner_job: Default::default(),
+            names: Default::default(),
+            banner: Default::default(),
+            stop_backup: Default::default(),
+            toast_timer: Default::default(),
+            search_timer: Default::default(),
+            tick: Default::default(),
+            refresh_queued: Default::default(),
+            step: Default::default(),
+            soon: Default::default(),
+            pause: Default::default(),
+        });
+        CTL.set(Some(c.clone()));
+        c.connect_callbacks();
+        c.app
+            .global::<Typing>()
+            .on_stray(|a, b, l| stray(&a, &b, &l));
+        let ui = c.ui();
+        ui.set_docs(ModelRc::from(c.docs.clone()));
+        ui.set_scan_pages(ModelRc::from(c.scan_models.0.clone()));
+        ui.set_version(
+            option_env!("APP_VERSION")
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .into(),
+        );
+        ui.set_scan_title(default_scan_title().into());
+
+        let s = c.engine.store()?;
+        c.load_settings(&s);
+        let known = s.get("token").is_some() || s.counts()?.docs > 0 || s.get("root").is_some();
+        ui.set_page(if known {
+            Page::Documents
+        } else {
+            Page::Connect
+        });
+        ui.set_has_library(known);
+        // the database in the first frame, not a moment later
+        c.refresh_now()?;
+        let weak = Rc::downgrade(&c);
+        c.tick
+            .start(TimerMode::Repeated, Duration::from_secs(30), move || {
+                if let Some(c) = weak.upgrade() {
+                    c.on_tick();
+                }
+            });
+        // a photo taken while Android had ended the app
+        c.take_over_photo();
+        c.load_scan();
+        c.reschedule();
+        let early = EARLY.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for e in early.into_iter().flatten() {
+            c.event(e);
+        }
+        Ok(c)
+    }
+
+    fn ui(&self) -> Ui<'_> {
+        self.app.global::<Ui>()
+    }
+
+    fn connect_callbacks(self: &Rc<Self>) {
+        let ui = self.ui();
+        macro_rules! on {
+            ($set:ident, |$c:ident $(, $a:ident)*| $body:expr) => {{
+                let w = Rc::downgrade(self);
+                ui.$set(move |$($a),*| {
+                    if let Some($c) = w.upgrade() { $body; }
+                });
+            }};
+        }
+        on!(on_dialog_answer, |c, yes| c.answer(yes));
+        on!(on_go, |c, p| c.go(p));
+        on!(on_back, |c| c.back());
+        on!(on_connect, |c| c.sign_in(false, None));
+        on!(on_restore_instead, |c| c.pick_restore());
+        on!(on_query_changed, |c, _t| {
+            let w = Rc::downgrade(&c);
+            // while typing, not for every letter
+            c.search_timer.start(
+                TimerMode::SingleShot,
+                Duration::from_millis(150),
+                move || {
+                    if let Some(c) = w.upgrade() {
+                        c.filter.borrow_mut().text = c.ui().get_query().trim().to_string();
+                        c.refresh();
+                    }
+                },
+            );
+        });
+        on!(on_open_doc, |c, id| c.open_doc(id as i64));
+        on!(on_open_filter, |c| c.go(Page::Filter));
+        on!(on_sync, |c| c.sync(true));
+        on!(on_banner_clicked, |c| c.banner_action(true));
+        on!(on_banner_second_clicked, |c| c.banner_action(false));
+        on!(on_set_filter_inbox, |c, v| c.change_filter(|f| f.inbox = v));
+        on!(on_set_filter_on_phone, |c, v| c
+            .change_filter(|f| f.on_phone = v));
+        on!(on_toggle_view, |c, id| {
+            let id = id as i64;
+            let usable = c
+                .ui()
+                .get_views()
+                .iter()
+                .any(|v| v.id as i64 == id && v.usable);
+            if usable {
+                c.change_filter(|f| f.view = (f.view != Some(id)).then_some(id));
+            } else {
+                c.toast("This view has a condition that only the web interface can apply.");
+            }
+        });
+        on!(on_reviewed, |c| c.reviewed());
+        on!(on_set_order, |c, i| {
+            c.change_filter(|f| {
+                f.order = [Order::Created, Order::Added, Order::Title][i.clamp(0, 2) as usize]
+            })
+        });
+        on!(on_clear_filter, |c, what| c.change_filter(|f| {
+            match what.as_str() {
+                "tags" => f.tags.clear(),
+                "correspondent" => f.correspondent = None,
+                "type" => f.document_type = None,
+                _ => {
+                    *f = Filter {
+                        text: f.text.clone(),
+                        order: f.order,
+                        ..Default::default()
+                    }
+                }
+            }
+        }));
+        on!(on_pick, |c, what| c.open_pick(&what));
+        on!(on_pick_query_changed, |c, _t| c.show_pick());
+        on!(on_pick_toggle, |c, id| c.toggle_pick(id as i64));
+        on!(on_pick_done, |c, yes| c.close_pick(yes));
+        on!(on_view_moved, |c, y, h, w| c.pages.moved(&c, y, h, w));
+        on!(on_toggle_keep, |c| c.toggle_keep());
+        on!(on_share_doc, |c| c.hand_over(true));
+        on!(on_open_elsewhere, |c| c.hand_over(false));
+        on!(on_edit_doc, |c| c.start_edit());
+        on!(on_delete_doc, |c| c.delete_doc());
+        on!(on_add_note, |c, t| c.add_note(t.to_string()));
+        on!(on_save_edit, |c| c.save_edit());
+        on!(on_scan_photo, |c| c.photograph(None));
+        on!(on_scan_pictures, |c| c.ask_phone(|p| p.pick_files(true)));
+        on!(on_scan_edit, |c, id| c.open_corners(id as i64));
+        on!(on_scan_move, |c, id, by| {
+            c.scan_change(move |s| s.move_scan_page(id as i64, by as i64))
+        });
+        on!(on_scan_turn, |c, id| c.scan_change(move |s| {
+            let mut p = s
+                .scan_pages()?
+                .into_iter()
+                .find(|p| p.id == id as i64)
+                .context("this page is gone")?;
+            p.turns = (p.turns + 1) % 4;
+            s.set_scan_page(&p)
+        }));
+        on!(on_scan_remove, |c, id| c.ask(
+            "Remove this page?",
+            "",
+            "Remove",
+            true,
+            move |c| { c.scan_change(move |s| s.remove_scan_page(id as i64)) }
+        ));
+        on!(on_scan_save, |c| c.save_scan());
+        on!(on_scan_discard, |c| c.ask(
+            "Discard this scan?",
+            "All its pages are removed.",
+            "Discard",
+            true,
+            |c| {
+                c.scan_change(|s| {
+                    for p in s.scan_pages()? {
+                        s.remove_scan_page(p.id)?;
+                    }
+                    Ok(())
+                })
+            }
+        ));
+        on!(on_corner_whole, |c| c.set_corners(scan::WHOLE));
+        on!(on_corner_find, |c| c.find_corners());
+        on!(on_corner_retake, |c| {
+            let id = c.corner.borrow().as_ref().map(|p| p.id);
+            c.photograph(id)
+        });
+        on!(on_corner_save, |c| c.save_corners());
+        on!(on_corner_show, |c, tab| c.show_corner_tab(tab));
+        on!(on_add_files, |c| c.ask_phone(|p| p.pick_files(false)));
+        on!(on_upload_open, |c, id| c.open_upload(id as i64));
+        on!(on_upload_again, |c, id| c.with_store(
+            move |s| s.upload_again(id as i64),
+            |c, r| {
+                c.report(r);
+                c.sync(true);
+            }
+        ));
+        on!(on_upload_remove, |c, id| c.remove_upload(id as i64));
+        on!(on_set_keep_all, |c, v| c.set_keep_all(v));
+        on!(on_set_metered, |c, v| c
+            .setting("metered_files", if v { "1" } else { "0" }));
+        on!(on_set_theme, |c, t| c.setting(
+            "theme",
+            match t {
+                ThemeChoice::Light => "light",
+                ThemeChoice::Dark => "dark",
+                _ => "system",
+            }
+        ));
+        on!(on_sign_out, |c| c.sign_out());
+        on!(on_sign_in_again, |c| c.show_connect());
+        on!(on_backup_now, |c| {
+            let name = backup::file_name(!c.ui().get_passphrase().is_empty());
+            c.ask_phone(move |p| p.pick_backup_target(&name))
+        });
+        on!(on_backup_restore, |c| c.pick_restore());
+        on!(on_backup_set_every, |c, i| {
+            c.setting(
+                "backup_every",
+                ["off", "daily", "weekly"][i.clamp(0, 2) as usize],
+            );
+            if i > 0 && c.phone.folder().is_none() {
+                c.ask_phone(|p| p.pick_folder());
+            }
+        });
+        on!(on_backup_pick_folder, |c| c.ask_phone(|p| p.pick_folder()));
+        on!(on_backup_set_keep, |c, n| c
+            .setting("backup_keep", &n.to_string()));
+        on!(on_backup_set_passphrase, |c, t| c
+            .setting("backup_passphrase", &t));
+        on!(on_backup_stop, |c| c
+            .stop_backup
+            .store(true, Ordering::Relaxed));
+    }
+
+    // ---- basics ----
+
+    fn with_store<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+        done: impl FnOnce(&Rc<Ctl>, Result<T>) + 'static,
+    ) {
+        let e = self.engine.clone();
+        self.db
+            .run(move || e.store().and_then(|mut s| work(&mut s)), done);
+    }
+
+    fn report<T>(self: &Rc<Self>, r: Result<T>) -> Option<T> {
+        match r {
+            Ok(v) => {
+                self.refresh();
+                Some(v)
+            }
+            Err(e) => {
+                self.toast(&format!("{e:#}"));
+                None
+            }
+        }
+    }
+
+    pub fn toast(&self, text: &str) {
+        self.ui().set_toast(text.into());
+        let app = self.app.as_weak();
+        self.toast_timer
+            .start(TimerMode::SingleShot, Duration::from_secs(5), move || {
+                if let Some(a) = app.upgrade() {
+                    a.global::<Ui>().set_toast("".into());
+                }
+            });
+    }
+
+    fn ask_phone(&self, f: impl FnOnce(&dyn Phone) -> Result<()>) {
+        if let Err(e) = f(&*self.phone) {
+            self.toast(&format!("{e:#}"));
+        }
+    }
+
+    fn ask(
+        self: &Rc<Self>,
+        title: &str,
+        text: &str,
+        confirm: &str,
+        danger: bool,
+        yes: impl FnOnce(&Rc<Ctl>) + 'static,
+    ) {
+        self.dialog(title, text, confirm, danger, false, move |c, a| {
+            if a.is_some() {
+                yes(c)
+            }
+        });
+    }
+
+    /// `answer` gets `None` for cancel, else what was typed (empty without an input field).
+    fn dialog(
+        &self,
+        title: &str,
+        text: &str,
+        confirm: &str,
+        danger: bool,
+        input: bool,
+        answer: impl FnOnce(&Rc<Ctl>, Option<String>) + 'static,
+    ) {
+        let ui = self.ui();
+        ui.set_dialog_title(title.into());
+        ui.set_dialog_text(text.into());
+        ui.set_dialog_confirm(confirm.into());
+        ui.set_dialog_cancel("Cancel".into());
+        ui.set_dialog_danger(danger);
+        ui.set_dialog_input(input);
+        ui.set_dialog_value("".into());
+        *self.dialog.borrow_mut() = Some(Box::new(answer));
+        ui.set_dialog_open(true);
+    }
+
+    fn answer(self: &Rc<Self>, yes: bool) {
+        let ui = self.ui();
+        ui.set_dialog_open(false);
+        let value = ui.get_dialog_value().to_string();
+        ui.set_dialog_value("".into());
+        let f = self.dialog.borrow_mut().take();
+        if let Some(f) = f {
+            f(self, yes.then_some(value));
+        }
+    }
+
+    fn go(self: &Rc<Self>, p: Page) {
+        self.ui().set_page(p);
+        if matches!(p, Page::Settings | Page::Backup | Page::Uploads) {
+            self.refresh();
+        }
+    }
+
+    pub fn back(self: &Rc<Self>) {
+        let ui = self.ui();
+        if ui.get_dialog_open() {
+            return self.answer(false);
+        }
+        if ui.get_pick_open() {
+            return self.close_pick(false);
+        }
+        match ui.get_page() {
+            Page::Documents => {
+                if !ui.get_query().is_empty() {
+                    ui.set_query("".into());
+                    self.change_filter(|f| f.text.clear());
+                } else {
+                    self.phone.leave();
+                }
+            }
+            Page::Connect => {
+                if ui.get_has_library() {
+                    ui.set_page(Page::Documents)
+                } else {
+                    self.phone.leave()
+                }
+            }
+            Page::Document => {
+                self.pages.close();
+                let to = if ui.get_doc_is_upload() {
+                    Page::Uploads
+                } else {
+                    Page::Documents
+                };
+                self.shown.set(Shown::Nothing);
+                self.go(to);
+            }
+            Page::Edit => {
+                if self.edit_differs() {
+                    self.ask("Discard your changes?", "", "Discard", true, |c| {
+                        c.ui().set_page(Page::Document)
+                    });
+                } else {
+                    ui.set_page(Page::Document);
+                }
+            }
+            Page::Corners => ui.set_page(Page::Scan),
+            Page::Backup | Page::About => self.go(Page::Settings),
+            _ => ui.set_page(Page::Documents),
+        }
+    }
+
+    pub fn event(self: &Rc<Self>, e: Event) {
+        match e {
+            Event::Back => self.back(),
+            Event::Problem(m) => self.toast(&m),
+            Event::Network => {
+                self.pause.set((0, 0));
+                self.sync_soon();
+            }
+            Event::Resumed => {
+                self.sync_soon();
+                self.refresh();
+            }
+            Event::Dark => self.apply_theme(),
+            Event::Photo => self.take_over_photo(),
+            Event::Pictures(l) => {
+                self.ui().set_scan_busy(true);
+                let e = self.engine.clone();
+                self.pictures.run(
+                    move || {
+                        let mut problem = None;
+                        for f in l {
+                            let r = e.store().and_then(|mut s| s.add_scan_photo(&f.path, None));
+                            let _ = std::fs::remove_file(&f.path);
+                            if let Err(e) = r {
+                                problem = Some(format!("{}: {e:#}", f.name));
+                            }
+                        }
+                        problem
+                    },
+                    |c, problem| {
+                        c.ui().set_scan_busy(false);
+                        if let Some(p) = problem {
+                            c.toast(&p);
+                        }
+                        c.load_scan();
+                    },
+                );
+            }
+            Event::Files(l) => {
+                let total = l.len();
+                self.with_store(
+                    move |s| Ok(enqueue(s, l)),
+                    move |c, r| {
+                        let Some((n, problem)) = c.report(r) else {
+                            return;
+                        };
+                        match problem {
+                            Some(p) => c.toast(&format!("{n} of {total} files added. {p}")),
+                            None if c.phone.network().is_none() => {
+                                c.toast("Waiting for a connection. The upload starts by itself.")
+                            }
+                            None => {}
+                        }
+                        c.ui().set_page(Page::Uploads);
+                        c.reschedule();
+                        c.sync(false);
+                    },
+                );
+            }
+            Event::BackupTo(h) => self.backup_to(h),
+            Event::RestoreFrom(h) => self.restore_from(h, None),
+            Event::Folder(name) => {
+                self.setting("backup_folder", &name);
+                self.toast("Automatic backups go to this folder.");
+            }
+        }
+    }
+
+    // ---- showing the library ----
+
+    /// Read everything again soon; many calls in a row become one.
+    pub fn refresh(self: &Rc<Self>) {
+        if self.refresh_queued.replace(true) {
+            return;
+        }
+        let f = self.filter.borrow().clone();
+        self.with_store(
+            move |s| Snapshot::read(s, &f),
+            |c, r| {
+                c.refresh_queued.set(false);
+                match r {
+                    Ok(v) => c.show(v),
+                    Err(e) => c.toast(&format!("{e:#}")),
+                }
+            },
+        );
+    }
+
+    fn refresh_now(self: &Rc<Self>) -> Result<()> {
+        let v = Snapshot::read(&mut self.engine.store()?, &self.filter.borrow())?;
+        self.show(v);
+        Ok(())
+    }
+
+    fn show(self: &Rc<Self>, v: Snapshot) {
+        // typed on while this was being read
+        if v.filter != *self.filter.borrow() {
+            self.refresh();
+        }
+        let ui = self.ui();
+        {
+            let mut names = self.names.borrow_mut();
+            names.clear();
+            for (k, l) in &v.entities {
+                for e in l {
+                    names.insert((k, e.id), e.clone());
+                }
+            }
+        }
+        let rows = v.docs.iter().map(|d| self.doc_row(d)).collect::<Vec<_>>();
+        ui.set_doc_count(rows.len() as i32);
+        let revs = v.docs.iter().map(|d| (d.id, d.thumb.clone())).collect();
+        self.docs.set(rows, revs, &v.root);
+        ui.set_views(model(
+            v.views
+                .iter()
+                .map(|(id, name, usable)| ViewChip {
+                    id: *id as i32,
+                    name: name.as_str().into(),
+                    active: v.filter.view == Some(*id),
+                    usable: *usable,
+                })
+                .collect(),
+        ));
+        ui.set_library_empty(v.counts.docs == 0);
+        self.show_filter();
+
+        ui.set_uploads(model(v.uploads.iter().rev().map(upload_row).collect()));
+        ui.set_uploads_open((v.counts.uploads + v.counts.failed_uploads) as i32);
+        self.show_progress(&self.engine.progress());
+
+        // the open document may have changed
+        if let Shown::Doc(id) = self.shown.get() {
+            self.load_detail(id);
+        }
+
+        let c = &v.counts;
+        ui.set_storage(
+            format!(
+                "{} of {} documents are on this phone, {}.{}",
+                c.files,
+                c.docs,
+                util::human_size(c.bytes as u64),
+                if v.storage_full {
+                    " Downloads are paused: less than 500 MB of storage is free."
+                } else {
+                    ""
+                }
+            )
+            .into(),
+        );
+        ui.set_account(match (&v.server, &v.user) {
+            (Some(s), Some(u)) => format!("{u} on {}", s.trim_start_matches("https://")).into(),
+            _ => "Not connected to a server".into(),
+        });
+        let last = v.synced.as_deref().map(util::local_time);
+        let line = match (&v.sync_error, &last, &v.server) {
+            (_, _, None) => "Not connected to a server".to_string(),
+            (Some(e), Some(t), _) => format!("{e} Last synced {t}."),
+            (Some(e), None, _) => e.clone(),
+            (None, Some(t), _) => format!("Synced {t}"),
+            _ => String::new(),
+        };
+        ui.set_last_sync(line.as_str().into());
+        if !ui.get_syncing() {
+            ui.set_sync_line(line.into());
+        }
+
+        let b = if v.server.is_none() || v.signed_out {
+            Banner::SignIn
+        } else if v.held.is_some() {
+            Banner::Held
+        } else if let Some((id, _)) = v.notices.first() {
+            Banner::Notice(*id)
+        } else if v.storage_full {
+            Banner::Storage
+        } else {
+            Banner::None
+        };
+        self.banner.set(b);
+        let (text, action, second) = match b {
+            Banner::None => (String::new(), "", ""),
+            Banner::SignIn if v.server.is_none() => ("This phone is not connected to a server. Your documents can be read; new ones are kept here.".into(), "Sign in", ""),
+            Banner::SignIn => ("The server no longer accepts this phone's sign-in. Everything on the phone is kept.".into(), "Sign in again", ""),
+            Banner::Held => {
+                let (gone, all) = v.held.unwrap_or_default();
+                (
+                    format!("{gone} of the {all} documents on this phone are no longer on the server. Nothing was removed here, and the library is not updated until you decide."),
+                    "Back up",
+                    "Follow server",
+                )
+            }
+            Banner::Notice(_) => (v.notices[0].1.clone(), "OK", ""),
+            Banner::Storage => ("Less than 500 MB of storage is free, so no more files are downloaded.".into(), "Settings", ""),
+        };
+        ui.set_banner(text.into());
+        ui.set_banner_action(action.into());
+        ui.set_banner_second(second.into());
+        ui.set_banner_danger(matches!(b, Banner::Held | Banner::Notice(_)));
+
+        // backup page
+        ui.set_backup_ok(v.backup_ok.as_str().into());
+        ui.set_backup_error(
+            v.backup_error
+                .map(|e| format!("The last backup failed: {e}"))
+                .unwrap_or_default()
+                .into(),
+        );
+        ui.set_backup_line(if v.backup_ok.is_empty() {
+            "None yet".into()
+        } else {
+            v.backup_ok.lines().next().unwrap_or("").into()
+        });
+    }
+
+    fn doc_row(&self, d: &whitepaper_mobile_core::store::Doc) -> crate::DocRow {
+        let names = self.names.borrow();
+        let mut line = vec![];
+        if let Some(e) = d
+            .correspondent
+            .and_then(|i| names.get(&("correspondents", i)))
+        {
+            line.push(e.name.clone());
+        }
+        line.push(d.created.clone());
+        if let Some(e) = d
+            .document_type
+            .and_then(|i| names.get(&("document_types", i)))
+        {
+            line.push(e.name.clone());
+        }
+        crate::DocRow {
+            id: d.id as i32,
+            title: d.title.as_str().into(),
+            line: line.join(" · ").into(),
+            snippet: d.snippet.as_str().into(),
+            tags: model(
+                d.tags
+                    .iter()
+                    .filter_map(|t| names.get(&("tags", *t)))
+                    .take(4)
+                    .map(tag)
+                    .collect(),
+            ),
+            thumb: Image::default(),
+            has_thumb: false,
+            on_phone: d.on_phone,
+            keep: d.keep,
+            pending: d.pending,
+        }
+    }
+
+    fn name(&self, kind: &'static str, id: Option<i64>, none: &str) -> String {
+        match id {
+            None => none.into(),
+            Some(i) => self
+                .names
+                .borrow()
+                .get(&(kind, i))
+                .map_or(format!("#{i}"), |e| e.name.clone()),
+        }
+    }
+    fn tag_names(&self, l: &[i64], none: &str) -> SharedString {
+        if l.is_empty() {
+            return none.into();
+        }
+        l.iter()
+            .map(|t| self.name("tags", Some(*t), ""))
+            .collect::<Vec<_>>()
+            .join(", ")
+            .into()
+    }
+
+    fn change_filter(self: &Rc<Self>, f: impl FnOnce(&mut Filter)) {
+        f(&mut self.filter.borrow_mut());
+        self.show_filter();
+        self.refresh();
+    }
+
+    fn show_filter(&self) {
+        let (ui, f) = (self.ui(), self.filter.borrow());
+        ui.set_filters(f.active() as i32);
+        ui.set_filter_tags(self.tag_names(&f.tags, "Any"));
+        ui.set_filter_correspondent(self.name("correspondents", f.correspondent, "Any").into());
+        ui.set_filter_type(self.name("document_types", f.document_type, "Any").into());
+        ui.set_filter_inbox(f.inbox);
+        ui.set_filter_on_phone(f.on_phone);
+        ui.set_filter_order(f.order as i32);
+    }
+
+    // ---- choosing tags and names ----
+
+    fn open_pick(self: &Rc<Self>, what: &str) {
+        let one = |o: Option<i64>| o.into_iter().collect::<Vec<_>>();
+        let (what, title, kind, chosen) = {
+            let (f, e) = (self.filter.borrow(), self.edit.borrow());
+            match what {
+                "filter-tags" => (PickFor::FilterTags, "Tags", "tags", f.tags.clone()),
+                "filter-correspondent" => (
+                    PickFor::FilterCorrespondent,
+                    "Correspondent",
+                    "correspondents",
+                    one(f.correspondent),
+                ),
+                "filter-type" => (
+                    PickFor::FilterType,
+                    "Document type",
+                    "document_types",
+                    one(f.document_type),
+                ),
+                "edit-tags" => (PickFor::EditTags, "Tags", "tags", e.1.tags.clone()),
+                "edit-correspondent" => (
+                    PickFor::EditCorrespondent,
+                    "Correspondent",
+                    "correspondents",
+                    one(e.1.correspondent),
+                ),
+                "edit-type" => (
+                    PickFor::EditType,
+                    "Document type",
+                    "document_types",
+                    one(e.1.document_type),
+                ),
+                _ => (
+                    PickFor::ScanTags,
+                    "Tags",
+                    "tags",
+                    self.scan_tags.borrow().clone(),
+                ),
+            }
+        };
+        let ui = self.ui();
+        ui.set_pick_title(title.into());
+        ui.set_pick_many(kind == "tags");
+        ui.set_pick_query("".into());
+        self.with_store(
+            move |s| s.entities(kind),
+            move |c, r| {
+                let Some(mut all) = c.report(r) else { return };
+                // choosing nothing is a choice where a document or filter has at most one
+                if kind != "tags" {
+                    all.insert(
+                        0,
+                        Entity {
+                            id: 0,
+                            name: "None".into(),
+                            color: String::new(),
+                            count: 0,
+                            inbox: false,
+                        },
+                    );
+                }
+                *c.pick.borrow_mut() = Some(Pick { what, all, chosen });
+                c.show_pick();
+                c.ui().set_pick_open(true);
+            },
+        );
+    }
+
+    fn show_pick(&self) {
+        let ui = self.ui();
+        let q = ui.get_pick_query().to_lowercase();
+        if let Some(p) = &*self.pick.borrow() {
+            let items = p
+                .all
+                .iter()
+                .filter(|e| e.name.to_lowercase().contains(q.trim()))
+                .map(|e| PickItem {
+                    id: e.id as i32,
+                    name: e.name.as_str().into(),
+                    count: e.count as i32,
+                    color: hex_color(&e.color).unwrap_or_default(),
+                    has_color: !e.color.is_empty(),
+                    selected: p.chosen.contains(&e.id) || (e.id == 0 && p.chosen.is_empty()),
+                })
+                .collect();
+            ui.set_pick_items(model(items));
+        }
+    }
+
+    fn toggle_pick(self: &Rc<Self>, id: i64) {
+        let many = self.ui().get_pick_many();
+        if let Some(p) = &mut *self.pick.borrow_mut() {
+            if !many {
+                p.chosen = if id == 0 { vec![] } else { vec![id] };
+            } else if let Some(i) = p.chosen.iter().position(|x| *x == id) {
+                p.chosen.remove(i);
+            } else {
+                p.chosen.push(id);
+            }
+        }
+        if many {
+            self.show_pick()
+        } else {
+            self.close_pick(true)
+        }
+    }
+
+    fn close_pick(self: &Rc<Self>, apply: bool) {
+        self.ui().set_pick_open(false);
+        let Some(p) = self.pick.borrow_mut().take().filter(|_| apply) else {
+            return;
+        };
+        let one = p.chosen.first().copied();
+        match p.what {
+            PickFor::FilterTags => self.change_filter(|f| f.tags = p.chosen),
+            PickFor::FilterCorrespondent => self.change_filter(|f| f.correspondent = one),
+            PickFor::FilterType => self.change_filter(|f| f.document_type = one),
+            PickFor::EditTags => self.edit.borrow_mut().1.tags = p.chosen,
+            PickFor::EditCorrespondent => self.edit.borrow_mut().1.correspondent = one,
+            PickFor::EditType => self.edit.borrow_mut().1.document_type = one,
+            PickFor::ScanTags => *self.scan_tags.borrow_mut() = p.chosen,
+        }
+        self.show_edit();
+        self.ui()
+            .set_scan_tags(self.tag_names(&self.scan_tags.borrow(), "None"));
+    }
+
+    // ---- one document ----
+
+    fn open_doc(self: &Rc<Self>, id: i64) {
+        self.shown.set(Shown::Doc(id));
+        let ui = self.ui();
+        self.reset_view();
+        ui.set_doc_is_upload(false);
+        ui.set_doc_tab(0);
+        self.load_detail(id);
+        ui.set_page(Page::Document);
+        self.fetch_and_show(id);
+    }
+
+    fn reset_view(&self) {
+        let ui = self.ui();
+        self.pages.close();
+        ui.set_view_problem("".into());
+        ui.set_view_text(Default::default());
+        ui.set_view_loading(true);
+    }
+
+    fn fetch_and_show(self: &Rc<Self>, id: i64) {
+        let e = self.engine.clone();
+        // a thread of its own: it may download, and the others go on
+        let job = wrap(
+            move || -> Result<(PathBuf, String), NetError> {
+                let p = e.open(id)?;
+                let mime = e.store()?.outside_name(id)?.1;
+                Ok((p, mime))
+            },
+            move |c, r| {
+                if c.shown.get() != Shown::Doc(id) {
+                    return;
+                }
+                match r {
+                    Ok((p, mime)) => {
+                        c.pages.show(p, mime);
+                        c.load_detail(id);
+                    }
+                    Err(e) => {
+                        let ui = c.ui();
+                        ui.set_view_loading(false);
+                        ui.set_view_problem(match e {
+                            NetError::Offline(_) => "This file is not on this phone, and there is no connection to the server. Its details and text are here.".into(),
+                            e => e.to_string().into(),
+                        });
+                    }
+                }
+            },
+        );
+        std::thread::spawn(job);
+    }
+
+    fn load_detail(self: &Rc<Self>, id: i64) {
+        self.with_store(
+            move |s| s.detail(id),
+            move |c, r| {
+                if c.shown.get() != Shown::Doc(id) {
+                    return;
+                }
+                match r {
+                    Ok(Some(d)) => c.show_detail(d),
+                    Ok(None) => {
+                        // removed on the server meanwhile
+                        if matches!(c.ui().get_page(), Page::Document | Page::Edit) {
+                            c.toast("This document is no longer on the server.");
+                            c.pages.close();
+                            c.shown.set(Shown::Nothing);
+                            c.ui().set_page(Page::Documents);
+                        }
+                    }
+                    Err(e) => c.toast(&format!("{e:#}")),
+                }
+            },
+        );
+    }
+
+    fn show_detail(&self, d: DocDetail) {
+        let ui = self.ui();
+        ui.set_doc_title(d.doc.title.as_str().into());
+        ui.set_doc_text(if d.content.trim().is_empty() {
+            pieces("No text was recognised in this document.")
+        } else {
+            pieces(&d.content)
+        });
+        ui.set_doc_keep(d.doc.keep);
+        ui.set_doc_on_phone(d.doc.on_phone);
+        ui.set_doc_can_change(d.can_change);
+        let names = self.names.borrow();
+        let inbox = d
+            .doc
+            .tags
+            .iter()
+            .any(|t| names.get(&("tags", *t)).is_some_and(|e| e.inbox));
+        ui.set_doc_in_inbox(inbox && d.can_change);
+        ui.set_doc_tags(model(
+            d.doc
+                .tags
+                .iter()
+                .filter_map(|t| names.get(&("tags", *t)))
+                .map(tag)
+                .collect(),
+        ));
+        drop(names);
+        let mut facts = vec![
+            ("Title".to_string(), d.doc.title.clone()),
+            ("Date".into(), d.doc.created.clone()),
+            (
+                "Correspondent".into(),
+                self.name("correspondents", d.doc.correspondent, "–"),
+            ),
+            (
+                "Document type".into(),
+                self.name("document_types", d.doc.document_type, "–"),
+            ),
+        ];
+        if let Some(n) = d.doc.asn {
+            facts.push(("Archive serial number".into(), n.to_string()));
+        }
+        facts.extend(d.custom_fields.iter().cloned());
+        facts.push(("File".into(), d.file_name.clone()));
+        if let Some(p) = d.pages {
+            facts.push(("Pages".into(), p.to_string()));
+        }
+        facts.push(("Added".into(), util::local_time(&d.doc.added)));
+        facts.push((
+            "On this phone".into(),
+            d.size
+                .map_or("Only details and text".into(), util::human_size),
+        ));
+        ui.set_doc_facts(model(
+            facts
+                .into_iter()
+                .map(|(n, v)| Pair {
+                    name: n.into(),
+                    value: v.into(),
+                })
+                .collect(),
+        ));
+        ui.set_doc_notes(model(
+            d.notes
+                .iter()
+                .map(|n| Pair {
+                    name: n.text.as_str().into(),
+                    value: match (n.pending, n.user.as_str()) {
+                        (true, _) => "Not sent yet".into(),
+                        (_, "") => util::local_time(&n.created).into(),
+                        (_, u) => format!("{u}, {}", util::local_time(&n.created)).into(),
+                    },
+                })
+                .collect(),
+        ));
+        *self.detail.borrow_mut() = Some(d);
+    }
+
+    fn toggle_keep(self: &Rc<Self>) {
+        let Shown::Doc(id) = self.shown.get() else {
+            return;
+        };
+        let keep = !self.ui().get_doc_keep();
+        self.with_store(
+            move |s| s.set_keep(id, keep),
+            move |c, r| {
+                if c.report(r).is_some() {
+                    c.toast(if keep {
+                        "Always kept on this phone."
+                    } else {
+                        "No longer marked to be kept."
+                    });
+                }
+            },
+        );
+    }
+
+    fn hand_over(self: &Rc<Self>, share: bool) {
+        let shown = self.shown.get();
+        self.with_store(
+            move |s| {
+                let (from, name, mime) = match shown {
+                    Shown::Doc(id) => {
+                        let (n, m) = s.outside_name(id)?;
+                        (
+                            s.file(id, "view")
+                                .context("This file is not on this phone.")?,
+                            n,
+                            m,
+                        )
+                    }
+                    Shown::Upload(id) => {
+                        let u = s.upload(id)?.context("This upload is gone.")?;
+                        (u.path, u.name, u.mime)
+                    }
+                    Shown::Nothing => return Err(anyhow!("Nothing is open.")),
+                };
+                // a copy under its own name: the other app gets this file and no way to any other
+                let dir = s.dir.join("share");
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir)?;
+                let to = dir.join(&name);
+                std::fs::copy(from, &to)?;
+                Ok((to, name, mime))
+            },
+            move |c, r| match r.and_then(|(p, n, m)| c.phone.hand_over(&p, &n, &m, share)) {
+                Ok(()) => {}
+                Err(e) => c.toast(&format!("{e:#}")),
+            },
+        );
+    }
+
+    /// Take the inbox tags off the open document.
+    fn reviewed(self: &Rc<Self>) {
+        let tags: Option<(i64, Vec<i64>)> = self.detail.borrow().as_ref().map(|d| {
+            let names = self.names.borrow();
+            let inbox = |t: &i64| names.get(&("tags", *t)).is_some_and(|e| e.inbox);
+            let rest = d.doc.tags.iter().copied().filter(|t| !inbox(t)).collect();
+            (d.doc.id, rest)
+        });
+        if let Some((id, rest)) = tags {
+            self.with_store(
+                move |s| s.edit_tags(id, &rest),
+                |c, r| {
+                    c.after_edit(r);
+                    c.toast("Removed from the inbox.");
+                },
+            );
+        }
+    }
+
+    fn delete_doc(self: &Rc<Self>) {
+        let Shown::Doc(id) = self.shown.get() else {
+            return;
+        };
+        self.ask(
+            "Move to trash?",
+            "The document can be brought back from the trash in the web interface.",
+            "Move to trash",
+            true,
+            move |c| {
+                c.pages.close();
+                c.shown.set(Shown::Nothing);
+                c.ui().set_page(Page::Documents);
+                c.with_store(move |s| s.delete_doc(id), |c, r| c.after_edit(r));
+            },
+        );
+    }
+
+    fn after_edit(self: &Rc<Self>, r: Result<()>) {
+        if self.report(r).is_some() {
+            self.reschedule();
+            self.sync(false);
+        }
+    }
+
+    fn add_note(self: &Rc<Self>, t: String) {
+        if let Shown::Doc(id) = self.shown.get()
+            && !t.trim().is_empty()
+        {
+            self.with_store(move |s| s.add_note(id, &t), |c, r| c.after_edit(r));
+        }
+    }
+
+    fn start_edit(self: &Rc<Self>) {
+        let Some(d) = self.detail.borrow().as_ref().map(|d| d.doc.clone()) else {
+            return;
+        };
+        let e = Edit {
+            doc: d.id,
+            title: d.title,
+            date: d.created,
+            correspondent: d.correspondent,
+            document_type: d.document_type,
+            tags: d.tags,
+        };
+        let ui = self.ui();
+        ui.set_edit_title(e.title.as_str().into());
+        ui.set_edit_date(e.date.as_str().into());
+        ui.set_edit_error("".into());
+        *self.edit.borrow_mut() = (e.clone(), e);
+        self.show_edit();
+        ui.set_page(Page::Edit);
+    }
+
+    fn show_edit(&self) {
+        let (ui, e) = (self.ui(), self.edit.borrow());
+        ui.set_edit_correspondent(
+            self.name("correspondents", e.1.correspondent, "None")
+                .into(),
+        );
+        ui.set_edit_type(
+            self.name("document_types", e.1.document_type, "None")
+                .into(),
+        );
+        ui.set_edit_tags(self.tag_names(&e.1.tags, "None"));
+    }
+
+    /// The fields as they are on the screen.
+    fn edited(&self) -> (Edit, Edit) {
+        let (old, mut new) = self.edit.borrow().clone();
+        new.title = self.ui().get_edit_title().trim().to_string();
+        new.date = self.ui().get_edit_date().trim().to_string();
+        new.tags.sort();
+        (old, new)
+    }
+
+    fn edit_differs(&self) -> bool {
+        let (o, n) = self.edited();
+        (
+            o.title,
+            o.date,
+            o.correspondent,
+            o.document_type,
+            ids(&o.tags),
+        ) != (
+            n.title,
+            n.date,
+            n.correspondent,
+            n.document_type,
+            ids(&n.tags),
+        )
+    }
+
+    fn save_edit(self: &Rc<Self>) {
+        let (o, n) = self.edited();
+        let ui = self.ui();
+        if n.title.is_empty() {
+            return ui.set_edit_error("The title must not be empty.".into());
+        }
+        if !util::valid_date(&n.date) {
+            return ui.set_edit_error("The date must look like 2026-12-31.".into());
+        }
+        let mut f = Map::new();
+        if o.title != n.title {
+            f.insert(
+                "title".into(),
+                n.title.chars().take(128).collect::<String>().into(),
+            );
+        }
+        if o.date != n.date {
+            f.insert("created".into(), n.date.into());
+        }
+        if o.correspondent != n.correspondent {
+            f.insert("correspondent".into(), n.correspondent.into());
+        }
+        if o.document_type != n.document_type {
+            f.insert("document_type".into(), n.document_type.into());
+        }
+        ui.set_page(Page::Document);
+        self.with_store(
+            move |s| {
+                if !f.is_empty() {
+                    s.edit_fields(n.doc, f)?;
+                }
+                // against what the document has now, not what it had when the page was opened
+                let now = s.detail(n.doc)?.map(|d| d.doc.tags).unwrap_or_default();
+                let mut tags: Vec<i64> = now
+                    .into_iter()
+                    .filter(|t| !o.tags.contains(t) || n.tags.contains(t))
+                    .collect();
+                tags.extend(n.tags.iter().filter(|t| !o.tags.contains(t)));
+                s.edit_tags(n.doc, &tags)
+            },
+            |c, r| c.after_edit(r),
+        );
+    }
+
+    // ---- scanning ----
+
+    fn photograph(self: &Rc<Self>, replace: Option<i64>) {
+        let r = self
+            .engine
+            .store()
+            .and_then(|s| s.start_capture(replace))
+            .and_then(|p| self.phone.take_photo(&p));
+        if let Err(e) = r {
+            self.toast(&format!("{e:#}"));
+        }
+    }
+
+    fn take_over_photo(self: &Rc<Self>) {
+        let e = self.engine.clone();
+        // before the thread is done: the button must not be pressed again meanwhile
+        let pending = e.store().is_ok_and(|s| s.get("capture").is_some());
+        if !pending {
+            return;
+        }
+        self.ui().set_scan_busy(true);
+        self.pictures.run(
+            move || e.store().and_then(|mut s| s.finish_capture()),
+            |c, r| {
+                c.ui().set_scan_busy(false);
+                match r {
+                    Ok(Some(_)) => {
+                        if c.ui().get_page() != Page::Connect {
+                            c.ui().set_page(Page::Scan);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => c.toast(&format!("The photo cannot be used: {e:#}")),
+                }
+                c.load_scan();
+            },
+        );
+    }
+
+    fn scan_change(self: &Rc<Self>, f: impl FnOnce(&mut Store) -> Result<()> + Send + 'static) {
+        self.with_store(f, |c, r| {
+            if let Err(e) = r {
+                c.toast(&format!("{e:#}"));
+            }
+            c.load_scan();
+        });
+    }
+
+    fn load_scan(self: &Rc<Self>) {
+        self.with_store(
+            |s| s.scan_pages(),
+            |c, r| {
+                let Ok(pages) = r else { return };
+                let (rows, known) = &c.scan_models;
+                // pictures of unchanged pages stay
+                let old: HashMap<i32, ScanPage> = rows.iter().map(|r| (r.id, r)).collect();
+                let mut new = vec![];
+                for p in &pages {
+                    let same = known.borrow().get(&p.id) == Some(p);
+                    match old.get(&(p.id as i32)).filter(|r| same && r.ready) {
+                        Some(r) => new.push(r.clone()),
+                        None => {
+                            new.push(ScanPage {
+                                id: p.id as i32,
+                                ..Default::default()
+                            });
+                            let (id, p) = (p.id as i32, p.clone());
+                            c.pictures.run(
+                                move || scan::render(&p, 500).map(|i| to_buffer(&i.into_rgba8())),
+                                move |c, r| {
+                                    let rows = &c.scan_models.0;
+                                    let at = rows.iter().position(|r| r.id == id);
+                                    if let (Some(i), Ok(b)) = (at, r) {
+                                        rows.set_row_data(
+                                            i,
+                                            ScanPage {
+                                                id,
+                                                picture: Image::from_rgba8(b),
+                                                ready: true,
+                                            },
+                                        );
+                                    }
+                                },
+                            );
+                        }
+                    }
+                }
+                *known.borrow_mut() = pages.into_iter().map(|p| (p.id, p)).collect();
+                rows.set_vec(new);
+                c.ui()
+                    .set_scan_tags(c.tag_names(&c.scan_tags.borrow(), "None"));
+            },
+        );
+    }
+
+    fn save_scan(self: &Rc<Self>) {
+        let ui = self.ui();
+        ui.set_scan_busy(true);
+        let (e, title, tags) = (
+            self.engine.clone(),
+            ui.get_scan_title().to_string(),
+            self.scan_tags.borrow().clone(),
+        );
+        self.pictures.run(
+            move || e.store().and_then(|mut s| s.save_scan(&title, &tags)),
+            |c, r| {
+                let ui = c.ui();
+                ui.set_scan_busy(false);
+                match r {
+                    Ok(_) => {
+                        ui.set_scan_title(default_scan_title().into());
+                        c.scan_tags.borrow_mut().clear();
+                        ui.set_page(Page::Uploads);
+                        if c.phone.network().is_none() {
+                            c.toast("Saved. It is uploaded as soon as there is a connection.");
+                        }
+                        c.refresh();
+                        c.reschedule();
+                        c.sync(false);
+                    }
+                    Err(e) => c.toast(&format!("The scan was not saved: {e:#}")),
+                }
+                c.load_scan();
+            },
+        );
+    }
+
+    fn open_corners(self: &Rc<Self>, id: i64) {
+        let Some(p) = self.scan_models.1.borrow().get(&id).cloned() else {
+            return;
+        };
+        let ui = self.ui();
+        ui.set_corner_photo(Image::default());
+        ui.set_corner_tab(0);
+        ui.set_corner_look(match p.look {
+            scan::Look::Color => 0,
+            scan::Look::Gray => 1,
+            scan::Look::BlackWhite => 2,
+            scan::Look::Photo => 3,
+        });
+        let corners = p.corners;
+        *self.corner.borrow_mut() = Some(p.clone());
+        self.set_corners(corners);
+        ui.set_page(Page::Corners);
+        self.pictures.run(
+            move || render::thumbnail(&p.photo, 1200).map(|i| to_buffer(&i)),
+            move |c, r| match r {
+                Ok(b) => c.ui().set_corner_photo(Image::from_rgba8(b)),
+                Err(e) => c.toast(&format!("{e:#}")),
+            },
+        );
+    }
+
+    fn set_corners(&self, k: scan::Corners) {
+        self.ui()
+            .set_corners(model(k.iter().map(|p| Corner { x: p.0, y: p.1 }).collect()));
+    }
+
+    fn find_corners(self: &Rc<Self>) {
+        let Some(p) = self.corner.borrow().clone() else {
+            return;
+        };
+        self.pictures.run(
+            move || scan::load(&p.photo).map(|i| scan::detect(&i)),
+            |c, r| match r {
+                Ok(Some(k)) => c.set_corners(k),
+                Ok(None) => c.toast("No sheet found. Move the corners by hand."),
+                Err(e) => c.toast(&format!("{e:#}")),
+            },
+        );
+    }
+
+    /// The page as set on the screen, or `None` if the corners are crossed.
+    fn corner_page(&self) -> Option<scan::Page> {
+        let mut p = self.corner.borrow().clone()?;
+        let k: Vec<(f32, f32)> = self.ui().get_corners().iter().map(|c| (c.x, c.y)).collect();
+        p.corners = k.try_into().ok()?;
+        p.look = [
+            scan::Look::Color,
+            scan::Look::Gray,
+            scan::Look::BlackWhite,
+            scan::Look::Photo,
+        ][self.ui().get_corner_look().clamp(0, 3) as usize];
+        scan::usable(&p.corners).then_some(p)
+    }
+
+    fn show_corner_tab(self: &Rc<Self>, tab: i32) {
+        let ui = self.ui();
+        ui.set_corner_tab(tab);
+        if tab != 1 {
+            return;
+        }
+        let Some(p) = self.corner_page() else {
+            ui.set_corner_tab(0);
+            return self
+                .toast("The corners cross each other. Move them to the corners of the sheet.");
+        };
+        ui.set_corner_ready(false);
+        let job = self.corner_job.get() + 1;
+        self.corner_job.set(job);
+        self.pictures.run(
+            move || scan::render(&p, 1200).map(|i| to_buffer(&i.into_rgba8())),
+            move |c, r| {
+                if c.corner_job.get() != job {
+                    return;
+                }
+                match r {
+                    Ok(b) => {
+                        c.ui().set_corner_result(Image::from_rgba8(b));
+                        c.ui().set_corner_ready(true);
+                    }
+                    Err(e) => c.toast(&format!("{e:#}")),
+                }
+            },
+        );
+    }
+
+    fn save_corners(self: &Rc<Self>) {
+        let Some(p) = self.corner_page() else {
+            return self
+                .toast("The corners cross each other. Move them to the corners of the sheet.");
+        };
+        self.ui().set_page(Page::Scan);
+        self.scan_change(move |s| s.set_scan_page(&p));
+    }
+
+    // ---- uploads ----
+
+    fn open_upload(self: &Rc<Self>, id: i64) {
+        self.with_store(
+            move |s| s.upload(id),
+            move |c, r| {
+                let Some(Some(u)) = c.report(r) else { return };
+                match (u.state.as_str(), u.doc) {
+                    ("done", Some(doc))
+                        if c.engine
+                            .store()
+                            .is_ok_and(|s| s.detail(doc).is_ok_and(|d| d.is_some())) =>
+                    {
+                        c.open_doc(doc)
+                    }
+                    ("done", _) => {
+                        c.toast("The document is on the server and comes with the next sync.")
+                    }
+                    _ => {
+                        c.shown.set(Shown::Upload(id));
+                        let ui = c.ui();
+                        c.reset_view();
+                        ui.set_doc_is_upload(true);
+                        ui.set_doc_on_phone(true);
+                        ui.set_doc_tab(0);
+                        ui.set_doc_title(u.name.as_str().into());
+                        ui.set_page(Page::Document);
+                        c.pages.show(u.path, u.mime);
+                    }
+                }
+            },
+        );
+    }
+
+    fn remove_upload(self: &Rc<Self>, id: i64) {
+        self.with_store(move |s| s.upload(id), move |c, r| {
+            let Some(Some(u)) = c.report(r) else { return };
+            let remove = move |c: &Rc<Ctl>| {
+                c.with_store(move |s| s.remove_upload(id), |c, r| {
+                    c.report(r);
+                    c.reschedule();
+                })
+            };
+            if u.state == "done" {
+                remove(c);
+            } else {
+                c.ask("Remove this upload?", &format!("“{}” has not reached the library and is deleted from this phone's queue.", u.name), "Remove", true, remove);
+            }
+        });
+    }
+
+    // ---- sync ----
+
+    fn waiting(&self) -> bool {
+        self.engine
+            .store()
+            .and_then(|s| s.counts())
+            .is_ok_and(|n| n.uploads + n.edits > 0)
+    }
+
+    fn reschedule(&self) {
+        let backups = self
+            .engine
+            .store()
+            .is_ok_and(|s| s.get("backup_every").is_some_and(|e| e != "off"));
+        self.phone.schedule(self.waiting(), backups);
+    }
+
+    /// Opening the app and a new connection often come together: one sync is enough.
+    fn sync_soon(self: &Rc<Self>) {
+        let w = Rc::downgrade(self);
+        self.soon.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(400),
+            move || {
+                if let Some(c) = w.upgrade()
+                    && c.phone.network().is_some()
+                {
+                    c.sync(false);
+                }
+            },
+        );
+    }
+
+    /// The network says nothing when only the server was away, so look now and then, but only for
+    /// work that is due, and less and less often while it fails.
+    fn on_tick(self: &Rc<Self>) {
+        let due = self
+            .engine
+            .store()
+            .and_then(|s| s.work_due())
+            .unwrap_or(false);
+        if due
+            && util::unix_now() >= self.pause.get().1
+            && self.phone.network().is_some()
+            && !self.engine.progress().running
+        {
+            self.sync(false);
+        }
+    }
+
+    pub fn sync(self: &Rc<Self>, asked: bool) {
+        let Some(conn) = self.phone.network() else {
+            if asked {
+                self.toast("There is no connection. Everything on this phone still works.");
+            }
+            return;
+        };
+        let e = self.engine.clone();
+        std::thread::spawn(wrap(
+            move || e.sync(conn),
+            move |c, r| {
+                c.refresh();
+                c.reschedule();
+                match &r {
+                    Some(Outcome::Failed(_)) => {
+                        let n = c.pause.get().0;
+                        c.pause.set((n + 1, util::unix_now() + (30 << n.min(5))));
+                    }
+                    Some(_) => c.pause.set((0, 0)),
+                    None => {}
+                }
+                match r {
+                    Some(Outcome::Failed(e)) if asked && e != NetError::Cancelled => {
+                        c.toast(&e.to_string())
+                    }
+                    Some(Outcome::Failed(NetError::Certificate(_))) => {
+                        c.toast("The server's certificate changed. Sign in again to check it.")
+                    }
+                    _ => {}
+                }
+            },
+        ));
+    }
+
+    pub fn show_progress(self: &Rc<Self>, p: &Progress) {
+        let ui = self.ui();
+        let was = ui.get_syncing();
+        ui.set_syncing(p.running);
+        if p.running {
+            // a first sync takes long: show what is there after each step and every few files
+            let step = (p.what.clone(), p.done / 25);
+            if *self.step.borrow() != step {
+                self.step.replace(step);
+                self.refresh();
+            }
+            let n = if p.total > 0 {
+                format!("{} {} of {}", p.what, p.done.min(p.total), p.total)
+            } else {
+                p.what.clone()
+            };
+            ui.set_sync_line(n.into());
+            ui.set_sync_share(if p.total > 0 {
+                p.done as f32 / p.total as f32
+            } else {
+                -1.0
+            });
+        } else if was {
+            ui.set_sync_line(ui.get_last_sync());
+        }
+        if let Some((id, share)) = p.upload {
+            let m = ui.get_uploads();
+            if let Some(i) = m.iter().position(|u| u.id as i64 == id)
+                && let Some(mut r) = m.row_data(i)
+            {
+                r.state = UploadState::Sending;
+                r.progress = share;
+                r.detail = format!("Sending, {:.0} %", share * 100.0).into();
+                m.set_row_data(i, r);
+            }
+        }
+    }
+
+    fn banner_action(self: &Rc<Self>, first: bool) {
+        match self.banner.get() {
+            Banner::SignIn => self.show_connect(),
+            Banner::Held if first => self.go(Page::Backup),
+            Banner::Held => self.ask(
+                "Follow the server?",
+                "Documents that are no longer on the server are removed from this phone. If the server lost them, make a backup first.",
+                "Remove them",
+                true,
+                |c| c.with_store(|s| s.set("follow_server", "1"), |c, r| {
+                    c.report(r);
+                    c.sync(true);
+                }),
+            ),
+            Banner::Notice(id) => self.with_store(move |s| s.dismiss_notice(id), |c, r| {
+                c.report(r);
+            }),
+            Banner::Storage => self.go(Page::Settings),
+            Banner::None => {}
+        }
+    }
+
+    // ---- account ----
+
+    fn show_connect(&self) {
+        let ui = self.ui();
+        if let Ok(s) = self.engine.store() {
+            ui.set_server(
+                s.get("server")
+                    .or(s.get("last_server"))
+                    .unwrap_or_default()
+                    .into(),
+            );
+            ui.set_user(s.get("user").unwrap_or_default().into());
+        }
+        ui.set_password("".into());
+        ui.set_code("".into());
+        ui.set_code_needed(false);
+        ui.set_connect_error("".into());
+        ui.set_page(Page::Connect);
+    }
+
+    /// `sure`: what had to be confirmed was. `trust`: a certificate the user accepted.
+    fn sign_in(self: &Rc<Self>, sure: bool, trust: Option<String>) {
+        let ui = self.ui();
+        let (address, user, password, code) = (
+            ui.get_server().to_string(),
+            ui.get_user().to_string(),
+            ui.get_password().to_string(),
+            ui.get_code().to_string(),
+        );
+        ui.set_connect_error("".into());
+        let base = match api::normalize(&address) {
+            Ok(b) => b,
+            Err(e) => return ui.set_connect_error(e.into()),
+        };
+        if user.trim().is_empty() || password.is_empty() {
+            return ui.set_connect_error("Enter your user name and password.".into());
+        }
+        if base.starts_with("http://") && !sure {
+            return self.ask(
+                "Connect without encryption?",
+                "Your password and documents can be read by others on the same network. Continue only at home or over a VPN.",
+                "Continue",
+                true,
+                move |c| c.sign_in(true, trust),
+            );
+        }
+        ui.set_connecting(true);
+        let e = self.engine.clone();
+        std::thread::spawn(wrap(
+            move || -> Result<bool, NetError> {
+                if e.is_other_library(&base, &user)? {
+                    return Ok(false);
+                }
+                // a certificate accepted earlier for this server
+                let s = e.store()?;
+                let pin = trust.clone().or_else(|| {
+                    s.get("pin")
+                        .filter(|_| s.get("server").as_deref() == Some(base.as_str()))
+                });
+                e.sign_in(&base, &user, &password, Some(&code), pin.as_deref())?;
+                Ok(true)
+            },
+            move |c, r| c.signed_in(r),
+        ));
+    }
+
+    fn signed_in(self: &Rc<Self>, r: Result<bool, NetError>) {
+        let ui = self.ui();
+        ui.set_connecting(false);
+        match r {
+            Ok(true) => {
+                ui.set_password("".into());
+                ui.set_code("".into());
+                ui.set_code_needed(false);
+                ui.set_has_library(true);
+                ui.set_page(Page::Documents);
+                self.refresh();
+                self.reschedule();
+                self.sync(true);
+            }
+            Ok(false) => self.confirm_replace(),
+            Err(NetError::CodeNeeded) => ui.set_code_needed(true),
+            Err(NetError::Certificate(fp)) => self.ask(
+                "Trust this certificate?",
+                &format!("This phone does not know who issued the server's certificate. Compare its SHA-256 fingerprint with the one on your server:\n\n{}", tls::pretty(&fp)),
+                "Trust",
+                false,
+                move |c| c.sign_in(true, Some(fp)),
+            ),
+            Err(e) => ui.set_connect_error(e.to_string().into()),
+        }
+    }
+
+    /// What signing out would lose, as a sentence to add; empty if nothing.
+    fn unsent(&self) -> String {
+        let store = self.engine.store();
+        let n = store
+            .as_ref()
+            .map(|s| s.counts().unwrap_or_default())
+            .unwrap_or_default();
+        let pages = store
+            .and_then(|s| s.scan_pages())
+            .map_or(0, |p| p.len() as i64);
+        let count = |n: i64, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {many}")),
+        };
+        let parts: Vec<String> = [
+            count(n.uploads + n.failed_uploads, "upload", "uploads"),
+            count(n.edits, "change", "changes"),
+            count(pages, "scanned page", "scanned pages"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if parts.is_empty() {
+            return String::new();
+        }
+        format!(
+            " Not on the server yet and lost for good: {}.",
+            parts.join(", ")
+        )
+    }
+
+    fn confirm_replace(self: &Rc<Self>) {
+        self.ask(
+            "Replace the documents on this phone?",
+            &format!("They belong to another account or server.{} The documents on that server are not touched.", self.unsent()),
+            "Replace",
+            true,
+            |c| c.erase(|c| c.sign_in(true, None)),
+        );
+    }
+
+    fn erase(self: &Rc<Self>, then: impl FnOnce(&Rc<Ctl>) + 'static) {
+        self.pages.close();
+        self.shown.set(Shown::Nothing);
+        let e = self.engine.clone();
+        std::thread::spawn(wrap(
+            move || e.sign_out(),
+            move |c, r| {
+                if let Err(e) = r {
+                    return c.toast(&format!("{e:#}"));
+                }
+                c.docs.forget_thumbs();
+                c.filter.take();
+                c.ui().set_query("".into());
+                c.ui().set_has_library(false);
+                if let Ok(s) = c.engine.store() {
+                    c.load_settings(&s);
+                }
+                c.load_scan();
+                c.refresh();
+                c.reschedule();
+                then(c);
+            },
+        ));
+    }
+
+    fn sign_out(self: &Rc<Self>) {
+        self.ask(
+            "Sign out?",
+            &format!(
+                "All documents are erased from this phone. They stay on the server.{}",
+                self.unsent()
+            ),
+            "Sign out",
+            true,
+            |c| c.erase(|c| c.show_connect()),
+        );
+    }
+
+    // ---- settings ----
+
+    fn load_settings(&self, s: &Store) {
+        let ui = self.ui();
+        ui.set_keep_all(s.get("keep").as_deref() != Some("opened"));
+        ui.set_metered(s.flag("metered_files", false));
+        ui.set_theme(match s.get("theme").as_deref() {
+            Some("light") => ThemeChoice::Light,
+            Some("dark") => ThemeChoice::Dark,
+            _ => ThemeChoice::System,
+        });
+        ui.set_passphrase(s.get("backup_passphrase").unwrap_or_default().into());
+        ui.set_backup_every(match s.get("backup_every").as_deref() {
+            Some("daily") => 1,
+            Some("weekly") => 2,
+            _ => 0,
+        });
+        ui.set_backup_keep(
+            s.get("backup_keep")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5),
+        );
+        ui.set_backup_folder(
+            s.get("backup_folder")
+                .unwrap_or_else(|| "Choose a folder".into())
+                .into(),
+        );
+        self.apply_theme();
+    }
+
+    fn apply_theme(&self) {
+        let dark = match self.ui().get_theme() {
+            ThemeChoice::Light => false,
+            ThemeChoice::Dark => true,
+            _ => self.phone.dark(),
+        };
+        self.app.global::<Theme>().set_dark(dark);
+        self.app.global::<Palette>().set_color_scheme(if dark {
+            slint::language::ColorScheme::Dark
+        } else {
+            slint::language::ColorScheme::Light
+        });
+    }
+
+    fn setting(&self, key: &str, value: &str) {
+        match self.engine.store().and_then(|s| {
+            s.set(key, value)?;
+            self.load_settings(&s);
+            Ok(())
+        }) {
+            Ok(()) => self.reschedule(),
+            Err(e) => self.toast(&format!("{e:#}")),
+        }
+    }
+
+    fn set_keep_all(self: &Rc<Self>, all: bool) {
+        self.setting("keep", if all { "all" } else { "opened" });
+        if all {
+            self.sync(false);
+        } else {
+            self.with_store(
+                |s| s.drop_unmarked_files(),
+                |c, r| {
+                    c.report(r);
+                },
+            );
+        }
+    }
+
+    // ---- backup ----
+
+    fn backup_started(&self, what: &str) {
+        self.stop_backup.store(false, Ordering::Relaxed);
+        self.ui().set_backup_busy(true);
+        self.ui().set_backup_progress(what.into());
+    }
+
+    fn backup_to(self: &Rc<Self>, handle: String) {
+        self.backup_started("Preparing…");
+        let (e, phone, stop) = (
+            self.engine.clone(),
+            self.phone.clone(),
+            self.stop_backup.clone(),
+        );
+        let pass = self.ui().get_passphrase().to_string();
+        std::thread::spawn(wrap(
+            move || {
+                e.exclusive(|| {
+                    let mut s = e.store()?;
+                    let run = |s: &mut Store| -> Result<backup::Summary> {
+                        let (sum, f) = backup::write(
+                            s,
+                            phone.open_chosen(&handle, true)?,
+                            Some(&pass),
+                            &stop,
+                            &report_backup,
+                        )?;
+                        let _ = f.sync_all();
+                        drop(f);
+                        on_screen(|c| c.ui().set_backup_progress("Checking the backup…".into()));
+                        backup::verify(phone.open_chosen(&handle, false)?, Some(&pass))
+                            .context("The backup was written but cannot be read back")?;
+                        Ok(sum)
+                    };
+                    let r = run(&mut s);
+                    if r.is_err() {
+                        phone.delete_chosen(&handle);
+                    }
+                    backup::remember(&s, false, &r)?;
+                    r
+                })
+            },
+            |c, r| {
+                c.ui().set_backup_busy(false);
+                match r {
+                    Ok(_) => c.toast("The backup is complete and was checked."),
+                    Err(e) => c.toast(&format!("The backup failed: {e:#}")),
+                }
+                c.refresh();
+                c.sync(false);
+            },
+        ));
+    }
+
+    fn pick_restore(self: &Rc<Self>) {
+        self.ask_phone(|p| p.pick_backup());
+    }
+
+    fn restore_from(self: &Rc<Self>, handle: String, pass: Option<String>) {
+        let have = self
+            .engine
+            .store()
+            .and_then(|s| s.counts())
+            .unwrap_or_default();
+        if pass.is_none() && have.docs > 0 {
+            let edits = if have.edits > 0 {
+                " Changes that were not sent yet are lost."
+            } else {
+                ""
+            };
+            return self.ask(
+                "Replace the library on this phone?",
+                &format!("Its {} documents are replaced by those in the backup.{edits} Waiting uploads stay.", have.docs),
+                "Restore",
+                true,
+                move |c| c.restore_from(handle, Some(String::new())),
+            );
+        }
+        self.backup_started("Restoring…");
+        let (e, phone) = (self.engine.clone(), self.phone.clone());
+        let (p, h) = (pass.unwrap_or_default(), handle.clone());
+        std::thread::spawn(wrap(
+            move || {
+                e.replace_library(|| {
+                    let f = phone.open_chosen(&h, false)?;
+                    backup::restore(&mut e.store()?, f, Some(&p))
+                })
+            },
+            move |c, r| {
+                let ui = c.ui();
+                ui.set_backup_busy(false);
+                match r {
+                    Ok(s) => {
+                        c.docs.forget_thumbs();
+                        c.shown.set(Shown::Nothing);
+                        ui.set_has_library(true);
+                        ui.set_page(Page::Documents);
+                        c.refresh();
+                        c.toast(&format!("{} documents restored.", s.documents));
+                    }
+                    Err(e) => {
+                        let m = format!("{e:#}");
+                        if m.contains("passphrase") {
+                            c.dialog(
+                                "Encrypted backup",
+                                &m,
+                                "Restore",
+                                false,
+                                true,
+                                move |c, a| {
+                                    if let Some(p) = a {
+                                        c.restore_from(handle, Some(p));
+                                    }
+                                },
+                            );
+                        } else if ui.get_page() == Page::Connect {
+                            ui.set_connect_error(m.into());
+                        } else {
+                            c.toast(&m);
+                        }
+                    }
+                }
+            },
+        ));
+    }
+}
+
+fn report_backup(done: usize, total: usize) {
+    // about a hundred updates are plenty
+    if total < 100 || done.is_multiple_of(total / 100) {
+        on_screen(move |c| {
+            c.ui()
+                .set_backup_progress(format!("{done} of {total} documents").into())
+        });
+    }
+}
+
+/// What a background job does: sync, then a scheduled backup if one is due. Returns whether work is left.
+pub fn background(e: &Engine, phone: &dyn Phone) -> bool {
+    let conn = phone.network();
+    if let Some(c) = conn {
+        e.sync(c);
+    }
+    let left = || -> Result<bool> {
+        let mut s = e.store()?;
+        if backup::due(&s)
+            && let Some(f) = phone.folder()
+        {
+            let pass = s.get("backup_passphrase");
+            let keep = s
+                .get("backup_keep")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(5);
+            e.exclusive(|| {
+                let r = backup::to_folder(
+                    &mut s,
+                    &*f,
+                    pass.as_deref(),
+                    keep,
+                    &AtomicBool::new(false),
+                    &|_, _| {},
+                );
+                backup::remember(&s, true, &r)
+            })?;
+        }
+        let n = s.counts()?;
+        Ok(n.uploads + n.edits > 0 && s.get("token").is_some() && !s.flag("signed_out", false))
+    };
+    let left = left().unwrap_or(true);
+    on_screen(|c| c.refresh());
+    left
+}
+
+fn upload_row(u: &whitepaper_mobile_core::store::Upload) -> UploadRow {
+    let (state, detail) = match u.state.as_str() {
+        "sending" => (UploadState::Sending, "Sending".to_string()),
+        "processing" => (UploadState::Processing, "The server is reading it".into()),
+        "done" => (
+            UploadState::Done,
+            u.message.clone().unwrap_or("In the library".into()),
+        ),
+        "failed" => (
+            UploadState::Failed,
+            u.message.clone().unwrap_or("Failed".into()),
+        ),
+        _ => (
+            UploadState::Waiting,
+            u.message
+                .as_ref()
+                .map_or("Waiting for a connection".into(), |m| {
+                    format!("Waiting. {m}")
+                }),
+        ),
+    };
+    UploadRow {
+        id: u.id as i32,
+        name: u.title.clone().unwrap_or(u.name.clone()).into(),
+        detail: detail.into(),
+        state,
+        progress: 0.0,
+    }
+}
+
+/// Everything the main screens show, read in one go off the screen's thread.
+struct Snapshot {
+    filter: Filter,
+    views: Vec<(i64, String, bool)>,
+    root: PathBuf,
+    docs: Vec<whitepaper_mobile_core::store::Doc>,
+    entities: Vec<(&'static str, Vec<Entity>)>,
+    counts: whitepaper_mobile_core::store::Counts,
+    uploads: Vec<whitepaper_mobile_core::store::Upload>,
+    server: Option<String>,
+    user: Option<String>,
+    synced: Option<String>,
+    sync_error: Option<String>,
+    signed_out: bool,
+    held: Option<(usize, usize)>,
+    notices: Vec<(i64, String)>,
+    storage_full: bool,
+    backup_ok: String,
+    backup_error: Option<String>,
+}
+
+impl Snapshot {
+    fn read(s: &mut Store, f: &Filter) -> Result<Snapshot> {
+        let mut entities = vec![];
+        for k in ["tags", "correspondents", "document_types"] {
+            entities.push((k, s.entities(k)?));
+        }
+        let sum: Option<backup::Summary> = s
+            .get("backup_summary")
+            .and_then(|v| serde_json::from_str(&v).ok());
+        let backup_ok = match (s.get("backup_ok"), sum) {
+            (Some(t), Some(b)) => {
+                let mut m = format!(
+                    "Last backup {}\n{} documents, {}",
+                    util::local_time(&t),
+                    b.documents,
+                    util::human_size(b.size)
+                );
+                if b.without_file > 0 {
+                    m += &format!(
+                        ". {} of them without their file, because it was not on this phone",
+                        b.without_file
+                    );
+                }
+                m
+            }
+            _ => String::new(),
+        };
+        Ok(Snapshot {
+            filter: f.clone(),
+            views: s.views()?,
+            root: s.root(),
+            docs: s.list(f, 1_000_000, 0)?,
+            entities,
+            counts: s.counts()?,
+            uploads: s.uploads()?,
+            server: s.get("server"),
+            user: s.get("user"),
+            synced: s.get("synced"),
+            sync_error: s.get("sync_error"),
+            signed_out: s.flag("signed_out", false),
+            held: Engine::held(s),
+            notices: s.notices()?,
+            storage_full: s.flag("storage_full", false),
+            backup_ok,
+            backup_error: s.get("backup_error"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_word_from_the_field_before_is_noticed() {
+        assert!(stray("", "Admin", "Admin"));
+        assert!(stray("ge", "geAdmin", "my Admin"));
+        assert!(stray("ab", "aMüllerb", "Müller"));
+        // typed, pasted, corrected
+        assert!(!stray("", "A", "A"));
+        assert!(!stray("", "secret", "Admin"));
+        assert!(!stray("Adm", "Admin", "Admin"));
+        assert!(!stray("", "x", ""));
+    }
+
+    #[test]
+    fn long_text_comes_in_pieces_and_complete() {
+        let text = format!(
+            "a\n\nb\n{}\n{}",
+            "x".repeat(5000),
+            "line of text\n".repeat(500)
+        );
+        let p: Vec<SharedString> = pieces(&text).iter().collect();
+        assert!(p.len() > 8 && p.iter().all(|x| x.chars().count() <= 1010));
+        let count = |s: &str, c: char| s.chars().filter(|x| *x == c).count();
+        let all: String = p.iter().map(|x| x.as_str()).collect();
+        assert_eq!(
+            (count(&all, 'x') - 500, count(&all, 'a'), count(&all, 'f')),
+            (5000, 1, 500)
+        );
+        assert_eq!(pieces("").row_count(), 0);
+    }
+}

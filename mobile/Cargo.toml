@@ -1,0 +1,18 @@
+# The Android app: its own workspace, so the server's lock file, image and licence gate stay as they are.
+[workspace]
+resolver = "3"
+members = ["core", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 4
+
+# Decoding, scaling and compressing pictures is unbearably slow unoptimised; tests do a lot of it.
+[profile.dev.package."*"]
+opt-level = 2

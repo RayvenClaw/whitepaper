@@ -397,6 +397,44 @@ pub async fn import(st: &AppState, dir: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// Import a backup file written by the Android app. Files that were still waiting on the phone to be
+/// uploaded go into the consumption directory, where the server picks them up.
+pub async fn import_phone_backup(
+    st: &AppState,
+    file: &Path,
+    passphrase: Option<&str>,
+    force: bool,
+) -> Result<()> {
+    let tmp = st
+        .cfg
+        .data_dir
+        .join("tmp")
+        .join(format!("import-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp)?;
+    let res = async {
+        let waiting = crate::backup::unpack_phone_backup(file, &tmp, passphrase)?;
+        import(st, &tmp, force).await?;
+        for (n, (from, name)) in waiting.iter().enumerate() {
+            let mut to = st.cfg.consumption_dir.join(name);
+            if to.exists() {
+                to = st.cfg.consumption_dir.join(format!("{}-{name}", n + 1));
+            }
+            std::fs::copy(from, &to).with_context(|| format!("writing {}", to.display()))?;
+        }
+        if !waiting.is_empty() {
+            println!(
+                "{} files that had not been uploaded yet are in {}",
+                waiting.len(),
+                st.cfg.consumption_dir.display()
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let _ = std::fs::remove_dir_all(&tmp);
+    res
+}
+
 pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut m: Vec<Value> = vec![];

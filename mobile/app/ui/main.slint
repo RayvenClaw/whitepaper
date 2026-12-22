@@ -1,0 +1,975 @@
+import { ListView, AboutSlint, Palette } from "std-widgets.slint";
+import { Typing, Theme, ThemeChoice, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, Toggle, Choice, Segments, Card, LinkRow, Banner, TopBar, Scroll } from "widgets.slint";
+export { Typing, Theme, ThemeChoice, Palette }
+
+export enum Page { connect, documents, filter, document, edit, scan, corners, uploads, settings, backup, about }
+export enum UploadState { waiting, sending, processing, done, failed }
+
+export struct Tag { id: int, name: string, bg: color, fg: color }
+export struct DocRow {
+    id: int, title: string, line: string, snippet: string, tags: [Tag],
+    thumb: image, has-thumb: bool, on-phone: bool, keep: bool, pending: bool,
+}
+export struct UploadRow { id: int, name: string, detail: string, state: UploadState, progress: float }
+export struct PickItem { id: int, name: string, count: int, color: color, has-color: bool, selected: bool }
+export struct ScanPage { id: int, picture: image, ready: bool }
+export struct ViewPage { picture: image, ready: bool, ratio: float, top: float }
+export struct Pair { name: string, value: string }
+export struct ViewChip { id: int, name: string, active: bool, usable: bool }
+export struct Corner { x: float, y: float }
+
+export global Ui {
+    in-out property <Page> page: Page.documents;
+    in property <bool> syncing;
+    in property <string> sync-line;
+    in property <float> sync-share: -1;
+
+    // messages
+    in-out property <string> toast;
+    in property <bool> dialog-open;
+    in property <string> dialog-title;
+    in property <string> dialog-text;
+    in property <string> dialog-confirm;
+    in property <string> dialog-cancel;
+    in property <bool> dialog-danger;
+    in property <bool> dialog-input;
+    in-out property <string> dialog-value;
+    callback dialog-answer(bool);
+
+    // connect
+    in-out property <string> server;
+    in-out property <string> user;
+    in-out property <string> password;
+    in-out property <string> code;
+    in property <bool> code-needed;
+    in property <bool> connecting;
+    in property <string> connect-error;
+    in property <bool> has-library;
+    callback connect;
+    callback restore-instead;
+
+    // documents
+    in property <[DocRow]> docs;
+    in property <int> doc-count;
+    in-out property <string> query;
+    in property <int> filters;
+    in property <string> banner;
+    in property <string> banner-action;
+    in property <string> banner-second;
+    in property <bool> banner-danger;
+    in property <bool> library-empty;
+    in property <[ViewChip]> views;
+    callback toggle-view(int);
+    callback query-changed(string);
+    callback open-doc(int);
+    callback open-filter;
+    callback sync;
+    callback banner-clicked;
+    callback banner-second-clicked;
+
+    // filter
+    in property <string> filter-tags;
+    in property <string> filter-correspondent;
+    in property <string> filter-type;
+    in property <bool> filter-inbox;
+    in property <bool> filter-on-phone;
+    in property <int> filter-order;
+    callback set-filter-inbox(bool);
+    callback set-filter-on-phone(bool);
+    callback set-order(int);
+    callback clear-filter(string);
+
+    // picker over the filter, edit and upload pages
+    in property <bool> pick-open;
+    in property <string> pick-title;
+    in property <bool> pick-many;
+    in-out property <string> pick-query;
+    in property <[PickItem]> pick-items;
+    callback pick(string);
+    callback pick-query-changed(string);
+    callback pick-toggle(int);
+    callback pick-done(bool);
+
+    // document
+    in property <string> doc-title;
+    in property <string> doc-file;
+    in property <[string]> doc-text;
+    in property <bool> doc-keep;
+    in property <bool> doc-on-phone;
+    in property <bool> doc-can-change;
+    in property <bool> doc-is-upload;
+    in property <bool> doc-in-inbox;
+    callback reviewed;
+    in-out property <int> doc-tab;
+    in property <[Pair]> doc-facts;
+    in property <[Tag]> doc-tags;
+    in property <[Pair]> doc-notes;
+    in property <[string]> view-text;
+    in property <string> view-problem;
+    in property <bool> view-loading;
+    in property <[ViewPage]> view-pages;
+    in property <float> view-height;
+    in property <int> view-generation;
+    in-out property <float> view-zoom: 1;
+    callback view-moved(float, float, float);
+    callback toggle-keep;
+    callback share-doc;
+    callback open-elsewhere;
+    callback edit-doc;
+    callback delete-doc;
+    callback add-note(string);
+
+    // edit
+    in-out property <string> edit-title;
+    in-out property <string> edit-date;
+    in property <string> edit-correspondent;
+    in property <string> edit-type;
+    in property <string> edit-tags;
+    in property <string> edit-error;
+    callback save-edit;
+
+    // scan
+    in property <[ScanPage]> scan-pages;
+    in property <bool> scan-busy;
+    in-out property <string> scan-title;
+    in property <string> scan-tags;
+    callback scan-photo;
+    callback scan-pictures;
+    callback scan-edit(int);
+    callback scan-move(int, int);
+    callback scan-turn(int);
+    callback scan-remove(int);
+    callback scan-save;
+    callback scan-discard;
+
+    // one page of the scan
+    in property <image> corner-photo;
+    in property <image> corner-result;
+    in property <bool> corner-ready;
+    in-out property <[Corner]> corners;
+    in-out property <int> corner-tab;
+    in-out property <int> corner-look;
+    callback corner-moved;
+    callback corner-whole;
+    callback corner-find;
+    callback corner-retake;
+    callback corner-save;
+    callback corner-show(int);
+
+    // uploads
+    in property <[UploadRow]> uploads;
+    in property <int> uploads-open;
+    callback add-files;
+    callback upload-open(int);
+    callback upload-again(int);
+    callback upload-remove(int);
+
+    // settings
+    in property <string> account;
+    in property <string> last-sync;
+    in property <string> storage;
+    in property <bool> keep-all: true;
+    in property <bool> metered;
+    in property <ThemeChoice> theme;
+    in property <string> version;
+    in property <string> backup-line;
+    callback set-keep-all(bool);
+    callback set-metered(bool);
+    callback set-theme(ThemeChoice);
+    callback sign-out;
+    callback sign-in-again;
+
+    // backup
+    in-out property <string> passphrase;
+    in property <bool> passphrase-set;
+    in property <bool> backup-busy;
+    in property <string> backup-progress;
+    in property <string> backup-ok;
+    in property <string> backup-error;
+    in property <int> backup-every;
+    in property <string> backup-folder;
+    in property <int> backup-keep: 5;
+    callback backup-now;
+    callback backup-restore;
+    callback backup-set-every(int);
+    callback backup-pick-folder;
+    callback backup-set-keep(int);
+    callback backup-set-passphrase(string);
+    callback backup-stop;
+
+    callback go(Page);
+    callback back;
+}
+
+component TagChip inherits Rectangle {
+    in property <Tag> tag;
+    height: 22px;
+    width: min(160px, t.preferred-width + 14px);
+    border-radius: 6px;
+    background: root.tag.bg;
+    t := Text { x: 7px; width: parent.width - 14px; text: root.tag.name; color: root.tag.fg; font-size: 0.75rem; font-weight: 600; overflow: elide; vertical-alignment: center; height: parent.height; }
+}
+
+component ConnectPage inherits VerticalLayout {
+    TopBar { title: Ui.has-library ? "Sign in" : "whitepaper"; can-go-back: Ui.has-library; back => { Ui.back(); } }
+    Scroll {
+        spacing: 16px;
+        Heading { text: "Connect to your server"; font-size: 1.375rem; }
+        Muted { text: "Your documents are copied to this phone, so you can read, search, scan and upload without a connection."; font-size: 0.9375rem; }
+        if Ui.connect-error != "": Rectangle {
+            background: Theme.danger-bg;
+            border-radius: Theme.radius;
+            VerticalLayout {
+                padding: 12px;
+                Text { text: Ui.connect-error; color: Theme.danger; wrap: word-wrap; font-size: 0.9375rem; accessible-role: text; accessible-label: self.text; }
+            }
+        }
+        Field { label: "Server address"; verbatim: true; placeholder: "documents.example.org"; text <=> Ui.server; enabled: !Ui.connecting; }
+        Field { label: "User name"; verbatim: true; text <=> Ui.user; enabled: !Ui.connecting; }
+        Field { label: "Password"; input-type: InputType.password; text <=> Ui.password; enabled: !Ui.connecting; accepted => { Ui.connect(); } }
+        if Ui.code-needed: Field { label: "Two-factor code"; verbatim: true; hint: "From your authenticator app, or a recovery code."; text <=> Ui.code; enabled: !Ui.connecting; accepted => { Ui.connect(); } }
+        Button { text: Ui.connecting ? "Connecting…" : "Sign in"; primary: true; enabled: !Ui.connecting; clicked => { Ui.connect(); } }
+        if !Ui.has-library: Button { text: "Restore a backup instead"; enabled: !Ui.connecting; clicked => { Ui.restore-instead(); } }
+    }
+}
+
+component DocItem inherits Rectangle {
+    in property <DocRow> doc;
+    callback clicked;
+    height: 96px + (root.doc.snippet != "" ? 40px : 0px);
+    background: ta.pressed ? Theme.pressed : transparent;
+    accessible-role: list-item;
+    accessible-label: root.doc.title;
+    accessible-action-default => { ta.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: Theme.pad;
+        padding-right: Theme.pad;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                width: 56px;
+                height: 76px;
+                border-radius: 5px;
+                border-width: 1px;
+                border-color: Theme.border;
+                background: Theme.surface-2;
+                clip: true;
+                if root.doc.has-thumb: Image { source: root.doc.thumb; width: parent.width; height: parent.height; image-fit: cover; vertical-alignment: top; }
+                if !root.doc.has-thumb: Icon { source: Icons.doc; tint: Theme.border-control; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 6px;
+                Text { text: root.doc.title; color: Theme.text; font-size: 1rem; font-weight: 600; overflow: elide; horizontal-stretch: 1; }
+                if root.doc.keep: Icon { width: 18px; height: 18px; source: Icons.pin; tint: Theme.accent; }
+                if !root.doc.on-phone: Icon { width: 18px; height: 18px; source: Icons.cloud; tint: Theme.muted; }
+            }
+            Text { text: root.doc.line; color: Theme.muted; font-size: 0.875rem; overflow: elide; }
+            if root.doc.snippet != "": Text { height: 40px; text: root.doc.snippet; color: Theme.muted; font-size: 0.8125rem; wrap: word-wrap; overflow: elide; }
+            HorizontalLayout {
+                spacing: 5px;
+                alignment: start;
+                if root.doc.pending: TagChip { tag: { id: 0, name: "Not sent yet", bg: Theme.warn-bg, fg: Theme.warn }; }
+                for t in root.doc.tags: TagChip { tag: t; }
+            }
+        }
+    }
+    Rectangle { x: 86px; y: parent.height - 1px; width: parent.width - 86px; height: 1px; background: Theme.border; }
+}
+
+component DocumentsPage inherits VerticalLayout {
+    Rectangle {
+        background: Theme.bar;
+        vertical-stretch: 0;
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: Theme.pad;
+            spacing: 4px;
+            Field { horizontal-stretch: 1; placeholder: "Search documents"; verbatim: true; text <=> Ui.query; edited(t) => { Ui.query-changed(t); } }
+            if Ui.query != "": IconButton { icon: Icons.close; label: "Clear search"; clicked => { Ui.query = ""; Ui.query-changed(""); } }
+            IconButton { icon: Icons.filter; label: "Filter"; badge: Ui.filters; clicked => { Ui.open-filter(); } }
+        }
+    }
+    Rectangle {
+        height: 3px;
+        background: Theme.border;
+        if Ui.syncing: Rectangle {
+            property <float> wave: mod(animation-tick() / 1.4s, 1);
+            x: Ui.sync-share >= 0 ? 0px : (parent.width + self.width) * self.wave - self.width;
+            width: Ui.sync-share >= 0 ? parent.width * Ui.sync-share : parent.width * 0.3;
+            background: Theme.accent;
+        }
+    }
+    if Ui.banner != "": Banner {
+        text: Ui.banner;
+        action: Ui.banner-action;
+        second: Ui.banner-second;
+        danger: Ui.banner-danger;
+        clicked => { Ui.banner-clicked(); }
+        second-clicked => { Ui.banner-second-clicked(); }
+    }
+    if Ui.views.length > 0: Flickable {
+        height: 52px;
+        vertical-stretch: 0;
+        content-width: max(self.width, chips.preferred-width);
+        content-height: self.height;
+        chips := HorizontalLayout {
+            padding: 8px;
+            padding-left: Theme.pad;
+            padding-right: Theme.pad;
+            spacing: 8px;
+            alignment: start;
+            for v in Ui.views: Rectangle {
+                height: 36px;
+                width: min(220px, chip.preferred-width + 28px);
+                border-radius: 18px;
+                border-width: v.active ? 0px : 1px;
+                border-color: Theme.border-control;
+                background: v.active ? Theme.accent : ta.pressed ? Theme.pressed : Theme.surface;
+                opacity: v.usable ? 1 : 0.5;
+                accessible-role: button;
+                accessible-label: "View " + v.name;
+                accessible-checkable: true;
+                accessible-checked: v.active;
+                accessible-action-default => { ta.clicked(); }
+                chip := Text { x: 14px; width: parent.width - 28px; text: v.name; color: v.active ? Theme.accent-contrast : Theme.text; font-size: 0.875rem; font-weight: 600; overflow: elide; }
+                ta := TouchArea { clicked => { Ui.toggle-view(v.id); } }
+            }
+        }
+    }
+    HorizontalLayout {
+        padding-left: Theme.pad;
+        padding-right: 8px;
+        vertical-stretch: 0;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text { text: Ui.doc-count == 1 ? "1 document" : Ui.doc-count + " documents"; color: Theme.text; font-size: 0.875rem; font-weight: 600; accessible-role: text; accessible-label: self.text; }
+            Text { text: Ui.sync-line; color: Theme.muted; font-size: 0.8125rem; overflow: elide; }
+        }
+        IconButton { icon: Icons.sync; label: "Sync now"; enabled: !Ui.syncing; clicked => { Ui.sync(); } }
+    }
+    if Ui.doc-count == 0: Rectangle {
+        vertical-stretch: 1;
+        VerticalLayout {
+            alignment: center;
+            padding: 32px;
+            spacing: 8px;
+            Heading { text: Ui.library-empty ? "No documents yet" : "Nothing found"; horizontal-alignment: center; }
+            Muted { text: Ui.library-empty ? "Scan or upload something, or sync with your server." : "Try fewer words or another filter."; horizontal-alignment: center; }
+        }
+    }
+    if Ui.doc-count > 0: ListView {
+        vertical-stretch: 1;
+        for d in Ui.docs: DocItem { doc: d; width: parent.width; clicked => { Ui.open-doc(d.id); } }
+    }
+}
+
+component FilterPage inherits VerticalLayout {
+    TopBar { title: "Filter and sort"; back => { Ui.back(); } }
+    Scroll {
+        Card {
+            spacing: 4px;
+            LinkRow { text: "Tags"; value: Ui.filter-tags; clearable: Ui.filter-tags != "Any"; clicked => { Ui.pick("filter-tags"); } clear => { Ui.clear-filter("tags"); } }
+            LinkRow { text: "Correspondent"; value: Ui.filter-correspondent; clearable: Ui.filter-correspondent != "Any"; clicked => { Ui.pick("filter-correspondent"); } clear => { Ui.clear-filter("correspondent"); } }
+            LinkRow { text: "Document type"; value: Ui.filter-type; clearable: Ui.filter-type != "Any"; clicked => { Ui.pick("filter-type"); } clear => { Ui.clear-filter("type"); } }
+            Toggle { text: "Only in the inbox"; checked: Ui.filter-inbox; toggled(v) => { Ui.set-filter-inbox(v); } }
+            Toggle { text: "Only files on this phone"; checked: Ui.filter-on-phone; toggled(v) => { Ui.set-filter-on-phone(v); } }
+        }
+        Card {
+            Heading { text: "Sort by"; }
+            Segments { options: ["Date", "Added", "Title"]; current: Ui.filter-order; selected(i) => { Ui.set-order(i); } }
+        }
+        Button { text: Ui.doc-count == 1 ? "Show 1 document" : "Show " + Ui.doc-count + " documents"; primary: true; clicked => { Ui.back(); } }
+        if Ui.filters > 0: Button { text: "Clear all filters"; clicked => { Ui.clear-filter("all"); } }
+    }
+}
+
+// Pages below each other; two fingers or a double tap zoom.
+component Viewer inherits Rectangle {
+    property <float> zoom: 1;
+    property <length> page-width: self.width * self.zoom;
+    clip: true;
+    background: Theme.surface-2;
+    function report() { Ui.view-zoom = root.zoom; Ui.view-moved(-fl.content-y / root.page-width, root.height / root.page-width, root.page-width / 1px); }
+    // Zoom so that the document point below `at` stays where it is.
+    function zoom-to(z: float, px: float, py: float, at-x: length, at-y: length) {
+        root.zoom = clamp(z, 1, 6);
+        fl.content-x = clamp(at-x - px * root.page-width, root.width - root.page-width, 0px);
+        fl.content-y = clamp(at-y - py * root.page-width, min(0px, root.height - Ui.view-height * root.page-width), 0px);
+    }
+    property <int> generation: Ui.view-generation;
+    changed generation => { root.zoom = 1; fl.content-x = 0; fl.content-y = 0; root.report(); }
+    changed height => { root.report(); }
+    changed width => { root.report(); }
+    init => { root.report(); }
+    gesture := ScaleRotateGestureHandler {
+        property <float> from: 1;
+        property <float> px;
+        property <float> py;
+        // Slint 1.19 sums up touch gestures wrongly: each step of `scale` is multiplied by one plus the
+        // *difference* of the finger distances. Taking the steps apart again gives the true ratio.
+        property <float> before: 1;
+        property <float> ratio: 1;
+        started => {
+            self.before = self.scale;
+            self.ratio = 1;
+            self.from = root.zoom;
+            self.px = (self.center.x - fl.content-x) / root.page-width;
+            self.py = (self.center.y - fl.content-y) / root.page-width;
+        }
+        updated => {
+            self.ratio += self.scale / self.before - 1;
+            self.before = self.scale;
+            root.zoom-to(self.from * self.ratio, self.px, self.py, self.center.x, self.center.y);
+        }
+        ended => { root.report(); }
+        cancelled => { root.report(); }
+        fl := Flickable {
+            width: parent.width;
+            height: parent.height;
+            interactive: !gesture.active;
+            content-width: root.page-width;
+            content-height: max(self.height, Ui.view-height * root.page-width);
+            changed content-y => { root.report(); }
+            for p[i] in Ui.view-pages: Rectangle {
+                y: p.top * root.page-width;
+                x: 0;
+                width: root.page-width;
+                height: p.ratio * root.page-width;
+                background: white;
+                accessible-role: image;
+                accessible-label: "Page " + (i + 1) + (p.ready ? "" : ", loading");
+                if p.ready: Image { width: parent.width; height: parent.height; source: p.picture; image-fit: fill; image-rendering: smooth; }
+            }
+            // over all pages, not only the first screenful
+            TouchArea {
+                width: fl.content-width;
+                height: fl.content-height;
+                // `double-clicked` does not come with fingers: lifting one resets the count
+                property <duration> last: -1s;
+                property <length> last-x;
+                property <length> last-y;
+                clicked => {
+                    if (animation-tick() - self.last > 400ms || abs(self.mouse-x - self.last-x) > 40px || abs(self.mouse-y - self.last-y) > 40px) {
+                        self.last = animation-tick();
+                        self.last-x = self.mouse-x;
+                        self.last-y = self.mouse-y;
+                        return;
+                    }
+                    self.last = -1s;
+                    if (root.zoom > 1.05) {
+                        root.zoom-to(1, 0, (self.mouse-y) / root.page-width, 0px, self.mouse-y + fl.content-y);
+                    } else {
+                        root.zoom-to(2.5, self.mouse-x / root.page-width, self.mouse-y / root.page-width, self.mouse-x + fl.content-x, self.mouse-y + fl.content-y);
+                    }
+                    root.report();
+                }
+            }
+        }
+    }
+}
+
+// Long text in pieces: only those on the screen are laid out.
+component LongText inherits ListView {
+    in property <[string]> pieces;
+    for p[i] in root.pieces: VerticalLayout {
+        width: parent.width;
+        padding-left: Theme.pad;
+        padding-right: Theme.pad;
+        padding-top: i == 0 ? Theme.pad : 0px;
+        padding-bottom: i == root.pieces.length - 1 ? Theme.pad : 0px;
+        Label { text: p; accessible-role: text; accessible-label: p; }
+    }
+}
+
+component DocumentPage inherits VerticalLayout {
+    TopBar {
+        title: Ui.doc-title;
+        back => { Ui.back(); }
+        if !Ui.doc-is-upload: IconButton { icon: Icons.pin; label: Ui.doc-keep ? "No longer keep on this phone" : "Keep on this phone"; tint: Ui.doc-keep ? Theme.accent : Theme.muted; clicked => { Ui.toggle-keep(); } }
+        IconButton { icon: Icons.share; label: "Share"; enabled: Ui.doc-on-phone; clicked => { Ui.share-doc(); } }
+    }
+    if !Ui.doc-is-upload: Rectangle {
+        background: Theme.bar;
+        vertical-stretch: 0;
+        VerticalLayout {
+            padding: 8px;
+            Segments { options: ["Document", "Details", "Text"]; current: Ui.doc-tab; selected(i) => { Ui.doc-tab = i; } }
+        }
+    }
+    if Ui.doc-tab == 0: Rectangle {
+        vertical-stretch: 1;
+        if Ui.view-problem != "": VerticalLayout {
+            alignment: center;
+            padding: 32px;
+            spacing: 12px;
+            Heading { text: "Cannot be shown"; horizontal-alignment: center; }
+            Muted { text: Ui.view-problem; horizontal-alignment: center; accessible-role: text; accessible-label: self.text; }
+            if Ui.doc-on-phone: Button { text: "Open in another app"; clicked => { Ui.open-elsewhere(); } }
+        }
+        if Ui.view-loading: Muted { text: "Loading…"; horizontal-alignment: center; }
+        if Ui.view-text.length > 0: LongText { width: 100%; height: 100%; pieces: Ui.view-text; }
+        if Ui.view-problem == "" && !Ui.view-loading && Ui.view-text.length == 0: Viewer { }
+    }
+    if Ui.doc-tab == 1: Scroll {
+        if Ui.doc-in-inbox: Button { text: "Done, remove from inbox"; icon: Icons.check; primary: true; clicked => { Ui.reviewed(); } }
+        if Ui.doc-tags.length > 0: Card {
+            Heading { text: "Tags"; }
+            for t in Ui.doc-tags: HorizontalLayout { alignment: start; TagChip { tag: t; } }
+        }
+        Card {
+            spacing: 10px;
+            for f in Ui.doc-facts: VerticalLayout {
+                Text { text: f.name; color: Theme.muted; font-size: 0.8125rem; font-weight: 600; }
+                Label { text: f.value; accessible-role: text; accessible-label: f.name + ": " + f.value; }
+            }
+        }
+        if Ui.doc-can-change: Button { text: "Edit"; clicked => { Ui.edit-doc(); } }
+        Card {
+            Heading { text: "Notes"; }
+            for n in Ui.doc-notes: VerticalLayout {
+                Label { text: n.name; }
+                Muted { text: n.value; }
+            }
+            if Ui.doc-can-change: Field { placeholder: "Write a note"; text <=> root.draft; }
+            if Ui.doc-can-change: Button { text: "Add note"; clicked => { Ui.add-note(root.draft); root.draft = ""; } }
+        }
+        if Ui.doc-on-phone: Button { text: "Open in another app"; clicked => { Ui.open-elsewhere(); } }
+        if Ui.doc-can-change: Button { text: "Move to trash"; danger: true; icon: Icons.trash; clicked => { Ui.delete-doc(); } }
+    }
+    if Ui.doc-tab == 2: LongText { vertical-stretch: 1; pieces: Ui.doc-text; }
+    property <string> draft;
+}
+
+component EditPage inherits VerticalLayout {
+    TopBar { title: "Edit"; back => { Ui.back(); } }
+    Scroll {
+        if Ui.edit-error != "": Text { text: Ui.edit-error; color: Theme.danger; font-size: 0.9375rem; wrap: word-wrap; accessible-role: text; accessible-label: self.text; }
+        Field { label: "Title"; text <=> Ui.edit-title; }
+        Field { label: "Date"; verbatim: true; placeholder: "2026-12-31"; hint: "Year-month-day"; text <=> Ui.edit-date; }
+        Card {
+            spacing: 4px;
+            LinkRow { text: "Correspondent"; value: Ui.edit-correspondent; clicked => { Ui.pick("edit-correspondent"); } }
+            LinkRow { text: "Document type"; value: Ui.edit-type; clicked => { Ui.pick("edit-type"); } }
+            LinkRow { text: "Tags"; value: Ui.edit-tags; clicked => { Ui.pick("edit-tags"); } }
+        }
+        Button { text: "Save"; primary: true; clicked => { Ui.save-edit(); } }
+        Muted { text: "Changes made without a connection are sent later."; }
+    }
+}
+
+component ScanPage_ inherits VerticalLayout {
+    TopBar {
+        title: "Scan";
+        can-go-back: false;
+        if Ui.scan-pages.length > 0: IconButton { icon: Icons.trash; label: "Discard scan"; clicked => { Ui.scan-discard(); } }
+    }
+    Scroll {
+        if Ui.scan-pages.length == 0 && !Ui.scan-busy: VerticalLayout {
+            padding-top: 48px;
+            padding-bottom: 24px;
+            spacing: 8px;
+            Heading { text: "Scan paper"; font-size: 1.375rem; horizontal-alignment: center; }
+            Muted { text: "Take one photo per page. The sheet is found and straightened, and all pages become one PDF. This works without a connection."; horizontal-alignment: center; font-size: 0.9375rem; }
+        }
+        for p[i] in Ui.scan-pages: Card {
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 12px;
+                Rectangle {
+                    width: 96px;
+                    height: 130px;
+                    background: Theme.surface-2;
+                    border-radius: 6px;
+                    clip: true;
+                    accessible-role: button;
+                    accessible-label: "Page " + (i + 1);
+                    accessible-action-default => { Ui.scan-edit(p.id); }
+                    if p.ready: Image { width: 100%; height: 100%; source: p.picture; image-fit: contain; }
+                    TouchArea { clicked => { Ui.scan-edit(p.id); } }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 12px;
+                    Heading { text: "Page " + (i + 1); }
+                    Button { text: "Adjust"; icon: Icons.crop; clicked => { Ui.scan-edit(p.id); } }
+                }
+            }
+            HorizontalLayout {
+                alignment: space-between;
+                IconButton { icon: Icons.turn; label: "Turn page " + (i + 1); clicked => { Ui.scan-turn(p.id); } }
+                IconButton { icon: Icons.up; label: "Move page " + (i + 1) + " up"; enabled: i > 0; clicked => { Ui.scan-move(p.id, -1); } }
+                IconButton { icon: Icons.down; label: "Move page " + (i + 1) + " down"; enabled: i < Ui.scan-pages.length - 1; clicked => { Ui.scan-move(p.id, 1); } }
+                IconButton { icon: Icons.trash; label: "Remove page " + (i + 1); clicked => { Ui.scan-remove(p.id); } }
+            }
+        }
+        if Ui.scan-busy: Muted { text: "Working on the picture…"; horizontal-alignment: center; }
+        Button { text: Ui.scan-pages.length == 0 ? "Take photo" : "Photograph next page"; icon: Icons.camera; primary: Ui.scan-pages.length == 0; enabled: !Ui.scan-busy; clicked => { Ui.scan-photo(); } }
+        Button { text: "Choose pictures"; icon: Icons.image; enabled: !Ui.scan-busy; clicked => { Ui.scan-pictures(); } }
+        if Ui.scan-pages.length > 0: Card {
+            Field { label: "Title"; text <=> Ui.scan-title; }
+            LinkRow { text: "Tags"; value: Ui.scan-tags; clicked => { Ui.pick("scan-tags"); } }
+            Button { text: Ui.scan-pages.length == 1 ? "Save 1 page" : "Save " + Ui.scan-pages.length + " pages"; primary: true; enabled: !Ui.scan-busy; clicked => { Ui.scan-save(); } }
+        }
+    }
+}
+
+component CornersPage inherits VerticalLayout {
+    TopBar {
+        title: "Adjust page";
+        back => { Ui.back(); }
+        IconButton { icon: Icons.check; label: "Done"; tint: Theme.accent; clicked => { Ui.corner-save(); } }
+    }
+    VerticalLayout {
+        padding: 8px;
+        vertical-stretch: 0;
+        Segments { options: ["Corners", "Result"]; current: Ui.corner-tab; selected(i) => { Ui.corner-show(i); } }
+    }
+    area := Rectangle {
+        vertical-stretch: 1;
+        background: Theme.surface-2;
+        clip: true;
+        if Ui.corner-tab == 1 && Ui.corner-ready: Image {
+            x: 12px; y: 12px; width: parent.width - 24px; height: parent.height - 24px;
+            source: Ui.corner-result; image-fit: contain;
+            accessible-role: image; accessible-label: "Result";
+        }
+        if Ui.corner-tab == 1 && !Ui.corner-ready: Muted { text: "Working on the picture…"; horizontal-alignment: center; }
+        if Ui.corner-tab == 0 && Ui.corner-photo.width > 0: frame := Rectangle {
+            property <float> k: min((area.width - 56px) / 1px / Ui.corner-photo.width, (area.height - 56px) / 1px / Ui.corner-photo.height);
+            width: Ui.corner-photo.width * self.k * 1px;
+            height: Ui.corner-photo.height * self.k * 1px;
+            Image { width: 100%; height: 100%; source: Ui.corner-photo; }
+            Path {
+                width: 100%;
+                height: 100%;
+                viewbox-width: 1;
+                viewbox-height: 1;
+                fit: ImageFit.fill;
+                stroke: Theme.accent;
+                stroke-width: 2px;
+                fill: Theme.accent.transparentize(85%);
+                MoveTo { x: Ui.corners[0].x; y: Ui.corners[0].y; }
+                LineTo { x: Ui.corners[1].x; y: Ui.corners[1].y; }
+                LineTo { x: Ui.corners[2].x; y: Ui.corners[2].y; }
+                LineTo { x: Ui.corners[3].x; y: Ui.corners[3].y; }
+                Close { }
+            }
+            for c[i] in Ui.corners: Rectangle {
+                // larger than it looks: a finger is not a mouse pointer
+                width: 56px;
+                height: 56px;
+                x: c.x * frame.width - 28px;
+                y: c.y * frame.height - 28px;
+                accessible-role: slider;
+                accessible-label: ["Top left corner", "Top right corner", "Bottom right corner", "Bottom left corner"][i];
+                Rectangle { width: 26px; height: 26px; border-radius: 13px; background: Theme.accent; border-width: 3px; border-color: white; }
+                ta := TouchArea {
+                    moved => {
+                        Ui.corners[i] = {
+                            x: clamp(c.x + (self.mouse-x - self.pressed-x) / frame.width, 0, 1),
+                            y: clamp(c.y + (self.mouse-y - self.pressed-y) / frame.height, 0, 1),
+                        };
+                        Ui.corner-moved();
+                    }
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        vertical-stretch: 0;
+        if Ui.corner-tab == 0: HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Find sheet"; clicked => { Ui.corner-find(); } }
+            Button { text: "Whole photo"; clicked => { Ui.corner-whole(); } }
+        }
+        if Ui.corner-tab == 1: Segments { options: ["Colour", "Grey", "B/W", "Photo"]; current: Ui.corner-look; selected(i) => { Ui.corner-look = i; Ui.corner-show(1); } }
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Retake"; icon: Icons.camera; clicked => { Ui.corner-retake(); } }
+            Button { text: "Done"; primary: true; clicked => { Ui.corner-save(); } }
+        }
+    }
+}
+
+component UploadsPage inherits VerticalLayout {
+    TopBar { title: "Uploads"; can-go-back: false; IconButton { icon: Icons.plus; label: "Add files"; clicked => { Ui.add-files(); } } }
+    Scroll {
+        if Ui.uploads.length == 0: VerticalLayout {
+            padding-top: 48px;
+            spacing: 8px;
+            Heading { text: "Nothing to upload"; horizontal-alignment: center; }
+            Muted { text: "Add files here, scan paper, or share files from other apps. Without a connection they wait here and are sent as soon as there is one."; horizontal-alignment: center; }
+            Rectangle { height: 12px; }
+            Button { text: "Add files"; primary: true; clicked => { Ui.add-files(); } }
+        }
+        for u in Ui.uploads: Card {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    Text { text: u.name; color: Theme.text; font-size: 1rem; font-weight: 600; overflow: elide; }
+                    Text {
+                        text: u.detail;
+                        color: u.state == UploadState.failed ? Theme.danger : u.state == UploadState.done ? Theme.ok : Theme.muted;
+                        font-size: 0.875rem;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: u.name + ": " + u.detail;
+                    }
+                }
+            }
+            if u.state == UploadState.sending: Rectangle {
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.border;
+                Rectangle { x: 0; width: parent.width * u.progress; border-radius: 2px; background: Theme.accent; }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Open"; clicked => { Ui.upload-open(u.id); } }
+                if u.state == UploadState.failed || u.state == UploadState.waiting: Button { text: "Try now"; clicked => { Ui.upload-again(u.id); } }
+                if u.state != UploadState.sending: Button { text: u.state == UploadState.done ? "Clear" : "Remove"; clicked => { Ui.upload-remove(u.id); } }
+            }
+        }
+    }
+}
+
+component SettingsPage inherits VerticalLayout {
+    TopBar { title: "Settings"; can-go-back: false; }
+    Scroll {
+        Card {
+            Heading { text: "Server"; }
+            Label { text: Ui.account; accessible-role: text; accessible-label: self.text; }
+            Muted { text: Ui.last-sync; }
+            Button { text: Ui.syncing ? "Syncing…" : "Sync now"; icon: Icons.sync; enabled: !Ui.syncing; clicked => { Ui.sync(); } }
+        }
+        Card {
+            spacing: 4px;
+            Heading { text: "Files on this phone"; }
+            Muted { text: Ui.storage; }
+            Choice { text: "Every document"; hint: "Everything can be read without a connection."; checked: Ui.keep-all; clicked => { Ui.set-keep-all(true); } }
+            Choice { text: "Only opened and marked ones"; hint: "Details and text of the others stay searchable."; checked: !Ui.keep-all; clicked => { Ui.set-keep-all(false); } }
+            Toggle { text: "Download over mobile data"; hint: "Uploads always use any connection."; checked: Ui.metered; toggled(v) => { Ui.set-metered(v); } }
+        }
+        Card {
+            spacing: 4px;
+            LinkRow { text: "Backup"; value: Ui.backup-line; clicked => { Ui.go(Page.backup); } }
+            LinkRow { text: "About"; value: "whitepaper " + Ui.version; clicked => { Ui.go(Page.about); } }
+        }
+        Card {
+            Heading { text: "Appearance"; }
+            Segments {
+                options: ["System", "Light", "Dark"];
+                current: Ui.theme == ThemeChoice.system ? 0 : Ui.theme == ThemeChoice.light ? 1 : 2;
+                selected(i) => { Ui.set-theme(i == 0 ? ThemeChoice.system : i == 1 ? ThemeChoice.light : ThemeChoice.dark); }
+            }
+        }
+        Button { text: "Sign out and erase this phone's copy"; danger: true; clicked => { Ui.sign-out(); } }
+    }
+}
+
+component BackupPage inherits VerticalLayout {
+    TopBar { title: "Backup"; back => { Ui.back(); } }
+    Scroll {
+        Muted { text: "A backup is one file with everything on this phone: documents, details, text and unsent uploads. It is made without the server, and the app or a whitepaper server can restore it."; font-size: 0.9375rem; }
+        if Ui.backup-ok != "" || Ui.backup-error != "": Card {
+            spacing: 6px;
+            if Ui.backup-ok != "": Label { text: Ui.backup-ok; accessible-role: text; accessible-label: self.text; }
+            if Ui.backup-error != "": Text { text: Ui.backup-error; color: Theme.danger; font-size: 0.9375rem; wrap: word-wrap; accessible-role: text; accessible-label: self.text; }
+        }
+        if Ui.backup-busy: Card {
+            Label { text: Ui.backup-progress; }
+            Button { text: "Stop"; clicked => { Ui.backup-stop(); } }
+        }
+        Card {
+            Field { label: "Passphrase"; input-type: InputType.password; placeholder: "Not encrypted"; hint: "Set one to encrypt your backups. An encrypted backup can only be restored with it, so keep it somewhere safe, not only on this phone."; text <=> Ui.passphrase; edited(t) => { Ui.backup-set-passphrase(t); } }
+            Button { text: "Back up now"; primary: true; enabled: !Ui.backup-busy; clicked => { Ui.backup-now(); } }
+        }
+        Card {
+            Heading { text: "Automatic backups"; }
+            Segments { options: ["Off", "Daily", "Weekly"]; current: Ui.backup-every; selected(i) => { Ui.backup-set-every(i); } }
+            if Ui.backup-every > 0: LinkRow { text: "Folder"; value: Ui.backup-folder; clicked => { Ui.backup-pick-folder(); } }
+            if Ui.backup-every > 0: HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout { alignment: center; horizontal-stretch: 1; Label { text: "Keep the last " + Ui.backup-keep; } }
+                Button { horizontal-stretch: 0; text: "−"; enabled: Ui.backup-keep > 1; clicked => { Ui.backup-set-keep(Ui.backup-keep - 1); } }
+                Button { horizontal-stretch: 0; text: "+"; enabled: Ui.backup-keep < 30; clicked => { Ui.backup-set-keep(Ui.backup-keep + 1); } }
+            }
+        }
+        Button { text: "Restore a backup"; enabled: !Ui.backup-busy; clicked => { Ui.backup-restore(); } }
+    }
+}
+
+component AboutPage inherits VerticalLayout {
+    TopBar { title: "About"; back => { Ui.back(); } }
+    Scroll {
+        Heading { text: "whitepaper " + Ui.version; font-size: 1.375rem; }
+        Muted { text: "Your document archive, on your phone. No tracking; the app talks only to the server you signed in to."; font-size: 0.9375rem; }
+        Card {
+            Heading { text: "Made with"; }
+            AboutSlint { height: 110px; }
+            Muted { text: "PDF pages are drawn by PDFium (BSD-3-Clause). The app also uses open-source Rust libraries under the MIT, Apache-2.0, BSD, ISC, Zlib and Unicode licences, and SQLite (public domain)."; }
+        }
+    }
+}
+
+component Picker inherits Rectangle {
+    background: Theme.bg;
+    TouchArea { }
+    VerticalLayout {
+        TopBar {
+            title: Ui.pick-title;
+            back => { Ui.pick-done(false); }
+            if Ui.pick-many: IconButton { icon: Icons.check; label: "Apply"; tint: Theme.accent; clicked => { Ui.pick-done(true); } }
+        }
+        VerticalLayout {
+            padding: 12px;
+            vertical-stretch: 0;
+            Field { placeholder: "Search"; verbatim: true; text <=> Ui.pick-query; edited(t) => { Ui.pick-query-changed(t); } }
+        }
+        if Ui.pick-items.length == 0: VerticalLayout { vertical-stretch: 1; padding: 24px; alignment: start; Muted { text: "Nothing here."; horizontal-alignment: center; } }
+        if Ui.pick-items.length > 0: ListView {
+            vertical-stretch: 1;
+            for it in Ui.pick-items: Rectangle {
+                height: 52px;
+                background: ta.pressed ? Theme.pressed : transparent;
+                accessible-role: list-item;
+                accessible-label: it.name;
+                accessible-item-selected: it.selected;
+                accessible-action-default => { ta.clicked(); }
+                ta := TouchArea { clicked => { Ui.pick-toggle(it.id); } }
+                HorizontalLayout {
+                    padding-left: Theme.pad;
+                    padding-right: Theme.pad;
+                    spacing: 12px;
+                    if it.has-color: VerticalLayout { alignment: center; Rectangle { width: 14px; height: 14px; border-radius: 7px; background: it.color; border-width: 1px; border-color: Theme.border-control; } }
+                    Text { text: it.name; color: Theme.text; font-size: 1rem; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; font-weight: it.selected ? 600 : 400; }
+                    if it.count > 0: Text { text: it.count; color: Theme.muted; font-size: 0.875rem; vertical-alignment: center; }
+                    if it.selected: VerticalLayout { alignment: center; Icon { source: Icons.check; tint: Theme.accent; } }
+                }
+            }
+        }
+    }
+}
+
+component Dialog inherits Rectangle {
+    background: Theme.overlay;
+    TouchArea { }
+    Rectangle {
+        width: min(parent.width - 40px, 420px);
+        height: min(parent.height - 24px, l.preferred-height);
+        background: Theme.surface;
+        border-radius: 18px;
+        clip: true;
+        l := VerticalLayout {
+            padding: 20px;
+            spacing: 14px;
+            Heading { text: Ui.dialog-title; font-size: 1.1875rem; accessible-role: text; accessible-label: self.text; }
+            if Ui.dialog-text != "": Label { text: Ui.dialog-text; accessible-role: text; accessible-label: self.text; }
+            if Ui.dialog-input: Field { label: "Passphrase"; input-type: InputType.password; text <=> Ui.dialog-value; accepted => { Ui.dialog-answer(true); } }
+            HorizontalLayout {
+                spacing: 10px;
+                if Ui.dialog-cancel != "": Button { text: Ui.dialog-cancel; clicked => { Ui.dialog-answer(false); } }
+                Button { text: Ui.dialog-confirm; primary: !Ui.dialog-danger; danger: Ui.dialog-danger; clicked => { Ui.dialog-answer(true); } }
+            }
+        }
+    }
+}
+
+component Tab inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> current;
+    in property <int> badge;
+    callback clicked;
+    horizontal-stretch: 1;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.current;
+    accessible-action-default => { ta.clicked(); }
+    Rectangle { y: 6px; width: 56px; height: 30px; border-radius: 15px; background: root.current ? Theme.accent-soft : ta.pressed ? Theme.pressed : transparent; }
+    Icon { y: 9px; source: root.icon; tint: root.current ? Theme.accent-text : Theme.muted; }
+    if root.badge > 0: Rectangle {
+        x: parent.width / 2 + 8px;
+        y: 3px;
+        width: max(17px, n.preferred-width + 8px);
+        height: 17px;
+        border-radius: 9px;
+        background: Theme.accent;
+        n := Text { text: root.badge; color: Theme.accent-contrast; font-size: 10px; font-weight: 700; }
+    }
+    Text { y: 38px; width: parent.width; text: root.text; color: root.current ? Theme.accent-text : Theme.muted; font-size: 0.75rem; font-weight: root.current ? 600 : 400; horizontal-alignment: center; overflow: elide; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component App inherits Window {
+    title: "whitepaper";
+    preferred-width: 412px;
+    preferred-height: 892px;
+    background: Theme.bar;
+    property <bool> keyboard: self.virtual-keyboard-size.height > 0;
+    property <bool> tabs: Ui.page == Page.documents || Ui.page == Page.scan || Ui.page == Page.uploads || Ui.page == Page.settings;
+    property <length> top: self.safe-area-insets.top;
+    property <length> bottom: self.keyboard ? max(0px, self.height - self.virtual-keyboard-position.y) : self.safe-area-insets.bottom;
+    content := Rectangle {
+        x: root.safe-area-insets.left;
+        y: root.top;
+        width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
+        height: root.height - root.top - root.bottom;
+        background: Theme.bg;
+        clip: true;
+        Rectangle {
+            y: 0;
+            height: parent.height - (root.tabs && !root.keyboard ? 62px : 0px);
+            if Ui.page == Page.connect: ConnectPage { width: 100%; height: 100%; }
+            // kept while a document is open, so that the list is where it was
+            documents := DocumentsPage { width: 100%; height: 100%; visible: Ui.page == Page.documents; }
+            if Ui.page == Page.filter: FilterPage { width: 100%; height: 100%; }
+            if Ui.page == Page.document: DocumentPage { width: 100%; height: 100%; }
+            if Ui.page == Page.edit: EditPage { width: 100%; height: 100%; }
+            if Ui.page == Page.scan: ScanPage_ { width: 100%; height: 100%; }
+            if Ui.page == Page.corners: CornersPage { width: 100%; height: 100%; }
+            if Ui.page == Page.uploads: UploadsPage { width: 100%; height: 100%; }
+            if Ui.page == Page.settings: SettingsPage { width: 100%; height: 100%; }
+            if Ui.page == Page.backup: BackupPage { width: 100%; height: 100%; }
+            if Ui.page == Page.about: AboutPage { width: 100%; height: 100%; }
+            if Ui.pick-open: Picker { width: 100%; height: 100%; }
+        }
+        if root.tabs && !root.keyboard: Rectangle {
+            y: parent.height - 62px;
+            height: 62px;
+            background: Theme.bar;
+            Rectangle { y: 0; height: 1px; background: Theme.border; }
+            HorizontalLayout {
+                Tab { icon: Icons.doc; text: "Documents"; current: Ui.page == Page.documents; clicked => { Ui.go(Page.documents); } }
+                Tab { icon: Icons.camera; text: "Scan"; badge: Ui.scan-pages.length; current: Ui.page == Page.scan; clicked => { Ui.go(Page.scan); } }
+                Tab { icon: Icons.upload; text: "Uploads"; badge: Ui.uploads-open; current: Ui.page == Page.uploads; clicked => { Ui.go(Page.uploads); } }
+                Tab { icon: Icons.settings; text: "Settings"; current: Ui.page == Page.settings; clicked => { Ui.go(Page.settings); } }
+            }
+        }
+        if Ui.toast != "": Rectangle {
+            y: parent.height - self.height - 78px;
+            width: min(parent.width - 32px, 460px);
+            height: tt.preferred-height + 24px;
+            border-radius: Theme.radius;
+            background: Theme.text;
+            tt := Text { x: 16px; width: parent.width - 32px; text: Ui.toast; color: Theme.bg; font-size: 0.9375rem; wrap: word-wrap; accessible-role: text; accessible-label: self.text; }
+            TouchArea { clicked => { Ui.toast = ""; } }
+        }
+        if Ui.dialog-open: Dialog { width: 100%; height: 100%; }
+    }
+}
