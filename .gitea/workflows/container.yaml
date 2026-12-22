@@ -183,7 +183,7 @@ jobs:
       - name: Build the runtime image (amd64) for the smoke test
         run: |
           set -eu
-          docker buildx create --name "$BUILDER" --driver docker-container >/dev/null
+          sh .gitea/start-builder.sh "$BUILDER"
           docker buildx build --builder "$BUILDER" --pull \
             --platform linux/amd64 --load -t "$LOCAL_TAG" \
             --build-arg "VERSION=${VERSION#v}" --build-arg "COMMIT=${{ gitea.sha }}" \
@@ -249,7 +249,7 @@ jobs:
       - name: Publish the image for amd64
         run: |
           set -eu
-          docker buildx create --name "$BUILDER" --driver docker-container >/dev/null
+          sh .gitea/start-builder.sh "$BUILDER"
           image="$REGISTRY/$(printf '%s' "${{ gitea.repository }}" | tr '[:upper:]' '[:lower:]')"
           # Validated in the login step.
           tag_args=""
