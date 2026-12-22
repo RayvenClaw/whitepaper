@@ -37,6 +37,28 @@ pub fn valid_date(s: &str) -> bool {
     s.len() == 10 && s.parse::<jiff::civil::Date>().is_ok()
 }
 
+/// First and last day of a span of time named on the filter page, as of `today`.
+pub fn span(name: &str, today: &str) -> Option<(String, String)> {
+    use jiff::{ToSpan, civil::Date};
+    let t: Date = today.parse().ok()?;
+    let (a, b) = match name {
+        "Last 7 days" => (t.checked_sub(6.days()).ok()?, t),
+        "Last 30 days" => (t.checked_sub(29.days()).ok()?, t),
+        "This month" => (t.first_of_month(), t.last_of_month()),
+        "Last month" => {
+            let m = t.first_of_month().checked_sub(1.day()).ok()?;
+            (m.first_of_month(), m)
+        }
+        "This year" => (t.first_of_year(), t.last_of_year()),
+        "Last year" => {
+            let y = t.first_of_year().checked_sub(1.day()).ok()?;
+            (y.first_of_year(), y)
+        }
+        _ => return None,
+    };
+    Some((a.to_string(), b.to_string()))
+}
+
 pub fn today() -> String {
     jiff::Zoned::now().date().to_string()
 }
@@ -172,6 +194,20 @@ mod tests {
         let long = safe_name(&format!("{}.pdf", "ä".repeat(300)), "x");
         assert_eq!(long.chars().count(), 120);
         assert!(long.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn spans() {
+        let s = |n: &str, t: &str| {
+            let (a, b) = span(n, t).unwrap();
+            format!("{a} {b}")
+        };
+        assert_eq!(s("Last 7 days", "2026-03-03"), "2026-02-25 2026-03-03");
+        assert_eq!(s("Last month", "2024-03-31"), "2024-02-01 2024-02-29");
+        assert_eq!(s("Last month", "2026-01-15"), "2025-12-01 2025-12-31");
+        assert_eq!(s("This year", "2026-12-22"), "2026-01-01 2026-12-31");
+        assert_eq!(s("Last year", "2026-01-01"), "2025-01-01 2025-12-31");
+        assert_eq!(span("Some day", "2026-01-01"), None);
     }
 
     #[test]

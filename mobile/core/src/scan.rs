@@ -1,5 +1,8 @@
 //! Scanning paper: find the sheet in a photo, flatten it, clean it up, and make one PDF of the pages.
-use crate::{store::Store, util};
+use crate::{
+    store::{About, Store},
+    util,
+};
 use anyhow::{Context, Result, bail};
 use image::{
     DynamicImage, GrayImage, ImageDecoder, ImageReader, Luma, Rgb, RgbImage,
@@ -600,7 +603,7 @@ impl Store {
     }
 
     /// Make one PDF of all pages, put it into the upload queue, and empty the scan.
-    pub fn save_scan(&mut self, title: &str, tags: &[i64]) -> Result<i64> {
+    pub fn save_scan(&mut self, title: &str, about: &About) -> Result<i64> {
         let pages = self.scan_pages()?;
         if pages.is_empty() {
             bail!("the scan has no pages");
@@ -620,12 +623,12 @@ impl Store {
                 &format!("{}.pdf", if title.is_empty() { "Scan" } else { title }),
                 "Scan.pdf",
             );
-            self.enqueue(
+            self.enqueue_about(
                 &mut std::fs::File::open(&tmp)?,
                 &name,
                 "application/pdf",
                 Some(title),
-                tags,
+                about,
             )
         })();
         let _ = std::fs::remove_file(&tmp);
@@ -914,7 +917,15 @@ pub mod tests {
         assert_eq!(s.finish_capture().unwrap(), Some(third));
         assert_eq!(s.scan_pages().unwrap()[0].id, third);
         s.remove_scan_page(third).unwrap();
-        let id = s.save_scan("Miete 12/2026", &[4]).unwrap();
+        let id = s
+            .save_scan(
+                "Miete 12/2026",
+                &About {
+                    tags: vec![4],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let u = s.upload(id).unwrap().unwrap();
         assert_eq!(
             (u.name.as_str(), u.title.as_deref()),
@@ -924,7 +935,7 @@ pub mod tests {
         assert_eq!(std::fs::read_dir(d.0.join("scan")).unwrap().count(), 0);
         let view = crate::render::Viewer::open(&u.path, &u.mime).unwrap();
         assert_eq!(view.pages(), 2);
-        assert!(s.save_scan("x", &[]).is_err());
+        assert!(s.save_scan("x", &About::default()).is_err());
     }
 
     #[test]

@@ -43,3 +43,10 @@ The app SHALL follow the system's light or dark theme unless the user chose one,
 #### Scenario: Share from another app
 - **WHEN** a user shares two PDFs to whitepaper
 - **THEN** both are in the upload queue, also without a connection
+
+### Requirement: Overview and navigation
+The app SHALL have four main pages: an overview with the number of documents and of documents in the inbox, saved views and document types with their counts; the document list; all tags, correspondents and document types with counts, each opening its documents; and the inbox. Adding documents and the settings SHALL be reachable from each of them. Back SHALL return from any page to the main page it was opened from, then to the overview, then leave the app.
+
+#### Scenario: Working through the inbox
+- **WHEN** the user opens a document from the inbox and marks it as done
+- **THEN** the app is back in the inbox, which no longer has that document, also without a connection

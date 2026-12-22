@@ -24,6 +24,8 @@ pub struct DocModel {
     thumbs: RefCell<Thumbs>,
     root: RefCell<PathBuf>,
     worker: Worker,
+    /// The list of the inbox rather than of all documents.
+    inbox: bool,
     notify: ModelNotify,
 }
 
@@ -31,14 +33,14 @@ pub fn to_buffer(i: &image::RgbaImage) -> SharedPixelBuffer<Rgba8Pixel> {
     SharedPixelBuffer::clone_from_slice(i.as_raw(), i.width(), i.height())
 }
 
-#[allow(clippy::new_without_default)] // it starts a thread
 impl DocModel {
-    pub fn new() -> DocModel {
+    pub fn new(inbox: bool) -> DocModel {
         DocModel {
             rows: Default::default(),
             thumbs: Default::default(),
             root: Default::default(),
             worker: Worker::new("thumbnails"),
+            inbox,
             notify: Default::default(),
         }
     }
@@ -129,10 +131,11 @@ impl Model for DocModel {
             None => {
                 // asked for: not again before the answer
                 t.ready.insert(id, None);
+                let inbox = self.inbox;
                 let path = self.root.borrow().join(format!("{id}.thumb"));
                 self.worker.run(
                     move || render::thumbnail(&path, 240).ok().map(|i| to_buffer(&i)),
-                    move |c, img| c.docs.loaded(id, img),
+                    move |c, img| if inbox { &c.inbox } else { &c.docs }.loaded(id, img),
                 );
             }
         }

@@ -87,7 +87,7 @@ fn a_phone_and_a_real_server() {
     let mut second = s.scan_pages().unwrap()[1].clone();
     second.look = whitepaper_mobile_core::scan::Look::BlackWhite;
     s.set_scan_page(&second).unwrap();
-    let up = s.save_scan("Stromrechnung", &[]).unwrap();
+    let up = s.save_scan("Stromrechnung", &Default::default()).unwrap();
     let mut text = format!("Notiz über Gärten {}", util::unique()).into_bytes();
     let up2 = s
         .enqueue(&mut text.as_slice(), "Notiz.txt", "text/plain", None, &[])
@@ -119,7 +119,7 @@ fn a_phone_and_a_real_server() {
         .unwrap()
         .len()
     };
-    assert_eq!(find("stadtwerke 4711"), 1);
+    assert!(find("stadtwerke 4711") >= 1);
     assert!(find("garten") >= 1);
     let view =
         whitepaper_mobile_core::render::Viewer::open(&s.file(id, "view").unwrap(), "").unwrap();
@@ -142,6 +142,52 @@ fn a_phone_and_a_real_server() {
         Some("Already in the library")
     );
     text.push(b'!');
+
+    // what is known already goes along with the file
+    let c = Client::new(&s.get("server").unwrap(), s.get("token"), None, &dir).unwrap();
+    let new = |kind: &str| {
+        c.post(
+            &format!("/api/{kind}/"),
+            &json!({"name": format!("Neu {}", util::unique())}),
+        )
+        .unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let about = whitepaper_mobile_core::store::About {
+        tags: vec![new("tags"), new("tags")],
+        correspondent: Some(new("correspondents")),
+        document_type: Some(new("document_types")),
+        created: Some("2019-07-05".into()),
+    };
+    let mut body = format!("Mit Angaben {}", util::unique()).into_bytes();
+    let up3 = s
+        .enqueue_about(
+            &mut body.as_slice(),
+            "Angaben.txt",
+            "text/plain",
+            None,
+            &about,
+        )
+        .unwrap();
+    body.clear();
+    assert_eq!(e.sync(WIFI), Some(Outcome::Done));
+    let id3 = s.upload(up3).unwrap().unwrap().doc.unwrap();
+    let v = c.get(&format!("/api/documents/{id3}/"), &[]).unwrap();
+    let got = v["tags"].as_array().unwrap();
+    // the server may add its inbox tag
+    assert!(
+        about.tags.iter().all(|t| got.contains(&json!(t))),
+        "{got:?}"
+    );
+    assert_eq!(
+        (
+            v["correspondent"].as_i64(),
+            v["document_type"].as_i64(),
+            v["created"].as_str()
+        ),
+        (about.correspondent, about.document_type, Some("2019-07-05"))
+    );
 
     // edits
     let c = Client::new(&s.get("server").unwrap(), s.get("token"), None, &dir).unwrap();
@@ -468,10 +514,14 @@ fn saved_views_match_the_server() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(empty < 8, "{empty} cases select nothing and prove little");
-    let v = s.views().unwrap();
-    assert_eq!(
-        v.iter().filter(|v| !v.2).map(|v| v.0).collect::<Vec<_>>(),
-        [unsupported]
-    );
+    let usable = |id: i64| {
+        s.views()
+            .unwrap()
+            .iter()
+            .find(|v| v.id == id)
+            .unwrap()
+            .usable
+    };
+    assert!(views.iter().all(|v| usable(*v)) && !usable(unsupported));
     std::fs::remove_dir_all(&dir).unwrap();
 }

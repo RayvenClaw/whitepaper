@@ -454,7 +454,7 @@ impl Engine {
                 name: &u.name,
                 mime: &u.mime,
                 title: u.title.as_deref(),
-                tags: &u.tags,
+                about: &u.about,
                 size: u.size,
             },
             self.cancel.clone(),

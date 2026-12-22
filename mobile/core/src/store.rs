@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::ToSql,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -64,6 +65,13 @@ CREATE TABLE scan_pages (
   corners TEXT NOT NULL, turns INTEGER NOT NULL DEFAULT 0, look TEXT NOT NULL DEFAULT 'color'
 );
 ";
+
+/// Changes to the database since the first release, applied in order; `SCHEMA` is version 1.
+const UPGRADES: [&str; 1] = ["
+ALTER TABLE uploads ADD COLUMN correspondent INTEGER;
+ALTER TABLE uploads ADD COLUMN document_type INTEGER;
+ALTER TABLE uploads ADD COLUMN created TEXT;
+"];
 
 pub const KINDS: [&str; 6] = [
     "tags",
@@ -131,7 +139,17 @@ pub struct Entity {
     pub inbox: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedView {
+    pub id: i64,
+    pub name: String,
+    /// The phone can apply all its conditions.
+    pub usable: bool,
+    /// Meant for the start page.
+    pub front: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Order {
     #[default]
     Created,
@@ -139,13 +157,18 @@ pub enum Order {
     Title,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Filter {
     pub text: String,
     /// Every one of these.
     pub tags: Vec<i64>,
     pub correspondent: Option<i64>,
     pub document_type: Option<i64>,
+    pub storage_path: Option<i64>,
+    /// First and last day of the document's date, `2026-12-31`; empty: open.
+    pub from: String,
+    pub to: String,
     pub inbox: bool,
     pub on_phone: bool,
     /// A saved view; its conditions apply on top of the others.
@@ -158,10 +181,25 @@ impl Filter {
         self.tags.len()
             + self.correspondent.is_some() as usize
             + self.document_type.is_some() as usize
+            + self.storage_path.is_some() as usize
+            + !(self.from.is_empty() && self.to.is_empty()) as usize
             + self.inbox as usize
             + self.on_phone as usize
             + self.view.is_some() as usize
     }
+}
+
+/// What is already known about a file when it is uploaded; the server fills in the rest.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct About {
+    pub tags: Vec<i64>,
+    #[serde(default)]
+    pub correspondent: Option<i64>,
+    #[serde(default)]
+    pub document_type: Option<i64>,
+    /// `2026-12-31`; empty: the server finds the date in the text.
+    #[serde(default)]
+    pub created: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -173,7 +211,7 @@ pub struct Upload {
     pub size: u64,
     pub sha256: String,
     pub title: Option<String>,
-    pub tags: Vec<i64>,
+    pub about: About,
     pub queued: String,
     /// waiting, sending, processing, done, failed
     pub state: String,
@@ -257,17 +295,21 @@ impl Store {
         // FULL: a queued upload must survive the battery being pulled
         db.pragma_update(None, "synchronous", "FULL")?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version > 1 {
+        let newest = 1 + UPGRADES.len() as i64;
+        if version > newest {
             bail!("the library on this phone was written by a newer version of the app");
         }
-        if version == 0 {
+        if version < newest {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // another thread may have been first
             let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if v == 0 {
                 tx.execute_batch(SCHEMA)?;
-                tx.pragma_update(None, "user_version", 1)?;
             }
+            for sql in &UPGRADES[(v.max(1) - 1) as usize..] {
+                tx.execute_batch(sql)?;
+            }
+            tx.pragma_update(None, "user_version", newest)?;
             tx.commit()?;
         }
         Ok(Store {
@@ -466,6 +508,16 @@ impl Store {
             w.push("d.document_type = ?".into());
             binds.push(Box::new(c));
         }
+        if let Some(c) = f.storage_path {
+            w.push("json_extract(d.server, '$.storage_path') = ?".into());
+            binds.push(Box::new(c));
+        }
+        for (day, op) in [(&f.from, ">="), (&f.to, "<=")] {
+            if !day.is_empty() {
+                w.push(format!("d.created {op} ?"));
+                binds.push(Box::new(day.clone()));
+            }
+        }
         if f.inbox {
             w.push("EXISTS (SELECT 1 FROM doc_tags x JOIN entities e ON e.kind = 'tags' AND e.id = x.tag WHERE x.doc = d.id AND json_extract(e.raw, '$.is_inbox_tag') = 1)".into());
         }
@@ -503,8 +555,7 @@ impl Store {
         Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
     }
 
-    /// The saved views as (id, name, whether the phone can apply all their conditions).
-    pub fn views(&self) -> Result<Vec<(i64, String, bool)>> {
+    pub fn views(&self) -> Result<Vec<SavedView>> {
         let raw: Vec<(i64, String, String)> = self
             .db
             .prepare("SELECT id, name, raw FROM entities WHERE kind = 'saved_views' ORDER BY name COLLATE NOCASE")?
@@ -512,8 +563,13 @@ impl Store {
             .collect::<Result<_, _>>()?;
         raw.into_iter()
             .map(|(id, name, raw)| {
-                let v = serde_json::from_str(&raw)?;
-                Ok((id, name, views::sql(&v, &mut vec![]).is_some()))
+                let v: Value = serde_json::from_str(&raw)?;
+                Ok(SavedView {
+                    id,
+                    name,
+                    usable: views::sql(&v, &mut vec![]).is_some(),
+                    front: v["show_on_dashboard"] == true,
+                })
             })
             .collect()
     }
@@ -536,7 +592,7 @@ impl Store {
             (Order::Created, Some(v)) => views::order(v),
             (Order::Created, _) => "d.created DESC, d.id DESC",
             (Order::Added, _) => "d.added DESC, d.id DESC",
-            (Order::Title, _) => "d.title COLLATE NOCASE, d.id",
+            (Order::Title, _) => "d.title COLLATE NOCASE, d.id DESC",
         };
         let searching = !f.text.trim().is_empty();
         let mut q = self.db.prepare(&format!(
@@ -677,6 +733,9 @@ impl Store {
             }
             "document_types" => {
                 "(SELECT count(*) FROM docs d WHERE d.document_type = e.id AND d.hidden = 0)"
+            }
+            "storage_paths" => {
+                "(SELECT count(*) FROM docs d WHERE json_extract(d.server, '$.storage_path') = e.id AND d.hidden = 0)"
             }
             _ => "0",
         };
@@ -890,6 +949,21 @@ impl Store {
         title: Option<&str>,
         tags: &[i64],
     ) -> Result<i64> {
+        let about = About {
+            tags: tags.to_vec(),
+            ..Default::default()
+        };
+        self.enqueue_about(r, name, mime, title, &about)
+    }
+
+    pub fn enqueue_about(
+        &mut self,
+        r: &mut dyn Read,
+        name: &str,
+        mime: &str,
+        title: Option<&str>,
+        about: &About,
+    ) -> Result<i64> {
         let file = util::unique();
         let path = self.upload_dir().join(&file);
         let (size, sha) = util::store_file(r, &path)?;
@@ -909,7 +983,7 @@ impl Store {
                 return Ok(same);
             }
             tx.execute(
-                "INSERT INTO uploads (name, mime, path, size, sha256, title, tags, queued) VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO uploads (name, mime, path, size, sha256, title, tags, queued, correspondent, document_type, created) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 params![
                     util::safe_name(name, "document"),
                     mime,
@@ -917,8 +991,11 @@ impl Store {
                     size as i64,
                     sha,
                     title.map(str::trim).filter(|t| !t.is_empty()),
-                    json!(tags).to_string(),
-                    util::now()
+                    json!(about.tags).to_string(),
+                    util::now(),
+                    about.correspondent,
+                    about.document_type,
+                    about.created
                 ],
             )?;
             tx.commit()?;
@@ -942,7 +1019,7 @@ impl Store {
         Ok(self
             .db
             .prepare(
-                "SELECT id, name, mime, path, size, sha256, title, tags, queued, state, attempts, next_try, first_sent, task, doc, message FROM uploads ORDER BY id",
+                "SELECT id, name, mime, path, size, sha256, title, tags, queued, state, attempts, next_try, first_sent, task, doc, message, correspondent, document_type, created FROM uploads ORDER BY id",
             )?
             .query_map([], |r| {
                 Ok(Upload {
@@ -953,7 +1030,12 @@ impl Store {
                     size: r.get::<_, i64>(4)? as u64,
                     sha256: r.get(5)?,
                     title: r.get(6)?,
-                    tags: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                    about: About {
+                        tags: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
+                        correspondent: r.get(16)?,
+                        document_type: r.get(17)?,
+                        created: r.get(18)?,
+                    },
                     queued: r.get(8)?,
                     state: r.get(9)?,
                     attempts: r.get(10)?,
@@ -1422,6 +1504,22 @@ pub mod tests {
     }
 
     #[test]
+    fn a_library_of_the_first_version_is_upgraded() {
+        let d = TempDir::new();
+        std::fs::create_dir_all(&d.0).unwrap();
+        {
+            let db = Connection::open(d.0.join("library.db")).unwrap();
+            db.execute_batch(SCHEMA).unwrap();
+            db.pragma_update(None, "user_version", 1).unwrap();
+            db.execute("INSERT INTO uploads (name, mime, path, size, sha256, queued) VALUES ('a.pdf', 'x', 'p', 1, 's', 'q')", []).unwrap();
+        }
+        let s = Store::open(&d.0).unwrap();
+        assert_eq!(s.uploads().unwrap()[0].about, About::default());
+        drop(s);
+        Store::open(&d.0).unwrap();
+    }
+
+    #[test]
     fn filters_combine() {
         let (_d, mut s) = filled();
         s.edit_tags(2, &[1, 2]).unwrap();
@@ -1463,6 +1561,21 @@ pub mod tests {
             0
         );
         assert_eq!(s.entities("tags").unwrap()[0].count, 2);
+        let days = |from: &str, to: &str| {
+            n(Filter {
+                from: from.into(),
+                to: to.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            (
+                days("2024-03-15", ""),
+                days("2024-03-16", ""),
+                days("", "2024-03-15")
+            ),
+            (3, 0, 3)
+        );
     }
 
     #[test]
@@ -1565,7 +1678,7 @@ pub mod tests {
         let s2 = Store::open(&d.0).unwrap();
         let u = &s2.uploads().unwrap()[0];
         assert_eq!(
-            (u.name.as_str(), u.title.clone(), u.tags.clone()),
+            (u.name.as_str(), u.title.clone(), u.about.tags.clone()),
             ("a-b.pdf", None, vec![2])
         );
         assert_eq!(std::fs::read(&u.path).unwrap(), b"%PDF-1");

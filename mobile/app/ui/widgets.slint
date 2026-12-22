@@ -1,28 +1,32 @@
 // The palette, radii and control sizes of the web UI (frontend/src/style.css), and the few controls the app needs.
 export enum ThemeChoice { system, light, dark }
 
+// Material 3 surfaces and roles, derived from whitepaper's teal (frontend/src/style.css).
 export global Theme {
     in property <bool> dark;
-    out property <color> bg: dark ? #121311 : #f7f6f3;
-    out property <color> bar: dark ? #0d0e0c : #f0eee9;
-    out property <color> surface: dark ? #1a1c19 : #ffffff;
-    out property <color> surface-2: dark ? #222420 : #f2f0eb;
-    out property <color> pressed: dark ? #2b2d29 : #e9e6e0;
-    out property <color> border: dark ? #2b2d28 : #e7e4dd;
-    out property <color> border-control: dark ? #77746b : #86817a;
-    out property <color> text: dark ? #ecebe6 : #1c1b19;
-    out property <color> muted: dark ? #a4a198 : #5f5b53;
-    out property <color> accent: dark ? #4fb5ad : #0b6e6a;
-    out property <color> accent-contrast: dark ? #0a1413 : #ffffff;
-    out property <color> accent-soft: dark ? #12302d : #e2f0ee;
-    out property <color> accent-text: dark ? #6cc7bf : #0b6e6a;
+    out property <color> bg: dark ? #0f1414 : #f7faf9;
+    out property <color> bar: dark ? #171d1c : #eaf0ee;
+    out property <color> surface: dark ? #1a2120 : #eff4f2;
+    out property <color> surface-2: dark ? #252c2b : #e1e8e6;
+    out property <color> pressed: dark ? #303837 : #d5dedb;
+    out property <color> border: dark ? #2f3736 : #d6dedb;
+    out property <color> border-control: dark ? #899390 : #6f7976;
+    out property <color> text: dark ? #dee4e2 : #171d1c;
+    out property <color> muted: dark ? #bec9c6 : #4a5452;
+    out property <color> accent: dark ? #84d5ce : #0b5f5b;
+    out property <color> accent-contrast: dark ? #003735 : #ffffff;
+    out property <color> accent-soft: dark ? #1f4e4b : #cbe8e4;
+    out property <color> accent-text: dark ? #a1f2ea : #00504c;
+    // the header of a sheet
+    out property <color> header: dark ? #1f4e4b : #0b5f5b;
+    out property <color> on-header: #ffffff;
     out property <color> ok: dark ? #6fcf8f : #1f6b3a;
-    out property <color> warn: dark ? #e0b35a : #86570a;
+    out property <color> warn: dark ? #e0b35a : #7a4f08;
     out property <color> warn-bg: dark ? #2b230e : #f7efdb;
-    out property <color> danger: dark ? #ef8a8f : #b4232c;
-    out property <color> danger-bg: dark ? #331719 : #fbe9e8;
+    out property <color> danger: dark ? #ffb4ab : #b3261e;
+    out property <color> danger-bg: dark ? #3b1614 : #fbe9e8;
     out property <color> overlay: dark ? #000000a0 : #14120e80;
-    out property <length> radius: 10px;
+    out property <length> radius: 6px;
     out property <length> control: 48px;
     out property <length> pad: 16px;
 }
@@ -50,6 +54,18 @@ export global Icons {
     out property <image> image: @image-url("icons/image.svg");
     out property <image> sync: @image-url("icons/sync.svg");
     out property <image> cloud: @image-url("icons/cloud.svg");
+    out property <image> home: @image-url("icons/home.svg");
+    out property <image> label: @image-url("icons/label.svg");
+    out property <image> inbox: @image-url("icons/inbox.svg");
+    out property <image> person: @image-url("icons/person.svg");
+    out property <image> calendar: @image-url("icons/calendar.svg");
+    out property <image> folder: @image-url("icons/folder.svg");
+    out property <image> sort: @image-url("icons/sort.svg");
+    out property <image> edit: @image-url("icons/edit.svg");
+    out property <image> gear: @image-url("icons/gear.svg");
+    out property <image> scan: @image-url("icons/scan.svg");
+    out property <image> view: @image-url("icons/view.svg");
+    out property <image> prev: @image-url("icons/prev.svg");
 }
 
 // Keyboards put words together before they hand them over. When the focus moves to a field of another
@@ -124,13 +140,13 @@ export component Button inherits Rectangle {
     in property <bool> danger;
     in property <bool> enabled: true;
     callback clicked;
-    private property <color> fg: root.primary ? Theme.accent-contrast : root.danger ? Theme.danger : Theme.text;
+    private property <color> fg: root.primary ? Theme.accent-contrast : root.danger ? Theme.danger : Theme.accent-text;
     min-height: Theme.control;
     min-width: 72px;
     horizontal-stretch: 1;
     vertical-stretch: 0;
-    border-radius: Theme.radius;
-    background: root.primary ? (ta.pressed ? Theme.accent.darker(20%) : Theme.accent) : (ta.pressed ? Theme.pressed : Theme.surface);
+    border-radius: self.height / 2;
+    background: root.primary ? (ta.pressed ? Theme.accent.darker(20%) : Theme.accent) : (ta.pressed ? Theme.pressed : transparent);
     border-width: root.primary ? 0px : 1px;
     border-color: root.danger ? Theme.danger : Theme.border-control;
     opacity: root.enabled ? 1 : 0.45;
@@ -168,23 +184,26 @@ export component Field inherits VerticalLayout {
     in property <string> placeholder;
     in property <string> hint;
     in property <InputType> input-type;
-    // for names, codes and the like: the keyboard shall take what is typed as it is
-    in property <bool> verbatim;
+    // what the field stands on; the label interrupts the outline with it
+    in property <color> ground: Theme.bg;
+    // without an outline, for a search bar that has its own shape
+    in property <bool> plain;
+    in property <bool> verbatim; // for names, codes and the like: the keyboard shall take what is typed as it is
     in property <bool> enabled: true;
     in-out property <string> text <=> input.text;
     callback edited(string);
     callback accepted;
-    spacing: 6px;
+    spacing: 4px;
     vertical-stretch: 0;
     forward-focus: input;
-    if root.label != "": Text { text: root.label; color: Theme.muted; font-size: 0.875rem; font-weight: 600; }
+    padding-top: root.label != "" ? 8px : 0px;
     Rectangle {
-        height: Theme.control;
-        border-radius: Theme.radius;
-        border-width: input.has-focus ? 2px : 1px;
-        border-color: input.has-focus ? Theme.accent : Theme.border-control;
-        background: Theme.surface;
-        clip: true;
+        height: 52px;
+        Rectangle {
+            border-radius: Theme.radius;
+            border-width: root.plain ? 0px : input.has-focus ? 2px : 1px;
+            border-color: input.has-focus ? Theme.accent : Theme.border-control;
+            clip: true;
         TouchArea { clicked => { input.focus(); } }
         if input.text == "" && input.preedit-text == "": Text {
             x: 14px;
@@ -246,8 +265,85 @@ export component Field inherits VerticalLayout {
                 }
             }
         }
+        }
+        if root.label != "": Rectangle {
+            x: 10px;
+            y: -9px;
+            width: tag.preferred-width + 8px;
+            height: 18px;
+            background: root.ground;
+            tag := Text { accessible-role: none; text: root.label; color: input.has-focus ? Theme.accent : Theme.muted; font-size: 0.75rem; font-weight: 500; }
+        }
     }
     if root.hint != "": Muted { text: root.hint; }
+}
+
+// Looks like a field, opens a list to choose from.
+export component PickField inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <image> icon;
+    in property <bool> clearable;
+    callback clicked;
+    callback clear;
+    height: 52px;
+    vertical-stretch: 0;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: Theme.border-control;
+    background: ta.pressed ? Theme.pressed : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-value: root.value;
+    accessible-action-default => { ta.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 12px;
+        spacing: 12px;
+        VerticalLayout { alignment: center; Icon { width: 20px; height: 20px; source: root.icon; tint: Theme.muted; } }
+        Text {
+            text: root.clearable ? root.value : root.label;
+            color: root.clearable ? Theme.text : Theme.muted;
+            font-size: 1rem;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            if root.clearable: IconButton { icon: Icons.close; label: "Clear " + root.label; tint: Theme.muted; clicked => { root.clear(); } }
+        }
+    }
+}
+
+// A small rounded choice, e.g. above a list or for quick answers.
+export component Chip inherits Rectangle {
+    in property <string> text;
+    in property <string> label: root.text;
+    in property <image> icon;
+    in property <bool> active;
+    in property <bool> more;
+    callback clicked;
+    height: 36px;
+    width: min(230px, l.preferred-width);
+    border-radius: 8px;
+    border-width: root.active ? 0px : 1px;
+    border-color: Theme.border-control;
+    background: root.active ? Theme.accent-soft : ta.pressed ? Theme.pressed : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    accessible-action-default => { ta.clicked(); }
+    l := HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        if root.icon.width > 0: VerticalLayout { alignment: center; Icon { width: 18px; height: 18px; source: root.icon; tint: root.active ? Theme.accent-text : Theme.muted; } }
+        Text { text: root.text; color: root.active ? Theme.accent-text : Theme.text; font-size: 0.875rem; font-weight: 600; vertical-alignment: center; overflow: elide; }
+        if root.more: VerticalLayout { alignment: center; Icon { width: 16px; height: 16px; source: Icons.down; tint: Theme.muted; } }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
 }
 
 export component Toggle inherits Rectangle {
@@ -277,13 +373,15 @@ export component Toggle inherits Rectangle {
                 width: 48px;
                 height: 28px;
                 border-radius: 14px;
-                background: root.checked ? Theme.accent : Theme.border-control;
+                background: root.checked ? Theme.accent : Theme.surface-2;
+                border-width: root.checked ? 0px : 2px;
+                border-color: Theme.border-control;
                 Rectangle {
-                    x: root.checked ? 23px : 3px;
-                    width: 22px;
-                    height: 22px;
-                    border-radius: 11px;
-                    background: root.checked ? Theme.accent-contrast : white;
+                    x: root.checked ? 24px : 7px;
+                    width: root.checked ? 20px : 14px;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: root.checked ? Theme.accent-contrast : Theme.border-control;
                     animate x { duration: 120ms; }
                 }
             }
@@ -334,16 +432,16 @@ export component Segments inherits Rectangle {
     callback selected(int);
     height: Theme.control;
     vertical-stretch: 0;
-    border-radius: Theme.radius;
+    border-radius: self.height / 2;
     background: Theme.surface-2;
     HorizontalLayout {
         padding: 4px;
         spacing: 4px;
         for o[i] in root.options: Rectangle {
             horizontal-stretch: 1;
-            border-radius: Theme.radius - 3px;
-            background: i == root.current ? Theme.surface : transparent;
-            border-width: i == root.current ? 1px : 0px;
+            border-radius: self.height / 2;
+            background: i == root.current ? Theme.accent-soft : transparent;
+            border-width: 0px;
             border-color: Theme.border;
             accessible-role: tab;
             accessible-label: o;
@@ -353,7 +451,7 @@ export component Segments inherits Rectangle {
                 text: o;
                 width: parent.width;
                 horizontal-alignment: center;
-                color: i == root.current ? Theme.text : Theme.muted;
+                color: i == root.current ? Theme.accent-text : Theme.muted;
                 font-size: 0.9375rem;
                 font-weight: i == root.current ? 600 : 400;
                 overflow: elide;
@@ -366,9 +464,10 @@ export component Segments inherits Rectangle {
 export component Card inherits Rectangle {
     in property <length> spacing: 12px;
     background: Theme.surface;
-    border-radius: 14px;
-    border-width: 1px;
-    border-color: Theme.border;
+    border-radius: 12px;
+    drop-shadow-blur: 3px;
+    drop-shadow-offset-y: 1px;
+    drop-shadow-color: #00000030;
     vertical-stretch: 0;
     VerticalLayout {
         padding: Theme.pad;
@@ -436,7 +535,7 @@ export component TopBar inherits Rectangle {
     in property <bool> can-go-back: true;
     callback back;
     height: 56px;
-    background: Theme.bar;
+    background: Theme.bg;
     vertical-stretch: 0;
     HorizontalLayout {
         padding: 4px;
@@ -447,7 +546,7 @@ export component TopBar inherits Rectangle {
             text: root.title;
             color: Theme.text;
             font-size: 1.1875rem;
-            font-weight: 600;
+            font-weight: 500;
             vertical-alignment: center;
             overflow: elide;
             horizontal-stretch: 1;
@@ -456,7 +555,6 @@ export component TopBar inherits Rectangle {
         }
         @children
     }
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
 }
 
 export component Scroll inherits Flickable {

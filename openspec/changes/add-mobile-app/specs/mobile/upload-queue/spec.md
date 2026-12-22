@@ -32,3 +32,10 @@ The app SHALL show for every upload whether it waits, is being sent, is processe
 #### Scenario: Finished
 - **WHEN** the server finished processing
 - **THEN** the upload is shown as done and opens the new document
+
+### Requirement: Known details
+A scan MAY be given a title, date, correspondent, document type and tags before it is queued; these SHALL reach the server with the file, however much later it is sent.
+
+#### Scenario: Scan filed offline
+- **WHEN** the user sets a correspondent for a scan offline and it is sent the next day
+- **THEN** the new document has that correspondent

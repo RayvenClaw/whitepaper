@@ -36,5 +36,10 @@
 - [x] 7.3 Libraries of 20 000 documents: list and search below 100 ms on a build machine; verify: `cargo run --release --example big`
 - [x] 7.4 Restore on Android without a server, update over an older version, screens with a camera notch; verify: emulator
 
-## 8. After the first release
-- [ ] 8.1 Try the APK on a real phone (arm64, a manufacturer's keyboard and camera); verify: the scenarios of 5.3
+## 8. Look and navigation
+- [x] 8.1 Overview, labels and inbox pages, cards, sheets, Material 3 theme; verify: UI walkthrough incl. 320 dp, emulator
+- [x] 8.2 Details for scans, filters by date span and storage path, remembered filters; verify: tests against a real server, UI walkthrough
+- [x] 8.3 Upgrade of the database on phones with an earlier version; verify: unit test, update in the emulator
+
+## 9. After the first release
+- [ ] 9.1 Try the APK on a real phone (arm64, a manufacturer's keyboard and camera); verify: the scenarios of 5.3

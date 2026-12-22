@@ -173,13 +173,15 @@ impl Server {
                     json!({"id": 2, "name": "Tax"}),
                 ]),
             ),
-            (
-                "GET",
-                [
-                    "api",
-                    "correspondents" | "document_types" | "storage_paths" | "custom_fields",
-                ],
-            ) => answer(c, 200, &page(vec![])),
+            ("GET", ["api", "correspondents"]) => answer(
+                c,
+                200,
+                &page(vec![json!({"id": 1, "name": "City Utilities"})]),
+            ),
+            ("GET", ["api", "document_types"]) => {
+                answer(c, 200, &page(vec![json!({"id": 1, "name": "Invoice"})]))
+            }
+            ("GET", ["api", "storage_paths" | "custom_fields"]) => answer(c, 200, &page(vec![])),
             ("GET", ["api", "saved_views"]) => {
                 let v = st.views.clone();
                 answer(c, 200, &page(v))

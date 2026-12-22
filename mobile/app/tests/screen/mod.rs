@@ -400,7 +400,12 @@ impl Screen {
         for e in self.all() {
             let (x, w) = (e.absolute_position().x, e.size().width);
             // elements of the page behind and list rows not in use have no size or a place far away
+            // rows of chips scroll sideways on purpose
+            let sideways = ["Sort", "Date", "Filter", "Filters"];
+            let days = |l: &str| l.starts_with("Last ") || l.starts_with("This ");
             if let Some(l) = e.accessible_label()
+                && !sideways.contains(&l.as_str())
+                && !days(&l)
                 && w > 0.0
                 && (x < -0.5 || x + w > width + 0.5)
             {

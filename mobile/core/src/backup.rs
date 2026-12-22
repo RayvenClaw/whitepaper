@@ -4,7 +4,7 @@
 //! plus what only the app needs: `library.jsonl` (one document per line), the unsent uploads, and
 //! `phone.json` with the checksum of every file, written last.
 use crate::{
-    store::{self, KINDS, Store, set_meta},
+    store::{self, About, KINDS, Store, set_meta},
     util,
 };
 use age::secrecy::SecretString;
@@ -56,7 +56,9 @@ struct QueuedFile {
     mime: String,
     sha256: String,
     title: Option<String>,
-    tags: Vec<i64>,
+    // `tags` alone in the first version's files
+    #[serde(flatten)]
+    about: About,
     queued: String,
 }
 #[derive(Serialize, Deserialize)]
@@ -279,7 +281,7 @@ fn write_inner<W: Write>(
     ar.add(&lib_path, "library.jsonl")?;
 
     let queued: Vec<(QueuedFile, String)> = tx
-        .prepare("SELECT path, name, mime, sha256, title, tags, queued FROM uploads WHERE state != 'done' ORDER BY id")?
+        .prepare("SELECT path, name, mime, sha256, title, tags, queued, correspondent, document_type, created FROM uploads WHERE state != 'done' ORDER BY id")?
         .query_map([], |r| {
             Ok((
                 QueuedFile {
@@ -288,7 +290,12 @@ fn write_inner<W: Write>(
                     mime: r.get(2)?,
                     sha256: r.get(3)?,
                     title: r.get(4)?,
-                    tags: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                    about: About {
+                        tags: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+                        correspondent: r.get(7)?,
+                        document_type: r.get(8)?,
+                        created: r.get(9)?,
+                    },
                     queued: r.get(6)?,
                 },
                 r.get(0)?,
@@ -705,10 +712,10 @@ fn restore_inner(
             new_uploads.push(dest.clone());
             // sent long ago perhaps: `attempts` 1 makes the queue look for it on the server first
             tx.execute(
-                "INSERT INTO uploads (name, mime, path, size, sha256, title, tags, queued, attempts) VALUES (?,?,?,?,?,?,?,?,1)",
+                "INSERT INTO uploads (name, mime, path, size, sha256, title, tags, queued, correspondent, document_type, created, attempts) VALUES (?,?,?,?,?,?,?,?,?,?,?,1)",
                 params![
                     util::safe_name(&u.name, "document"), u.mime, name, dest.metadata()?.len() as i64, u.sha256, u.title,
-                    json!(u.tags).to_string(), u.queued
+                    json!(u.about.tags).to_string(), u.queued, u.about.correspondent, u.about.document_type, u.about.created
                 ],
             )?;
         }
@@ -974,7 +981,7 @@ mod tests {
         );
         let u = &t.uploads().unwrap()[0];
         assert_eq!(
-            (std::fs::read(&u.path).unwrap(), u.tags.clone()),
+            (std::fs::read(&u.path).unwrap(), u.about.tags.clone()),
             (b"%PDF-scan".to_vec(), vec![2])
         );
         assert_eq!(t.get("server"), None);

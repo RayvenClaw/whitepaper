@@ -129,6 +129,13 @@ impl Pages {
         let rows: Vec<ViewPage> = self.model.iter().collect();
         let first = rows.iter().position(visible).unwrap_or(0);
         let last = rows.iter().rposition(visible).unwrap_or(first);
+        // the page that takes the middle of the screen, or the next one if a gap does
+        let middle = top + height / 2.0;
+        let at = rows
+            .iter()
+            .position(|p| p.top + p.ratio > middle)
+            .unwrap_or(last);
+        c.app.global::<Ui>().set_view_page(at as i32 + 1);
         let (from, to) = (first.saturating_sub(1), (last + 1).min(n - 1));
         *self.wanted.lock().unwrap() = (from, to);
         let mut asked = self.asked.borrow_mut();

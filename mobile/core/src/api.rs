@@ -156,7 +156,7 @@ pub struct NewDocument<'a> {
     pub name: &'a str,
     pub mime: &'a str,
     pub title: Option<&'a str>,
-    pub tags: &'a [i64],
+    pub about: &'a crate::store::About,
     pub size: u64,
 }
 
@@ -342,8 +342,17 @@ impl Client {
         if let Some(t) = d.title {
             form = form.text("title", t.chars().take(128).collect::<String>());
         }
-        for t in d.tags {
+        for t in &d.about.tags {
             form = form.text("tags", t.to_string());
+        }
+        if let Some(c) = d.about.correspondent {
+            form = form.text("correspondent", c.to_string());
+        }
+        if let Some(t) = d.about.document_type {
+            form = form.text("document_type", t.to_string());
+        }
+        if let Some(c) = &d.about.created {
+            form = form.text("created", c.clone());
         }
         let req = self
             .http

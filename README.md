@@ -26,13 +26,17 @@ docker compose up -d        # http://localhost:8000  (admin / the password from 
 [`mobile/`](mobile) is a native app in Rust (no web view). Every release has a signed APK: download `whitepaper-v….apk` from the
 release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps working without a connection:
 
+* **At a glance**: four tabs. *Home* has the number of documents, the inbox, your saved views and document types with counts;
+  *Documents* the list with search, views, filters and sorting; *Labels* all tags, correspondents and types; *Inbox* what still has
+  to be checked, ticked off one by one. **+** scans or adds files from everywhere.
+
 * **Library**: details, text, thumbnails and files of your documents are on the phone; search, filters, reading, editing (title,
   date, correspondent, type, tags, notes, trash) and your saved views work offline and are synced later. Files are downloaded over Wi-Fi unless you allow
   mobile data; keep all of them or only those you open or mark.
 * **Uploads**: chosen files, files shared from other apps and scans wait in a queue and are sent as soon as there is a connection,
   also when the app is closed or the phone was restarted. A file is never uploaded twice.
-* **Scanning**: photograph the pages; the sheet is found and straightened, shadows are removed, and all pages become one PDF. All on
-  the phone; the server recognises the text after the upload.
+* **Scanning**: photograph the pages; the sheet is found and straightened, shadows are removed, and all pages become one PDF; title,
+  date, correspondent, type and tags can be set right there. All on the phone; the server recognises the text after the upload.
 * **Backup**: one file with everything on the phone, optionally encrypted, by hand or daily/weekly into a folder. Restore it in the
   app, without any server, or on a new server with `whitepaper import`.
 * **Safety**: if the server suddenly lacks most documents (e.g. it was set up anew), the phone keeps its copy and asks.

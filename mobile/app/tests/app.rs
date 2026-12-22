@@ -93,6 +93,10 @@ fn a_day_with_the_app() {
         let f = pdf(1 + i % 3 * 6);
         let d = s.docs.get_mut(&id).unwrap();
         d["tags"] = serde_json::json!(if i % 2 == 0 { vec![1, 2] } else { vec![2] });
+        if i % 3 != 1 {
+            d["correspondent"] = serde_json::json!(1);
+            d["document_type"] = serde_json::json!(1);
+        }
         d["created"] = serde_json::json!(format!("2026-11-{:02}", 28 - i));
         d["versions"][0]["checksum"] = serde_json::json!(server::sha(&f));
         d["page_count"] = serde_json::json!(1 + i % 3 * 6);
@@ -142,10 +146,15 @@ fn a_day_with_the_app() {
     s.narrow("03-code");
     s.tap("Sign in");
     s.tap("Continue");
-    s.wait("Electricity bill 2026");
+    s.wait("10 Documents");
     s.until("sync done", |s| {
         s.engine.store().unwrap().counts().unwrap().files == 10 && !s.engine.progress().running
     });
+    s.wait("5 Inbox");
+    s.pump(300);
+    s.shot("04a-home");
+    s.narrow("04a-home");
+    s.tap("Documents");
     s.wait("10 documents");
     assert_eq!(ui().get_password(), "", "the password is not kept");
     s.pump(300);
@@ -164,42 +173,104 @@ fn a_day_with_the_app() {
     s.tap("Clear search");
     s.wait("10 documents");
     s.tap("Filter");
+    s.wait("Filter documents");
+    s.pump(300);
     s.tap("Tags");
     s.wait("Inbox");
     s.tap("Inbox");
     s.shot("06-pick-tags");
     s.tap("Apply");
-    s.wait("Show 5 documents");
+    s.wait("5 documents");
+    s.tap("Last 7 days");
+    s.wait("0 documents");
+    s.tap("Last 7 days");
+    s.wait("5 documents");
+    s.write("From", "2026-11-2");
+    s.wait("5 documents");
+    s.write("From", "2026-11-25");
+    s.wait("2 documents");
     s.shot("07-filter");
     s.narrow("07-filter");
-    s.tap("Show 5 documents");
-    s.wait("5 documents");
-    s.tap("Filter");
     s.tap("Clear all filters");
-    s.wait("Show 10 documents");
-    s.tap("Back");
+    s.wait("10 documents");
+    assert_eq!(ui().get_filter_from(), "");
+    s.tap("Remember filters");
+    s.tap("Tags");
+    s.tap("Tax");
+    s.tap("Apply");
+    s.tap("Done");
+    s.until("kept for the next start", |s| {
+        s.engine
+            .store()
+            .unwrap()
+            .get("filter")
+            .is_some_and(|f| f.contains("[2]"))
+    });
+    s.tap("Filter");
+    s.pump(300);
+    s.tap("Remember filters");
+    s.tap("Clear all filters");
+    s.tap("Done");
+    s.tap("Sort");
+    s.pump(300);
+    s.shot("07a-sort");
+    s.tap("Sort by Title");
+    s.until("sorted", |s| {
+        s.labels()
+            .iter()
+            .find(|l| titles.contains(&l.as_str()))
+            .is_some_and(|l| l == "Contract internet")
+    });
+    s.tap("Sort");
+    s.tap("Sort by Date");
 
-    // ---- saved views, and the inbox ----
+    // ---- saved views ----
+    s.tap("View");
+    s.pump(300);
+    s.shot("07b-views");
     s.tap("View Bicycle");
     s.wait("1 document");
-    s.shot("07b-view");
-    s.tap("View Bicycle");
-    s.wait("10 documents");
+    s.tap("View");
     s.tap("View Amount over 100");
     s.wait("only the web interface");
+    s.wait("1 document");
+    s.tap("View");
+    s.tap("View all documents");
     s.wait("10 documents");
-    s.tap("View Inbox");
-    s.wait("5 documents");
+    s.tap("Home");
+    s.tap("Open view Bicycle");
+    s.wait("1 document");
+    assert_eq!(ui().get_page(), Page::Documents);
+
+    // ---- labels ----
+    s.tap("Labels");
+    s.wait("Tax");
+    s.shot("07c-labels");
+    s.narrow("07c-labels");
+    s.tap("Tax");
+    s.wait("10 documents");
+    s.tap("View");
+    s.tap("View all documents");
+
+    // ---- the inbox, worked through ----
+    s.tap("Inbox");
+    s.wait("Done with Electricity bill 2026");
+    s.pump(200);
+    s.shot("07d-inbox");
+    s.narrow("07d-inbox");
     s.tap("Electricity bill 2026");
-    s.tap("Details");
-    s.shot("07c-inbox");
-    s.tap("Done, remove from inbox");
-    s.until("no longer in the inbox", |s| {
-        !s.has("Done, remove from inbox")
+    s.until("page 1 drawn", |s| {
+        s.has("Page 1") && !s.has("Page 1, loading")
     });
-    s.tap("Back");
-    s.wait("4 documents");
-    s.tap("View Inbox");
+    s.shot("07e-inbox-document");
+    s.tap("Done, remove from inbox");
+    s.until("back in the inbox", |s| {
+        s.ctl.app.global::<Ui>().get_page() == Page::Inbox
+    });
+    s.until("one less", |s| {
+        s.ctl.app.global::<Ui>().get_inbox_count() == 4
+    });
+    s.tap("Documents");
     s.wait("10 documents");
 
     // ---- reading ----
@@ -211,6 +282,11 @@ fn a_day_with_the_app() {
     let before = ui().get_view_pages();
     use slint::Model;
     assert_eq!(before.row_count(), 7);
+    s.wait("Page 1 of 7");
+    s.tap("Next page");
+    s.wait("Page 2 of 7");
+    s.tap("Previous page");
+    s.wait("Page 1 of 7");
     s.drag((200.0, 700.0), (200.0, 200.0));
     s.until("a later page drawn", |s| {
         s.ctl
@@ -248,7 +324,7 @@ fn a_day_with_the_app() {
     let (f, name, share) = s.phone.handed_over.lock().unwrap().clone().unwrap();
     assert!(share && f.starts_with(dir.join("share")) && name == "2.pdf");
 
-    s.tap("Text");
+    s.tap("Content");
     s.wait("content of Rental agreement");
 
     // ---- editing without a connection ----
@@ -256,7 +332,7 @@ fn a_day_with_the_app() {
     s.wait("Title: Rental agreement");
     s.shot("10-details");
     s.narrow("10-details");
-    s.scroll_tap("Edit");
+    s.tap("Edit");
     s.write("Title", "Rental agreement, flat 4");
     s.write("Date", "yesterday");
     s.tap("Save");
@@ -286,12 +362,19 @@ fn a_day_with_the_app() {
     );
 
     // ---- scanning without a connection ----
-    s.tap("Scan");
+    s.tap("Add");
+    s.pump(300);
+    s.shot("12a-add");
+    s.tap("Scan document");
+    s.until("scan page", |s| {
+        s.ctl.app.global::<Ui>().get_page() == Page::Scan
+    });
+    s.pump(300);
     s.shot("13-scan-empty");
     *s.phone.photo.lock().unwrap() = Some(photo());
-    s.tap("Take photo");
+    s.tap("Scan document");
     s.wait("Save 1 page");
-    s.tap("Photograph next page");
+    s.tap("Next page");
     s.wait("Page 2");
     s.until("previews", |s| {
         s.ctl
@@ -340,8 +423,12 @@ fn a_day_with_the_app() {
     s.shot("16-result");
     s.narrow("16-result");
     s.tap("Done");
-    s.write("Title", "Doctor's letter");
-    s.scroll_tap("Save 2 pages");
+    s.write("Document title", "Doctor's letter");
+    s.write("Date", "soon");
+    s.tap("Save 2 pages");
+    s.wait("The date must look like");
+    s.write("Date", "2026-12-01");
+    s.tap("Save 2 pages");
     s.wait("Doctor's letter: Waiting");
     s.shot("17-uploads-waiting");
     s.narrow("17-uploads-waiting");
@@ -375,6 +462,7 @@ fn a_day_with_the_app() {
     });
 
     // ---- settings, dark ----
+    s.ctl.back();
     s.tap("Settings");
     s.wait("eva on");
     s.shot("19-settings");
@@ -382,6 +470,10 @@ fn a_day_with_the_app() {
     s.scroll_tap("Dark");
     s.pump(100);
     s.shot("20-settings-dark");
+    s.ctl.back();
+    s.tap("Home");
+    s.pump(200);
+    s.shot("21a-home-dark");
     s.tap("Documents");
     s.pump(200);
     s.shot("21-documents-dark");
@@ -414,9 +506,16 @@ fn a_day_with_the_app() {
     s.wait("Sign out?");
     assert!(!s.has("lost for good"), "everything is on the server");
     s.tap("Cancel");
-    s.tap("Scan");
-    s.tap("Take photo");
+    s.ctl.back();
+    s.tap("Add");
+    s.tap("Scan document");
+    s.until("scan page", |s| {
+        s.ctl.app.global::<Ui>().get_page() == Page::Scan
+    });
+    s.pump(300);
+    s.tap("Scan document");
     s.wait("Save 1 page");
+    s.ctl.back();
     s.tap("Settings");
     s.scroll_tap("Sign out and erase this phone's copy");
     s.wait("lost for good: 1 scanned page.");
@@ -432,10 +531,11 @@ fn a_day_with_the_app() {
     s.wait("not right");
     s.write("Passphrase", "correct horse");
     s.tap("Restore");
-    s.wait("12 documents");
+    s.wait("12 Documents");
     s.wait("not connected to a server");
     s.pump(200);
     s.shot("24-restored");
+    s.tap("Documents");
     s.tap("Electricity bill 2026");
     s.until("page 1 drawn", |s| {
         s.has("Page 1") && !s.has("Page 1, loading")
@@ -445,6 +545,7 @@ fn a_day_with_the_app() {
     // ---- signing in again; the server has lost everything ----
     srv.state().down = false;
     srv.state().docs.clear();
+    s.tap("Home");
     s.tap("Sign in");
     s.write("Password", "right");
     s.write("User name", "eva");
@@ -454,18 +555,18 @@ fn a_day_with_the_app() {
     s.tap("Sign in");
     s.tap("Continue");
     s.wait("Follow server");
-    s.wait("12 documents");
+    s.wait("12 Documents");
     s.shot("25-held");
     s.narrow("25-held");
     s.tap("Follow server");
     s.tap("Remove them");
-    s.wait("0 documents");
-    s.wait("No documents yet");
+    s.wait("0 Documents");
+    s.wait("Start with a scan");
 
     // ---- back leaves the app only from the first screen ----
     s.tap("Settings");
     s.ctl.back();
-    assert_eq!(ui().get_page(), Page::Documents);
+    assert_eq!(ui().get_page(), Page::Home);
     s.ctl.back();
     assert_eq!(*s.phone.left.lock().unwrap(), 1);
     let _ = std::fs::remove_dir_all(&base);

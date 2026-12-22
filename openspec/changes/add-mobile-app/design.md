@@ -26,6 +26,12 @@ to the phone's WebView version. Kotlin + Rust via UniFFI is the best-integrated 
 egui has no usable Android text input. Slint renders natively, supports pinch, insets and IME, and runs headless in tests.
 Licence: Slint's royalty-free licence allows this use and asks for the "Made with Slint" badge, shown under Settings → About.
 
+### Look and navigation
+Material 3: tonal surfaces, outlined fields, pill buttons, sheets from below, derived from whitepaper's own teal. The structure
+(Home, Documents, Labels and Inbox as tabs, large previews on cards, a chip row for view, filters and order, a filter sheet with
+Clear and Done, one page for a scan and its details) follows what PaperNext, another client for paperless-ngx, has made
+familiar. Its name, colours, icons and texts are not used.
+
 ### A thin Java layer, no Gradle
 Android starts components by Java class name, so four small framework-only classes are unavoidable: `MainActivity` (extends
 `NativeActivity`: activity results, share intents, connectivity), `SyncJob` (`JobService`), `Files` (`ContentProvider` for camera

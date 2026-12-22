@@ -167,26 +167,26 @@ pub fn sql(view: &Value, binds: &mut Binds) -> Option<String> {
 pub fn order(view: &Value) -> &'static str {
     let up = !view["sort_reverse"].as_bool().unwrap_or(false);
     match (view["sort_field"].as_str().unwrap_or(""), up) {
-        ("created", true) => "d.created, d.id",
-        ("added", true) => "d.added, d.id",
+        ("created", true) => "d.created, d.id DESC",
+        ("added", true) => "d.added, d.id DESC",
         ("added", false) => "d.added DESC, d.id DESC",
-        ("modified", true) => "d.modified, d.id",
+        ("modified", true) => "d.modified, d.id DESC",
         ("modified", false) => "d.modified DESC, d.id DESC",
-        ("title", true) => "d.title COLLATE NOCASE, d.id",
-        ("title", false) => "d.title COLLATE NOCASE DESC, d.id",
-        ("archive_serial_number", true) => "d.asn, d.id",
+        ("title", true) => "d.title COLLATE NOCASE, d.id DESC",
+        ("title", false) => "d.title COLLATE NOCASE DESC, d.id DESC",
+        ("archive_serial_number", true) => "d.asn, d.id DESC",
         ("archive_serial_number", false) => "d.asn DESC, d.id DESC",
         ("correspondent__name", true) => {
-            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE NOCASE, d.id"
+            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE NOCASE, d.id DESC"
         }
         ("correspondent__name", false) => {
-            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE NOCASE DESC, d.id"
+            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE NOCASE DESC, d.id DESC"
         }
         ("document_type__name", true) => {
-            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE NOCASE, d.id"
+            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE NOCASE, d.id DESC"
         }
         ("document_type__name", false) => {
-            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE NOCASE DESC, d.id"
+            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE NOCASE DESC, d.id DESC"
         }
         _ => "d.created DESC, d.id DESC",
     }

@@ -1,7 +1,7 @@
 //! What the screens do. Lives on the screen's thread; everything slow runs on others.
 use crate::{
-    App, Corner, Page, Pair, Palette, PickItem, ScanPage, Tag, Theme, ThemeChoice, Typing, Ui,
-    UploadRow, UploadState, ViewChip,
+    App, Corner, Page, Pair, Palette, PickItem, ScanPage, Sheet, Tag, Theme, ThemeChoice, Typing,
+    Ui, UploadRow, UploadState, ViewChip,
     docs::{DocModel, to_buffer},
     phone::{Event, Incoming, Phone},
     viewer::Pages,
@@ -29,7 +29,7 @@ use whitepaper_mobile_core::{
     Engine, Store,
     api::{self, NetError},
     backup, render, scan,
-    store::{DocDetail, Entity, Filter, Order},
+    store::{About, DocDetail, Entity, Filter, Order, SavedView},
     sync::{Outcome, Progress},
     tls, util,
 };
@@ -63,17 +63,13 @@ pub fn event(e: Event) {
 }
 
 /// The page to return to when the window is made anew in the same process.
-static TAB: Mutex<Page> = Mutex::new(Page::Documents);
+static TAB: Mutex<Page> = Mutex::new(Page::Home);
 
 /// The window is gone. What happens until there is another one is kept for it.
 pub fn closed() {
     let c = CTL.take();
     if let Some(c) = &c {
-        let p = c.ui().get_page();
-        let tab = [Page::Scan, Page::Uploads, Page::Settings]
-            .into_iter()
-            .find(|t| *t == p);
-        *TAB.lock().unwrap_or_else(|e| e.into_inner()) = tab.unwrap_or(Page::Documents);
+        *TAB.lock().unwrap_or_else(|e| e.into_inner()) = c.tab.get();
     }
     EARLY
         .lock()
@@ -146,6 +142,9 @@ enum PickFor {
     EditCorrespondent,
     EditType,
     ScanTags,
+    ScanCorrespondent,
+    ScanType,
+    FilterStorage,
 }
 struct Pick {
     what: PickFor,
@@ -177,6 +176,9 @@ pub struct Ctl {
     db: Worker,
     pictures: Worker,
     pub docs: Rc<DocModel>,
+    pub inbox: Rc<DocModel>,
+    /// The main page to go back to.
+    tab: Cell<Page>,
     pub pages: Pages,
     filter: RefCell<Filter>,
     dialog: RefCell<Option<DialogAnswer>>,
@@ -184,7 +186,7 @@ pub struct Ctl {
     shown: Cell<Shown>,
     detail: RefCell<Option<DocDetail>>,
     edit: RefCell<(Edit, Edit)>,
-    scan_tags: RefCell<Vec<i64>>,
+    scan_about: RefCell<About>,
     scan_models: (Rc<VecModel<ScanPage>>, RefCell<HashMap<i64, scan::Page>>),
     corner: RefCell<Option<scan::Page>>,
     /// Counts previews asked for; only the last answer is shown.
@@ -284,6 +286,26 @@ fn stray(before: &str, now: &str, left: &str) -> bool {
     })
 }
 
+const QUICK: [&str; 6] = [
+    "Last 7 days",
+    "Last 30 days",
+    "This month",
+    "Last month",
+    "This year",
+    "Last year",
+];
+
+fn pick_item(e: &Entity, selected: bool) -> PickItem {
+    PickItem {
+        id: e.id as i32,
+        name: e.name.as_str().into(),
+        count: e.count as i32,
+        color: hex_color(&e.color).unwrap_or_default(),
+        has_color: !e.color.is_empty(),
+        selected,
+    }
+}
+
 fn default_scan_title() -> String {
     format!("Scan {}", util::local_time(&util::now()).replace(':', "."))
 }
@@ -320,7 +342,9 @@ impl Ctl {
             phone,
             db: Worker::new("library"),
             pictures: Worker::new("pictures"),
-            docs: Rc::new(DocModel::new()),
+            docs: Rc::new(DocModel::new(false)),
+            inbox: Rc::new(DocModel::new(true)),
+            tab: Cell::new(Page::Home),
             pages: Pages::new(),
             filter: Default::default(),
             dialog: Default::default(),
@@ -328,7 +352,7 @@ impl Ctl {
             shown: Cell::new(Shown::Nothing),
             detail: Default::default(),
             edit: Default::default(),
-            scan_tags: Default::default(),
+            scan_about: Default::default(),
             scan_models: Default::default(),
             corner: Default::default(),
             corner_job: Default::default(),
@@ -350,6 +374,7 @@ impl Ctl {
             .on_stray(|a, b, l| stray(&a, &b, &l));
         let ui = c.ui();
         ui.set_docs(ModelRc::from(c.docs.clone()));
+        ui.set_inbox_docs(ModelRc::from(c.inbox.clone()));
         ui.set_scan_pages(ModelRc::from(c.scan_models.0.clone()));
         ui.set_version(
             option_env!("APP_VERSION")
@@ -360,12 +385,15 @@ impl Ctl {
 
         let s = c.engine.store()?;
         c.load_settings(&s);
+        if s.flag("filter_remember", false)
+            && let Some(f) = s.get("filter").and_then(|f| serde_json::from_str(&f).ok())
+        {
+            c.filter.replace(f);
+        }
         let known = s.get("token").is_some() || s.counts()?.docs > 0 || s.get("root").is_some();
-        ui.set_page(if known {
-            Page::Documents
-        } else {
-            Page::Connect
-        });
+        let tab = *TAB.lock().unwrap_or_else(|e| e.into_inner());
+        c.tab.set(tab);
+        ui.set_page(if known { tab } else { Page::Connect });
         ui.set_has_library(known);
         // the database in the first frame, not a moment later
         c.refresh_now()?;
@@ -421,37 +449,96 @@ impl Ctl {
             );
         });
         on!(on_open_doc, |c, id| c.open_doc(id as i64));
-        on!(on_open_filter, |c| c.go(Page::Filter));
         on!(on_sync, |c| c.sync(true));
         on!(on_banner_clicked, |c| c.banner_action(true));
         on!(on_banner_second_clicked, |c| c.banner_action(false));
         on!(on_set_filter_inbox, |c, v| c.change_filter(|f| f.inbox = v));
         on!(on_set_filter_on_phone, |c, v| c
             .change_filter(|f| f.on_phone = v));
-        on!(on_toggle_view, |c, id| {
-            let id = id as i64;
-            let usable = c
-                .ui()
-                .get_views()
-                .iter()
-                .any(|v| v.id as i64 == id && v.usable);
-            if usable {
-                c.change_filter(|f| f.view = (f.view != Some(id)).then_some(id));
-            } else {
-                c.toast("This view has a condition that only the web interface can apply.");
+        on!(on_toggle_view, |c, id| c.choose_view(id as i64));
+        on!(on_view_open, |c, id| {
+            if c.choose_view(id as i64) {
+                c.go(Page::Documents);
             }
         });
-        on!(on_reviewed, |c| c.reviewed());
+        on!(on_type_open, |c, id| c
+            .show_only(|f| f.document_type = Some(id as i64)));
+        on!(on_labels_show, |c, tab| {
+            c.ui().set_labels_tab(tab);
+            c.show_labels();
+        });
+        on!(on_label_open, |c, id| {
+            let (tab, id) = (c.ui().get_labels_tab(), id as i64);
+            c.show_only(|f| match tab {
+                0 => f.tags = vec![id],
+                1 => f.correspondent = Some(id),
+                _ => f.document_type = Some(id),
+            })
+        });
+        on!(on_search, |c| {
+            c.go(Page::Documents);
+            let ui = c.ui();
+            ui.set_search_count(ui.get_search_count() + 1);
+        });
+        on!(on_reviewed_doc, |c, id| c.reviewed(id as i64));
+        on!(on_quick_dates, |c, name| {
+            // a second tap takes it back
+            let f = c.filter.borrow().clone();
+            let new = util::span(&name, &util::today()).filter(|(a, b)| (a, b) != (&f.from, &f.to));
+            c.change_filter(|f| (f.from, f.to) = new.unwrap_or_default());
+            c.show_dates();
+        });
+        on!(on_dates_edited, |c| {
+            // half a date is not a condition yet
+            let day = |s: SharedString| {
+                Some(s.trim().to_string())
+                    .filter(|d| util::valid_date(d))
+                    .unwrap_or_default()
+            };
+            let (from, to) = (day(c.ui().get_filter_from()), day(c.ui().get_filter_to()));
+            c.change_filter(|f| (f.from, f.to) = (from, to));
+        });
+        on!(on_set_remember, |c, v| {
+            c.ui().set_filter_remember(v);
+            c.setting("filter_remember", if v { "1" } else { "0" });
+            c.keep_filter();
+        });
+        on!(on_clear_edit, |c, what| {
+            {
+                let e = &mut c.edit.borrow_mut().1;
+                match what.as_str() {
+                    "tags" => e.tags.clear(),
+                    "correspondent" => e.correspondent = None,
+                    _ => e.document_type = None,
+                }
+            }
+            c.show_edit();
+        });
+        on!(on_clear_scan, |c, what| {
+            {
+                let a = &mut *c.scan_about.borrow_mut();
+                match what.as_str() {
+                    "tags" => a.tags.clear(),
+                    "correspondent" => a.correspondent = None,
+                    _ => a.document_type = None,
+                }
+            }
+            c.show_scan_about();
+        });
+        on!(on_reviewed, |c| if let Shown::Doc(id) = c.shown.get() {
+            c.reviewed(id)
+        });
         on!(on_set_order, |c, i| {
             c.change_filter(|f| {
                 f.order = [Order::Created, Order::Added, Order::Title][i.clamp(0, 2) as usize]
             })
         });
-        on!(on_clear_filter, |c, what| c.change_filter(|f| {
-            match what.as_str() {
+        on!(on_clear_filter, |c, what| {
+            c.change_filter(|f| match what.as_str() {
                 "tags" => f.tags.clear(),
                 "correspondent" => f.correspondent = None,
                 "type" => f.document_type = None,
+                "storage" => f.storage_path = None,
                 _ => {
                     *f = Filter {
                         text: f.text.clone(),
@@ -459,8 +546,9 @@ impl Ctl {
                         ..Default::default()
                     }
                 }
-            }
-        }));
+            });
+            c.show_dates();
+        });
         on!(on_pick, |c, what| c.open_pick(&what));
         on!(on_pick_query_changed, |c, _t| c.show_pick());
         on!(on_pick_toggle, |c, id| c.toggle_pick(id as i64));
@@ -656,10 +744,12 @@ impl Ctl {
     }
 
     fn go(self: &Rc<Self>, p: Page) {
-        self.ui().set_page(p);
-        if matches!(p, Page::Settings | Page::Backup | Page::Uploads) {
-            self.refresh();
+        if matches!(p, Page::Home | Page::Documents | Page::Labels | Page::Inbox) {
+            self.tab.set(p);
         }
+        self.ui().set_sheet(Sheet::None);
+        self.ui().set_page(p);
+        self.refresh();
     }
 
     pub fn back(self: &Rc<Self>) {
@@ -670,31 +760,25 @@ impl Ctl {
         if ui.get_pick_open() {
             return self.close_pick(false);
         }
+        if ui.get_sheet() != Sheet::None {
+            return ui.set_sheet(Sheet::None);
+        }
         match ui.get_page() {
-            Page::Documents => {
-                if !ui.get_query().is_empty() {
-                    ui.set_query("".into());
-                    self.change_filter(|f| f.text.clear());
-                } else {
-                    self.phone.leave();
-                }
+            Page::Home => self.phone.leave(),
+            Page::Documents if !ui.get_query().is_empty() => {
+                ui.set_query("".into());
+                self.change_filter(|f| f.text.clear());
             }
-            Page::Connect => {
-                if ui.get_has_library() {
-                    ui.set_page(Page::Documents)
-                } else {
-                    self.phone.leave()
-                }
-            }
+            Page::Documents | Page::Labels | Page::Inbox => self.go(Page::Home),
+            Page::Connect if !ui.get_has_library() => self.phone.leave(),
             Page::Document => {
                 self.pages.close();
-                let to = if ui.get_doc_is_upload() {
+                self.shown.set(Shown::Nothing);
+                self.go(if ui.get_doc_is_upload() {
                     Page::Uploads
                 } else {
-                    Page::Documents
-                };
-                self.shown.set(Shown::Nothing);
-                self.go(to);
+                    self.tab.get()
+                });
             }
             Page::Edit => {
                 if self.edit_differs() {
@@ -707,7 +791,7 @@ impl Ctl {
             }
             Page::Corners => ui.set_page(Page::Scan),
             Page::Backup | Page::About => self.go(Page::Settings),
-            _ => ui.set_page(Page::Documents),
+            _ => self.go(self.tab.get()),
         }
     }
 
@@ -820,21 +904,45 @@ impl Ctl {
                 }
             }
         }
+        let revs = v.inbox.iter().map(|d| (d.id, d.thumb.clone())).collect();
+        let rows = v.inbox.iter().map(|d| self.doc_row(d)).collect();
+        self.inbox.set(rows, revs, &v.root);
+        ui.set_inbox_count(v.inbox.len() as i32);
+        ui.set_total(v.counts.docs as i32);
+        self.show_labels();
+        let mut types: Vec<Entity> = self
+            .kind("document_types")
+            .into_iter()
+            .filter(|e| e.count > 0)
+            .collect();
+        types.sort_by_key(|e| std::cmp::Reverse(e.count));
+        ui.set_types(model(
+            types.iter().take(6).map(|e| pick_item(e, false)).collect(),
+        ));
         let rows = v.docs.iter().map(|d| self.doc_row(d)).collect::<Vec<_>>();
         ui.set_doc_count(rows.len() as i32);
         let revs = v.docs.iter().map(|d| (d.id, d.thumb.clone())).collect();
         self.docs.set(rows, revs, &v.root);
-        ui.set_views(model(
-            v.views
-                .iter()
-                .map(|(id, name, usable)| ViewChip {
-                    id: *id as i32,
-                    name: name.as_str().into(),
-                    active: v.filter.view == Some(*id),
-                    usable: *usable,
-                })
-                .collect(),
-        ));
+        let chips: Vec<ViewChip> = v
+            .views
+            .iter()
+            .map(|(w, count)| ViewChip {
+                id: w.id as i32,
+                name: w.name.as_str().into(),
+                active: v.filter.view == Some(w.id),
+                usable: count.is_some(),
+                count: count.unwrap_or(0) as i32,
+            })
+            .collect();
+        // the start page shows those marked for it in the web interface, or the first few
+        let marked = v.views.iter().any(|w| w.0.front);
+        let front = chips
+            .iter()
+            .zip(&v.views)
+            .filter(|(_, w)| w.0.front || !marked)
+            .map(|(c, _)| c.clone());
+        ui.set_front_views(model(front.take(6).collect()));
+        ui.set_views(model(chips));
         ui.set_library_empty(v.counts.docs == 0);
         self.show_filter();
 
@@ -928,24 +1036,17 @@ impl Ctl {
 
     fn doc_row(&self, d: &whitepaper_mobile_core::store::Doc) -> crate::DocRow {
         let names = self.names.borrow();
-        let mut line = vec![];
-        if let Some(e) = d
-            .correspondent
-            .and_then(|i| names.get(&("correspondents", i)))
-        {
-            line.push(e.name.clone());
-        }
-        line.push(d.created.clone());
-        if let Some(e) = d
-            .document_type
-            .and_then(|i| names.get(&("document_types", i)))
-        {
-            line.push(e.name.clone());
-        }
+        let name = |kind: &'static str, id: Option<i64>| -> SharedString {
+            id.and_then(|i| names.get(&(kind, i)))
+                .map(|e| e.name.as_str().into())
+                .unwrap_or_default()
+        };
         crate::DocRow {
             id: d.id as i32,
             title: d.title.as_str().into(),
-            line: line.join(" · ").into(),
+            who: name("correspondents", d.correspondent),
+            date: d.created.as_str().into(),
+            kind: name("document_types", d.document_type),
             snippet: d.snippet.as_str().into(),
             tags: model(
                 d.tags
@@ -987,26 +1088,128 @@ impl Ctl {
     fn change_filter(self: &Rc<Self>, f: impl FnOnce(&mut Filter)) {
         f(&mut self.filter.borrow_mut());
         self.show_filter();
+        self.keep_filter();
         self.refresh();
+    }
+
+    /// For the next start, if the user wants that. The search words are not kept.
+    fn keep_filter(&self) {
+        if !self.ui().get_filter_remember() {
+            return;
+        }
+        let f = Filter {
+            text: String::new(),
+            ..self.filter.borrow().clone()
+        };
+        if let Ok(f) = serde_json::to_string(&f) {
+            let _ = self.engine.store().and_then(|s| s.set("filter", &f));
+        }
+    }
+
+    /// Forget all other conditions, set this one and show the documents.
+    fn show_only(self: &Rc<Self>, set: impl FnOnce(&mut Filter)) {
+        self.ui().set_query("".into());
+        self.change_filter(|f| {
+            *f = Filter {
+                order: f.order,
+                ..Default::default()
+            };
+            set(f);
+        });
+        self.show_dates();
+        self.go(Page::Documents);
+    }
+
+    /// Show a saved view, or all documents for 0. False if only the server can.
+    fn choose_view(self: &Rc<Self>, id: i64) -> bool {
+        let usable = id == 0
+            || self
+                .ui()
+                .get_views()
+                .iter()
+                .any(|v| v.id as i64 == id && v.usable);
+        if !usable {
+            self.toast("This view has a condition that only the web interface can apply.");
+            return false;
+        }
+        self.show_only(|f| f.view = (id != 0).then_some(id));
+        true
     }
 
     fn show_filter(&self) {
         let (ui, f) = (self.ui(), self.filter.borrow());
-        ui.set_filters(f.active() as i32);
+        // the view has its own chip
+        ui.set_filters((f.active() - f.view.is_some() as usize) as i32);
+        let view = f
+            .view
+            .and_then(|id| ui.get_views().iter().find(|v| v.id as i64 == id));
+        ui.set_view_name(match (view, f.view) {
+            (Some(v), _) => v.name,
+            (None, Some(_)) => "View".into(),
+            _ => "All documents".into(),
+        });
+        ui.set_order_name(["Date", "Added", "Title"][f.order as usize].into());
         ui.set_filter_tags(self.tag_names(&f.tags, "Any"));
         ui.set_filter_correspondent(self.name("correspondents", f.correspondent, "Any").into());
         ui.set_filter_type(self.name("document_types", f.document_type, "Any").into());
+        ui.set_filter_storage(self.name("storage_paths", f.storage_path, "Any").into());
         ui.set_filter_inbox(f.inbox);
         ui.set_filter_on_phone(f.on_phone);
         ui.set_filter_order(f.order as i32);
+        let today = util::today();
+        let quick = QUICK.iter().find(|q| {
+            util::span(q, &today).is_some_and(|(a, b)| (a, b) == (f.from.clone(), f.to.clone()))
+        });
+        ui.set_filter_quick(quick.copied().unwrap_or("").into());
     }
 
-    // ---- choosing tags and names ----
+    /// Write the filter's dates into their fields; not while they are being typed.
+    fn show_dates(&self) {
+        let f = self.filter.borrow();
+        self.ui().set_filter_from(f.from.as_str().into());
+        self.ui().set_filter_to(f.to.as_str().into());
+    }
+
+    /// All of a kind, by name.
+    fn kind(&self, kind: &str) -> Vec<Entity> {
+        let mut l: Vec<Entity> = self
+            .names
+            .borrow()
+            .iter()
+            .filter(|(k, _)| k.0 == kind)
+            .map(|(_, e)| e.clone())
+            .collect();
+        l.sort_by_key(|e| e.name.to_lowercase());
+        l
+    }
+
+    fn show_labels(&self) {
+        let ui = self.ui();
+        let kind =
+            ["tags", "correspondents", "document_types"][ui.get_labels_tab().clamp(0, 2) as usize];
+        ui.set_labels(model(
+            self.kind(kind)
+                .iter()
+                .map(|e| pick_item(e, false))
+                .collect(),
+        ));
+    }
+
+    fn show_scan_about(&self) {
+        let (ui, a) = (self.ui(), self.scan_about.borrow());
+        ui.set_scan_tags(self.tag_names(&a.tags, "None"));
+        ui.set_scan_correspondent(self.name("correspondents", a.correspondent, "None").into());
+        ui.set_scan_type(self.name("document_types", a.document_type, "None").into());
+    }
 
     fn open_pick(self: &Rc<Self>, what: &str) {
         let one = |o: Option<i64>| o.into_iter().collect::<Vec<_>>();
         let (what, title, kind, chosen) = {
-            let (f, e) = (self.filter.borrow(), self.edit.borrow());
+            let (f, e, a) = (
+                self.filter.borrow(),
+                self.edit.borrow(),
+                self.scan_about.borrow(),
+            );
             match what {
                 "filter-tags" => (PickFor::FilterTags, "Tags", "tags", f.tags.clone()),
                 "filter-correspondent" => (
@@ -1034,12 +1237,25 @@ impl Ctl {
                     "document_types",
                     one(e.1.document_type),
                 ),
-                _ => (
-                    PickFor::ScanTags,
-                    "Tags",
-                    "tags",
-                    self.scan_tags.borrow().clone(),
+                "filter-storage" => (
+                    PickFor::FilterStorage,
+                    "Storage path",
+                    "storage_paths",
+                    one(f.storage_path),
                 ),
+                "scan-correspondent" => (
+                    PickFor::ScanCorrespondent,
+                    "Correspondent",
+                    "correspondents",
+                    one(a.correspondent),
+                ),
+                "scan-type" => (
+                    PickFor::ScanType,
+                    "Document type",
+                    "document_types",
+                    one(a.document_type),
+                ),
+                _ => (PickFor::ScanTags, "Tags", "tags", a.tags.clone()),
             }
         };
         let ui = self.ui();
@@ -1078,13 +1294,11 @@ impl Ctl {
                 .all
                 .iter()
                 .filter(|e| e.name.to_lowercase().contains(q.trim()))
-                .map(|e| PickItem {
-                    id: e.id as i32,
-                    name: e.name.as_str().into(),
-                    count: e.count as i32,
-                    color: hex_color(&e.color).unwrap_or_default(),
-                    has_color: !e.color.is_empty(),
-                    selected: p.chosen.contains(&e.id) || (e.id == 0 && p.chosen.is_empty()),
+                .map(|e| {
+                    pick_item(
+                        e,
+                        p.chosen.contains(&e.id) || (e.id == 0 && p.chosen.is_empty()),
+                    )
                 })
                 .collect();
             ui.set_pick_items(model(items));
@@ -1122,11 +1336,13 @@ impl Ctl {
             PickFor::EditTags => self.edit.borrow_mut().1.tags = p.chosen,
             PickFor::EditCorrespondent => self.edit.borrow_mut().1.correspondent = one,
             PickFor::EditType => self.edit.borrow_mut().1.document_type = one,
-            PickFor::ScanTags => *self.scan_tags.borrow_mut() = p.chosen,
+            PickFor::ScanTags => self.scan_about.borrow_mut().tags = p.chosen,
+            PickFor::ScanCorrespondent => self.scan_about.borrow_mut().correspondent = one,
+            PickFor::ScanType => self.scan_about.borrow_mut().document_type = one,
+            PickFor::FilterStorage => self.change_filter(|f| f.storage_path = one),
         }
         self.show_edit();
-        self.ui()
-            .set_scan_tags(self.tag_names(&self.scan_tags.borrow(), "None"));
+        self.show_scan_about();
     }
 
     // ---- one document ----
@@ -1197,7 +1413,7 @@ impl Ctl {
                             c.toast("This document is no longer on the server.");
                             c.pages.close();
                             c.shown.set(Shown::Nothing);
-                            c.ui().set_page(Page::Documents);
+                            c.go(c.tab.get());
                         }
                     }
                     Err(e) => c.toast(&format!("{e:#}")),
@@ -1338,23 +1554,28 @@ impl Ctl {
         );
     }
 
-    /// Take the inbox tags off the open document.
-    fn reviewed(self: &Rc<Self>) {
-        let tags: Option<(i64, Vec<i64>)> = self.detail.borrow().as_ref().map(|d| {
-            let names = self.names.borrow();
-            let inbox = |t: &i64| names.get(&("tags", *t)).is_some_and(|e| e.inbox);
-            let rest = d.doc.tags.iter().copied().filter(|t| !inbox(t)).collect();
-            (d.doc.id, rest)
-        });
-        if let Some((id, rest)) = tags {
-            self.with_store(
-                move |s| s.edit_tags(id, &rest),
-                |c, r| {
-                    c.after_edit(r);
-                    c.toast("Removed from the inbox.");
-                },
-            );
-        }
+    /// Take the inbox tags off a document.
+    fn reviewed(self: &Rc<Self>, id: i64) {
+        let inbox: Vec<i64> = self
+            .kind("tags")
+            .iter()
+            .filter(|e| e.inbox)
+            .map(|e| e.id)
+            .collect();
+        self.with_store(
+            move |s| {
+                let tags = s.detail(id)?.context("This document is gone.")?.doc.tags;
+                let rest: Vec<i64> = tags.into_iter().filter(|t| !inbox.contains(t)).collect();
+                s.edit_tags(id, &rest)
+            },
+            |c, r| {
+                c.after_edit(r);
+                // the open one is finished: on to the next
+                if c.ui().get_page() == Page::Document && c.tab.get() == Page::Inbox {
+                    c.back();
+                }
+            },
+        );
     }
 
     fn delete_doc(self: &Rc<Self>) {
@@ -1369,7 +1590,7 @@ impl Ctl {
             move |c| {
                 c.pages.close();
                 c.shown.set(Shown::Nothing);
-                c.ui().set_page(Page::Documents);
+                c.go(c.tab.get());
                 c.with_store(move |s| s.delete_doc(id), |c, r| c.after_edit(r));
             },
         );
@@ -1583,29 +1804,33 @@ impl Ctl {
                 }
                 *known.borrow_mut() = pages.into_iter().map(|p| (p.id, p)).collect();
                 rows.set_vec(new);
-                c.ui()
-                    .set_scan_tags(c.tag_names(&c.scan_tags.borrow(), "None"));
+                c.show_scan_about();
             },
         );
     }
 
     fn save_scan(self: &Rc<Self>) {
         let ui = self.ui();
+        let day = ui.get_scan_date().trim().to_string();
+        if !day.is_empty() && !util::valid_date(&day) {
+            return self.toast("The date must look like 2026-12-31, or stay empty.");
+        }
         ui.set_scan_busy(true);
-        let (e, title, tags) = (
-            self.engine.clone(),
-            ui.get_scan_title().to_string(),
-            self.scan_tags.borrow().clone(),
-        );
+        let about = About {
+            created: Some(day).filter(|d| !d.is_empty()),
+            ..self.scan_about.borrow().clone()
+        };
+        let (e, title) = (self.engine.clone(), ui.get_scan_title().to_string());
         self.pictures.run(
-            move || e.store().and_then(|mut s| s.save_scan(&title, &tags)),
+            move || e.store().and_then(|mut s| s.save_scan(&title, &about)),
             |c, r| {
                 let ui = c.ui();
                 ui.set_scan_busy(false);
                 match r {
                     Ok(_) => {
                         ui.set_scan_title(default_scan_title().into());
-                        c.scan_tags.borrow_mut().clear();
+                        c.scan_about.take();
+                        ui.set_scan_date("".into());
                         ui.set_page(Page::Uploads);
                         if c.phone.network().is_none() {
                             c.toast("Saved. It is uploaded as soon as there is a connection.");
@@ -1990,7 +2215,7 @@ impl Ctl {
                 ui.set_code("".into());
                 ui.set_code_needed(false);
                 ui.set_has_library(true);
-                ui.set_page(Page::Documents);
+                self.go(Page::Home);
                 self.refresh();
                 self.reschedule();
                 self.sync(true);
@@ -2061,6 +2286,7 @@ impl Ctl {
                     return c.toast(&format!("{e:#}"));
                 }
                 c.docs.forget_thumbs();
+                c.inbox.forget_thumbs();
                 c.filter.take();
                 c.ui().set_query("".into());
                 c.ui().set_has_library(false);
@@ -2092,6 +2318,7 @@ impl Ctl {
 
     fn load_settings(&self, s: &Store) {
         let ui = self.ui();
+        ui.set_filter_remember(s.flag("filter_remember", false));
         ui.set_keep_all(s.get("keep").as_deref() != Some("opened"));
         ui.set_metered(s.flag("metered_files", false));
         ui.set_theme(match s.get("theme").as_deref() {
@@ -2252,9 +2479,10 @@ impl Ctl {
                 match r {
                     Ok(s) => {
                         c.docs.forget_thumbs();
+                        c.inbox.forget_thumbs();
                         c.shown.set(Shown::Nothing);
                         ui.set_has_library(true);
-                        ui.set_page(Page::Documents);
+                        c.go(Page::Home);
                         c.refresh();
                         c.toast(&format!("{} documents restored.", s.documents));
                     }
@@ -2364,7 +2592,9 @@ fn upload_row(u: &whitepaper_mobile_core::store::Upload) -> UploadRow {
 /// Everything the main screens show, read in one go off the screen's thread.
 struct Snapshot {
     filter: Filter,
-    views: Vec<(i64, String, bool)>,
+    /// With the number of documents, if the phone can tell.
+    views: Vec<(SavedView, Option<i64>)>,
+    inbox: Vec<whitepaper_mobile_core::store::Doc>,
     root: PathBuf,
     docs: Vec<whitepaper_mobile_core::store::Doc>,
     entities: Vec<(&'static str, Vec<Entity>)>,
@@ -2385,7 +2615,7 @@ struct Snapshot {
 impl Snapshot {
     fn read(s: &mut Store, f: &Filter) -> Result<Snapshot> {
         let mut entities = vec![];
-        for k in ["tags", "correspondents", "document_types"] {
+        for k in ["tags", "correspondents", "document_types", "storage_paths"] {
             entities.push((k, s.entities(k)?));
         }
         let sum: Option<backup::Summary> = s
@@ -2411,7 +2641,26 @@ impl Snapshot {
         };
         Ok(Snapshot {
             filter: f.clone(),
-            views: s.views()?,
+            views: s
+                .views()?
+                .into_iter()
+                .map(|v| {
+                    let f = Filter {
+                        view: Some(v.id),
+                        ..Default::default()
+                    };
+                    let n = if v.usable { Some(s.count(&f)?) } else { None };
+                    Ok((v, n))
+                })
+                .collect::<Result<_>>()?,
+            inbox: s.list(
+                &Filter {
+                    inbox: true,
+                    ..Default::default()
+                },
+                1_000_000,
+                0,
+            )?,
             root: s.root(),
             docs: s.list(f, 1_000_000, 0)?,
             entities,
