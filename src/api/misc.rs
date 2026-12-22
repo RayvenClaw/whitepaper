@@ -61,10 +61,7 @@ pub async fn profile_patch(
                 .await?;
         }
     }
-    if let Some(pw) = b["password"]
-        .as_str()
-        .filter(|p| !p.is_empty() && !p.starts_with("***"))
-    {
+    if let Some(pw) = new_password(&b) {
         let name: String = crate::sql::scalar("SELECT username FROM users WHERE id = ?")
             .bind(u.id)
             .fetch_one(&st.pool)
@@ -397,9 +394,35 @@ pub async fn users_get(
     }
     Ok(Json(user_by_id(&st, id).await?))
 }
-/// Managing users must not be a way to become superuser: only a superuser may grant that status or
-/// touch an account that has it (its password included). Same rule as paperless-ngx.
-async fn guard_superusers(
+/// The permissions in a JSON list (`["view_document", …]`); anything else counts as none.
+fn perm_list(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default()
+}
+/// Refuses permissions in `wanted` that are new (not in `current`) and that `u` does not hold.
+fn guard_grant(u: &AuthUser, wanted: &Value, current: &Value) -> ApiResult<()> {
+    let had = perm_list(current);
+    let missing: Vec<&str> = perm_list(wanted)
+        .into_iter()
+        .filter(|p| !had.contains(p) && !u.can(p))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::Detail(
+        StatusCode::FORBIDDEN,
+        format!(
+            "You can only grant permissions you have yourself (missing: {})",
+            missing.join(", ")
+        ),
+    ))
+}
+/// Managing users must not be a way to gain anything: whoever is not a superuser cannot touch a
+/// superuser, cannot give an account more than they have themselves, and cannot set the password of
+/// an account that may do more than they may. `target` is `None` for a new account. What a client
+/// sends back unchanged is always fine.
+async fn guard_escalation(
     st: &AppState,
     u: &AuthUser,
     target: Option<i64>,
@@ -409,20 +432,51 @@ async fn guard_superusers(
         return Ok(());
     }
     let refuse = |msg: &str| Err(ApiError::Detail(StatusCode::FORBIDDEN, msg.into()));
-    if let Some(id) = target {
-        let is_super: Option<i64> =
-            crate::sql::scalar("SELECT is_superuser FROM users WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&st.pool)
-                .await?;
-        if is_super.is_some_and(|s| s != 0) {
-            return refuse("Superusers can only be modified by other superusers");
-        }
+    let cur = match target {
+        Some(id) => user_by_id(st, id).await?,
+        None => Value::Null,
+    };
+    if cur["is_superuser"] == true {
+        return refuse("Superusers can only be modified by other superusers");
     }
-    if b["is_superuser"].as_bool() == Some(true) {
+    if b["is_superuser"] == true {
         return refuse("Superuser status can only be granted by a superuser");
     }
+    if b["is_staff"] == true && cur["is_staff"] != true && !u.is_staff {
+        return refuse("Staff status can only be granted by staff");
+    }
+    guard_grant(u, &b["user_permissions"], &cur["user_permissions"])?;
+    // A group carries permissions and the documents shared with it, so its members decide who joins.
+    let in_groups = |v: &Value| -> Vec<i64> {
+        v.as_array()
+            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default()
+    };
+    let had = in_groups(&cur["groups"]);
+    if in_groups(&b["groups"])
+        .iter()
+        .any(|g| !had.contains(g) && !u.groups.contains(g))
+    {
+        return refuse("You can only add users to groups you belong to");
+    }
+    if target.is_some_and(|id| id != u.id) && new_password(b).is_some() {
+        let more = perm_list(&cur["user_permissions"])
+            .into_iter()
+            .chain(perm_list(&cur["inherited_permissions"]))
+            .any(|p| !u.can(p));
+        if more || (cur["is_staff"] == true && !u.is_staff) {
+            return refuse(
+                "You cannot set the password of a user who has permissions you do not have",
+            );
+        }
+    }
     Ok(())
+}
+/// The password a request sets, if any: clients send an empty or masked one to keep it.
+fn new_password(b: &Value) -> Option<&str> {
+    b["password"]
+        .as_str()
+        .filter(|p| !p.is_empty() && !p.starts_with("***"))
 }
 async fn apply_user(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
     for f in ["email", "first_name", "last_name"] {
@@ -453,10 +507,7 @@ async fn apply_user(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
                 ApiError::field("username", "A user with that username already exists.")
             })?;
     }
-    if let Some(pw) = b["password"]
-        .as_str()
-        .filter(|p| !p.is_empty() && !p.starts_with("***"))
-    {
+    if let Some(pw) = new_password(b) {
         {
             let name: String = crate::sql::scalar("SELECT username FROM users WHERE id = ?")
                 .bind(id)
@@ -503,7 +554,7 @@ pub async fn users_create(
     Json(b): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     u.require("add_user")?;
-    guard_superusers(&st, &u, None, &b).await?;
+    guard_escalation(&st, &u, None, &b).await?;
     let un = b["username"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -527,7 +578,7 @@ pub async fn users_patch(
 ) -> ApiResult<Json<Value>> {
     u.require("change_user")?;
     user_by_id(&st, id).await?;
-    guard_superusers(&st, &u, Some(id), &b).await?;
+    guard_escalation(&st, &u, Some(id), &b).await?;
     apply_user(&st, id, &b).await?;
     Ok(Json(user_by_id(&st, id).await?))
 }
@@ -537,7 +588,7 @@ pub async fn users_delete(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     u.require("delete_user")?;
-    guard_superusers(&st, &u, Some(id), &Value::Null).await?;
+    guard_escalation(&st, &u, Some(id), &Value::Null).await?;
     crate::sql::query("DELETE FROM users WHERE id = ?")
         .bind(id)
         .execute(&st.pool)
@@ -590,6 +641,7 @@ pub async fn groups_create(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::field("name", "This field is required."))?;
     let perms = b.get("permissions").cloned().unwrap_or(json!([]));
+    guard_grant(&u, &perms, &Value::Null)?;
     let id = crate::sql::query("INSERT INTO groups (name, permissions) VALUES (?,?)")
         .bind(name)
         .bind(perms.to_string())
@@ -609,6 +661,8 @@ pub async fn groups_patch(
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     u.require("change_group")?;
+    let Json(cur) = groups_get(State(st.clone()), u.clone(), Path(id)).await?;
+    guard_grant(&u, &b["permissions"], &cur["permissions"])?;
     if let Some(n) = b["name"].as_str() {
         crate::sql::query("UPDATE groups SET name = ? WHERE id = ?")
             .bind(n)

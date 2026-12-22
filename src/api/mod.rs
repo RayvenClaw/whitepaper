@@ -1581,4 +1581,136 @@ mod tests {
             );
         }
     }
+
+    /// Whoever manages users or groups cannot gain or hand out what they do not have.
+    #[tokio::test]
+    async fn user_managers_cannot_exceed_their_own_permissions() {
+        let (app, _st, _d) = app().await;
+        let admin = login(&app).await;
+        let post = async |uri: &str, t: &str, b: Value| {
+            call(&app, "POST", uri, Some(t), Some(b), None).await
+        };
+        let patch = async |uri: &str, t: &str, b: Value| {
+            call(&app, "PATCH", uri, Some(t), Some(b), None).await
+        };
+        let (_, _, own) = post(
+            "/api/groups/",
+            &admin,
+            json!({"name": "own", "permissions": ["view_tag"]}),
+        )
+        .await;
+        let (_, _, other) = post(
+            "/api/groups/",
+            &admin,
+            json!({"name": "other", "permissions": []}),
+        )
+        .await;
+        let mine = json!([
+            "view_user",
+            "add_user",
+            "change_user",
+            "add_group",
+            "change_group",
+            "view_document"
+        ]);
+        let (_, _, helper) = post("/api/users/", &admin, json!({"username": "helper", "password": "Helper-pass-1", "user_permissions": mine, "groups": [own["id"]]})).await;
+        let (_, _, strong) = post("/api/users/", &admin, json!({"username": "strong", "password": "Strong-pass-1", "user_permissions": ["delete_document"]})).await;
+        let (_, _, weak) = post("/api/users/", &admin, json!({"username": "weak", "password": "Weak-pass-11", "user_permissions": ["view_document"]})).await;
+        let (_, _, staff) = post(
+            "/api/users/",
+            &admin,
+            json!({"username": "staff", "password": "Staff-pass-1", "is_staff": true}),
+        )
+        .await;
+        // more only through a group, and disabled: still not to be taken over
+        let (_, _, big) = post(
+            "/api/groups/",
+            &admin,
+            json!({"name": "big", "permissions": ["delete_document"]}),
+        )
+        .await;
+        let (_, _, member) = post("/api/users/", &admin, json!({"username": "member", "password": "Member-pass-1", "groups": [big["id"]], "is_active": false})).await;
+        let (_, _, j) = call(
+            &app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(json!({"username": "helper", "password": "Helper-pass-1"})),
+            None,
+        )
+        .await;
+        let t = j["token"].as_str().unwrap().to_string();
+        let user = |u: &Value| format!("/api/users/{}/", u["id"]);
+        let group = |g: &Value| format!("/api/groups/{}/", g["id"]);
+
+        for (uri, b) in [
+            (
+                user(&helper),
+                json!({"user_permissions": ["change_user", "delete_document"]}),
+            ),
+            (user(&helper), json!({"groups": [own["id"], other["id"]]})),
+            (user(&helper), json!({"is_staff": true})),
+            (
+                user(&weak),
+                json!({"user_permissions": ["delete_document"]}),
+            ),
+            (user(&strong), json!({"password": "Stolen-pass-1"})),
+            (
+                user(&member),
+                json!({"password": "Stolen-pass-1", "is_active": true}),
+            ),
+            (user(&staff), json!({"password": "Stolen-pass-1"})),
+            (
+                group(&own),
+                json!({"permissions": ["view_tag", "delete_document"]}),
+            ),
+        ] {
+            let (s, _, j) = patch(&uri, &t, b.clone()).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "PATCH {uri} {b}: {j}");
+        }
+        for (uri, b) in [
+            (
+                "/api/users/",
+                json!({"username": "x", "password": "Xxxx-pass-1", "user_permissions": ["delete_document"]}),
+            ),
+            (
+                "/api/users/",
+                json!({"username": "x", "password": "Xxxx-pass-1", "groups": [other["id"]]}),
+            ),
+            (
+                "/api/groups/",
+                json!({"name": "x", "permissions": ["delete_document"]}),
+            ),
+        ] {
+            let (s, _, j) = post(uri, &t, b.clone()).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "POST {uri} {b}: {j}");
+        }
+
+        // within their own permissions they work as before
+        for (uri, b) in [
+            (
+                user(&weak),
+                json!({"password": "Fresh-pass-1", "user_permissions": ["view_document", "view_user"], "groups": [own["id"]]}),
+            ),
+            // the whole object sent back, password masked, permissions the helper lacks unchanged
+            (user(&strong), {
+                let mut s = strong.clone();
+                s["first_name"] = "S".into();
+                s
+            }),
+            (user(&strong), json!({"user_permissions": []})),
+            (user(&helper), json!({"password": "Helper-pass-2"})),
+            (
+                group(&big),
+                json!({"name": "bigger", "permissions": ["delete_document", "view_tag"]}),
+            ),
+        ] {
+            let (s, _, j) = patch(&uri, &t, b.clone()).await;
+            assert_eq!(s, StatusCode::OK, "PATCH {uri} {b}: {j}");
+        }
+        let (s, _, _) = post("/api/users/", &t, json!({"username": "new", "password": "Newx-pass-1", "user_permissions": ["view_document"]})).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let (s, _, _) = patch(&user(&weak), &admin, json!({"user_permissions": ["delete_document"], "groups": [other["id"]], "is_staff": true})).await;
+        assert_eq!(s, StatusCode::OK, "a superuser may grant anything");
+    }
 }

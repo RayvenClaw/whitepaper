@@ -83,6 +83,8 @@ export default function Admin() {
     });
   // the server refuses changes to a superuser by anyone who is not one
   const root = !!me.value?.user.is_superuser;
+  // … and handing out permissions the account does not have itself
+  const grantable = Object.keys(PRESETS).filter((k) => PRESETS[k].perms.every(can));
   const mayTouch = (u: User) => root || !u.is_superuser;
   const addGroup = async () => {
     const name = prompt("Group name");
@@ -102,7 +104,7 @@ export default function Admin() {
         {can("add_user") && (
           <button
             class="primary"
-            onClick={() => setEdit({ username: "", password: "", is_active: true, preset: "standard" })}
+            onClick={() => setEdit({ username: "", password: "", is_active: true, preset: grantable[0] })}
           >
             New user
           </button>
@@ -212,9 +214,9 @@ export default function Admin() {
                   value={edit.preset}
                   onChange={(e) => setEdit({ ...edit, preset: (e.target as HTMLSelectElement).value })}
                 >
-                  {Object.entries(PRESETS).map(([k, v]) => (
+                  {grantable.map((k) => (
                     <option key={k} value={k}>
-                      {v.label}
+                      {PRESETS[k].label}
                     </option>
                   ))}
                 </select>
