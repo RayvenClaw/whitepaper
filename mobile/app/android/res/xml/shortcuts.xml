@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the menu of the app's icon; MainActivity passes the last word of the action on -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="scan"
+        android:enabled="true"
+        android:icon="@drawable/shortcut_scan"
+        android:shortcutShortLabel="@string/scan">
+        <intent
+            android:action="at.linuxio.whitepaper.shortcut.scan"
+            android:targetPackage="at.linuxio.whitepaper"
+            android:targetClass="at.linuxio.whitepaper.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="files"
+        android:enabled="true"
+        android:icon="@drawable/shortcut_files"
+        android:shortcutShortLabel="@string/files">
+        <intent
+            android:action="at.linuxio.whitepaper.shortcut.files"
+            android:targetPackage="at.linuxio.whitepaper"
+            android:targetClass="at.linuxio.whitepaper.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="search"
+        android:enabled="true"
+        android:icon="@drawable/shortcut_search"
+        android:shortcutShortLabel="@string/search">
+        <intent
+            android:action="at.linuxio.whitepaper.shortcut.search"
+            android:targetPackage="at.linuxio.whitepaper"
+            android:targetClass="at.linuxio.whitepaper.MainActivity" />
+    </shortcut>
+</shortcuts>

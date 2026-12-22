@@ -17,6 +17,14 @@ if [ "$stage" != build ]; then
 fi
 if [ "$stage" != lint ]; then
 	cargo clippy --all-targets --locked -- -D warnings
+	# a container's own small /dev/shm serves as the phone whose storage is full
+	if [ "$(df -Pk /dev/shm 2>/dev/null | awk 'END { print $2 }')" = 65536 ]; then
+		FULL_DISK=$(mktemp -d -p /dev/shm)
+		export FULL_DISK
+		trap 'rm -rf "$FULL_DISK"' EXIT
+	else
+		echo "no small disk here: the test with a full one is left out" >&2
+	fi
 	cargo test --locked -q
 fi
 echo "mobile gate ($stage): OK"

@@ -196,6 +196,7 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_event<'a>(
             "resumed" => Event::Resumed,
             "back" => Event::Back,
             "dark" => Event::Dark,
+            "shortcut" => Event::Shortcut(data),
             _ => Event::Problem(data),
         });
         Ok(())

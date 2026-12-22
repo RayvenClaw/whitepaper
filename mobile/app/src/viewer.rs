@@ -65,7 +65,8 @@ impl Pages {
                 if current.load(Ordering::SeqCst) != generation {
                     return Err(String::new());
                 }
-                let v = Viewer::open(&path, &mime).map_err(|e| format!("{e:#}"))?;
+                let v = Viewer::open(&path, &mime)
+                    .map_err(|e| whitepaper_mobile_core::util::say(&e))?;
                 if let Viewer::Text(t) = &v {
                     return Ok((Some(t.clone()), vec![]));
                 }
@@ -208,7 +209,7 @@ impl Pages {
                             );
                         }
                     }
-                    Some(Err(e)) => c.toast(&format!("{e:#}")),
+                    Some(Err(e)) => c.toast(&whitepaper_mobile_core::util::say(&e)),
                 }
             },
         );

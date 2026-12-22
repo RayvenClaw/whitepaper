@@ -200,10 +200,28 @@ impl FromRequestParts<AppState> for AuthUser {
             .strip_prefix("Token ")
             .or_else(|| header_val.strip_prefix("token "))
         {
-            crate::sql::scalar::<i64>("SELECT user_id FROM tokens WHERE key_hash = ?")
-                .bind(token_hash(key.trim()))
+            let h = token_hash(key.trim());
+            let row = crate::sql::query("SELECT user_id, last_used FROM tokens WHERE key_hash = ?")
+                .bind(&h)
                 .fetch_optional(&state.pool)
-                .await?
+                .await?;
+            match row {
+                Some(r) => {
+                    // to the day is enough to tell which ones are still in use
+                    let now = chrono::Utc::now();
+                    if r.get::<String, _>("last_used")
+                        < (now - chrono::Duration::days(1)).to_rfc3339()
+                    {
+                        crate::sql::query("UPDATE tokens SET last_used = ? WHERE key_hash = ?")
+                            .bind(now.to_rfc3339())
+                            .bind(&h)
+                            .execute(&state.pool)
+                            .await?;
+                    }
+                    Some(r.get("user_id"))
+                }
+                None => None,
+            }
         } else if let Some(b64) = header_val.strip_prefix("Basic ") {
             let decoded =
                 crate::enc::b64_decode(b64.trim()).and_then(|b| String::from_utf8(b).ok());

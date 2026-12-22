@@ -175,6 +175,33 @@ pub fn human_size(n: u64) -> String {
     format!("{v:.1} TB")
 }
 
+/// No room left on the phone, whoever noticed it.
+pub fn is_full(e: &anyhow::Error) -> bool {
+    use rusqlite::ffi;
+    e.chain().any(|c| {
+        if let Some(rusqlite::Error::SqliteFailure(f, _)) = c.downcast_ref() {
+            // SQLite needs a small file next to the library even for reading
+            return f.code == rusqlite::ErrorCode::DiskFull
+                || i32::from(f.extended_code) == ffi::SQLITE_IOERR_SHMSIZE;
+        }
+        c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            )
+        })
+    })
+}
+
+/// An error in words for the person holding the phone.
+pub fn say(e: &anyhow::Error) -> String {
+    if is_full(e) {
+        "This phone's storage is full. Free some space, then try again.".into()
+    } else {
+        format!("{e:#}")
+    }
+}
+
 pub fn free_space(dir: &Path) -> Result<u64> {
     let s = rustix::fs::statvfs(dir)?;
     Ok(s.f_bavail.saturating_mul(s.f_frsize))

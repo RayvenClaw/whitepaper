@@ -122,9 +122,25 @@ fn a_day_with_the_app() {
         serde_json::json!({"id": 3, "name": "Amount over 100", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 42, "value": "[1,\"gt\",100]"}]}),
     ];
 
-    // ---- signing in ----
+    // ---- a library that cannot be opened, until it can ----
+    std::fs::create_dir_all(dir.join("library.db")).unwrap();
     let s = Screen::start(&queue, &dir);
     let ui = || s.ctl.app.global::<Ui>();
+    s.wait("unable to open");
+    s.shot("00-trouble");
+    s.narrow("00-trouble");
+    s.stretched("00-trouble");
+    s.tap("Try again");
+    s.pump(100);
+    assert!(!ui().get_trouble().is_empty());
+    std::fs::remove_dir(dir.join("library.db")).unwrap();
+    // coming back from the system's settings is enough
+    whitepaper_app::ctl::event(Event::Resumed);
+    s.until("opened", |s| {
+        s.ctl.app.global::<Ui>().get_trouble().is_empty()
+    });
+
+    // ---- signing in ----
     s.shot("01-connect");
     s.narrow("01-connect");
     s.stretched("01-connect");
@@ -163,6 +179,40 @@ fn a_day_with_the_app() {
     s.shot("04-documents");
     s.narrow("04-documents");
     s.stretched("04-documents");
+
+    // ---- pulling down syncs; a short pull or one further down the list does not ----
+    let requests = || srv.state().log.len();
+    let quiet = requests();
+    s.drag((200.0, 300.0), (200.0, 360.0));
+    s.drag((200.0, 700.0), (200.0, 300.0));
+    s.drag((200.0, 300.0), (200.0, 460.0));
+    s.pump(700);
+    assert_eq!(requests(), quiet, "no sync was asked for");
+    s.drag((200.0, 300.0), (200.0, 800.0));
+    s.pump(700);
+    for tab in ["Documents", "Home", "Inbox"] {
+        s.tap(tab);
+        s.pump(400);
+        let before = requests();
+        s.pull();
+        s.until("synced", |s| {
+            requests() > before && !s.engine.progress().running
+        });
+    }
+    s.tap("Documents");
+
+    // ---- the menu of the app's icon ----
+    s.tap("Filter");
+    s.ctl.event(Event::Shortcut("search".into()));
+    s.pump(50);
+    assert!(ui().get_sheet() == whitepaper_app::Sheet::None);
+    s.ctl.event(Event::Shortcut("scan".into()));
+    s.until("scan page", |s| {
+        s.ctl.app.global::<Ui>().get_page() == Page::Scan
+    });
+    s.ctl.back();
+    s.tap("Documents");
+    s.wait("10 documents");
 
     // ---- searching and filtering, without a connection ----
     *s.phone.net.lock().unwrap() = None;

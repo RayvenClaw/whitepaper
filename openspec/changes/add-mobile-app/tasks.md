@@ -42,6 +42,9 @@
 - [x] 8.3 Upgrade of the database on phones with an earlier version; verify: unit test, update in the emulator
 - [x] 8.4 Calendar for dates, new labels from the picker, undo in the inbox; verify: sync test, UI walkthrough
 - [x] 8.5 Calmer pages laid out for 420 × 933 dp with camera hole and gesture bar; verify: UI walkthrough at that size, 320 dp, large font, landscape; emulator
+- [x] 8.6 Readable with full storage, a page instead of closing when the library cannot be opened; verify: test on a full disk, UI walkthrough, emulator with full storage
+- [x] 8.7 Pull to sync, shortcuts on the icon; verify: UI walkthrough, emulator
+- [x] 8.8 Server: tokens in use are not pruned; verify: test with 25 sign-ins
 
 ## 9. After the first release
 - [ ] 9.1 Try the APK on a real phone (arm64, a manufacturer's keyboard and camera); verify: the scenarios of 5.3

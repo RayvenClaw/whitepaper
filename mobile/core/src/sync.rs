@@ -232,6 +232,9 @@ impl Engine {
                         ..Default::default()
                     }
                 });
+                if let Ok(s) = self.store() {
+                    s.keep_reserve();
+                }
                 let r = self.run(conn);
                 let out = match r {
                     Ok(true) => Outcome::Done,

@@ -30,6 +30,13 @@ When the server refuses the token the app SHALL keep all local data and the uplo
 - **WHEN** the token is refused while two uploads wait
 - **THEN** both stay in the queue and are sent after signing in again
 
+### Requirement: Staying signed in
+The server SHALL NOT withdraw a token that was used within the last 90 days because other tokens were issued for the same account.
+
+#### Scenario: Script that signs in for every run
+- **WHEN** a script requests a new token a hundred times
+- **THEN** the phone's token still works
+
 ### Requirement: Signing out
 Signing out SHALL remove every document, file and credential from the phone, after a confirmation that names how many uploads and edits have not reached the server.
 
@@ -54,6 +61,10 @@ The app SHALL have four main pages: an overview with the number of documents and
 #### Scenario: Ticked off by mistake
 - **WHEN** the user takes a document out of the inbox and chooses "Undo"
 - **THEN** the document is in the inbox again
+
+#### Scenario: Shortcut
+- **WHEN** the user holds the app's icon and chooses "Scan document"
+- **THEN** the camera opens for a new page, also if the app was closed
 
 ### Requirement: Screen sizes
 Every page SHALL be usable from 320 dp width upwards, in landscape, with the system font enlarged by half, and beside camera holes and gesture bars, without controls being cut off or covered.

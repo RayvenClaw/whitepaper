@@ -286,8 +286,33 @@ fn snippet(content: &str, query: &str) -> String {
     }
 }
 
+/// Space the library can still use when the phone is full, so that everything stays readable.
+const RESERVE: &str = "reserve";
+const RESERVE_SIZE: usize = 2_000_000;
+
 impl Store {
+    /// Also works on a phone without any space left: then the reserve is given up for it.
     pub fn open(dir: &Path) -> Result<Store> {
+        match Self::try_open(dir) {
+            Err(e) if util::is_full(&e) && std::fs::remove_file(dir.join(RESERVE)).is_ok() => {
+                Self::try_open(dir)
+            }
+            r => r,
+        }
+    }
+
+    /// Put some space aside, unless the phone is short of it already.
+    pub fn keep_reserve(&self) {
+        let p = self.dir.join(RESERVE);
+        if p.exists() || !util::free_space(&self.dir).is_ok_and(|f| f > 50_000_000) {
+            return;
+        }
+        if std::fs::write(&p, vec![0x55; RESERVE_SIZE]).is_err() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    fn try_open(dir: &Path) -> Result<Store> {
         std::fs::create_dir_all(dir)?;
         let mut db = Connection::open(dir.join("library.db"))?;
         db.busy_timeout(Duration::from_secs(20))?;
@@ -459,6 +484,7 @@ impl Store {
 
     /// Remove what an interruption left behind. Only while nothing else is running.
     pub fn sweep(&self) -> Result<()> {
+        self.keep_reserve();
         let root = self.root();
         for e in std::fs::read_dir(&self.dir)?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -1760,5 +1786,34 @@ pub mod tests {
                 });
             }
         });
+    }
+
+    /// Needs a small disk of its own, named by `FULL_DISK`; check.sh brings one.
+    #[test]
+    fn full_disk() {
+        let Ok(dir) = std::env::var("FULL_DISK") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let fill = || {
+            let mut f =
+                std::fs::File::create(dir.join(format!("fill{}", util::unix_now()))).unwrap();
+            for n in [65536, 512, 1] {
+                while std::io::Write::write_all(&mut f, &vec![1; n]).is_ok() {}
+            }
+        };
+        Store::open(dir).unwrap().set("a", "1").unwrap();
+        std::fs::write(dir.join(RESERVE), vec![1; RESERVE_SIZE]).unwrap();
+        fill();
+        let s = Store::open(dir).expect("readable without any space");
+        assert_eq!(s.get("a").as_deref(), Some("1"));
+        s.set("a", "2").expect("small edits still fit");
+        drop(s);
+        assert!(!dir.join(RESERVE).exists());
+        // and when even that is used up, it says what is wrong
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fill();
+        let e = Store::open(dir).err().expect("no space at all");
+        assert!(util::say(&e).contains("storage is full"), "{e:?}");
     }
 }

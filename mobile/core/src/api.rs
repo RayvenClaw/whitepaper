@@ -59,17 +59,17 @@ impl fmt::Display for NetError {
 impl std::error::Error for NetError {}
 impl From<anyhow::Error> for NetError {
     fn from(e: anyhow::Error) -> Self {
-        NetError::Local(format!("{e:#}"))
+        NetError::Local(crate::util::say(&e))
     }
 }
 impl From<rusqlite::Error> for NetError {
     fn from(e: rusqlite::Error) -> Self {
-        NetError::Local(e.to_string())
+        anyhow::Error::from(e).into()
     }
 }
 impl From<std::io::Error> for NetError {
     fn from(e: std::io::Error) -> Self {
-        NetError::Local(e.to_string())
+        anyhow::Error::from(e).into()
     }
 }
 impl NetError {

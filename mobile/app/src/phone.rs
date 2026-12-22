@@ -34,6 +34,8 @@ pub enum Event {
     /// The app came to the front.
     Resumed,
     Back,
+    /// Chosen in the menu of the app's icon: scan, files or search.
+    Shortcut(String),
     /// The phone switched between light and dark.
     Dark,
     /// A request could not be carried out.

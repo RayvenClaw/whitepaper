@@ -28,7 +28,7 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
 
 * **At a glance**: four tabs. *Home* has the number of documents, the inbox, your saved views and document types with counts;
   *Documents* the list with search, views, filters and sorting; *Labels* all tags, correspondents and types; *Inbox* what still has
-  to be checked, ticked off one by one, with an undo. **+** scans or adds files from everywhere.
+  to be checked, ticked off one by one, with an undo. **+** scans or adds files from everywhere, pulling a page down syncs, and holding the app's icon offers scan, add and search.
 
 * **Library**: details, text, thumbnails and files of your documents are on the phone; search, filters, reading, editing (title,
   date, correspondent, type, tags, notes, trash) and your saved views work offline and are synced later. New tags, correspondents and
@@ -41,7 +41,7 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
 * **Backup**: one file with everything on the phone, optionally encrypted, by hand or daily/weekly into a folder. Restore it in the
   app, without any server, or on a new server with `whitepaper import`.
 * **Safety**: if the server suddenly lacks most documents (e.g. it was set up anew), the phone keeps its copy and asks.
-  A certificate the phone does not know is used only after you compared its fingerprint.
+  On a phone without any free space the documents stay readable. A certificate the phone does not know is used only after you compared its fingerprint.
 
 Known limits: the app has no screen reader (TalkBack) support, because its UI toolkit has none on Android yet; background work runs
 when Android allows it, which some manufacturers delay; custom field editing, PDF tools and administration are in the web UI, as are saved views with custom field conditions or search operators.

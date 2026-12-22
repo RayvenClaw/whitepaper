@@ -33,7 +33,14 @@ pub async fn issue_token(st: &AppState, uid: i64) -> ApiResult<String> {
         .bind(chrono::Utc::now().to_rfc3339())
         .execute(&st.pool)
         .await?;
-    crate::sql::query("DELETE FROM tokens WHERE user_id = ? AND key_hash NOT IN (SELECT key_hash FROM tokens WHERE user_id = ? ORDER BY created DESC LIMIT 20)").bind(uid).bind(uid).execute(&st.pool).await?;
+    // Scripts may fetch a new one for every run; that must not sign out a phone that uses its own.
+    let old = (chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339();
+    crate::sql::query("DELETE FROM tokens WHERE user_id = ? AND max(created, last_used) < ? AND key_hash NOT IN (SELECT key_hash FROM tokens WHERE user_id = ? ORDER BY max(created, last_used) DESC LIMIT 20)")
+        .bind(uid)
+        .bind(old)
+        .bind(uid)
+        .execute(&st.pool)
+        .await?;
     Ok(key)
 }
 

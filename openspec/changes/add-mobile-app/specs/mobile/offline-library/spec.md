@@ -67,3 +67,10 @@ When the server fails for a single edit, upload, task or file, the sync SHALL go
 #### Scenario: Unreadable file on the server
 - **WHEN** the server answers with an error for one file
 - **THEN** all other files are downloaded and the next sync asks for that file again
+
+### Requirement: Full storage
+The app SHALL keep a small reserve with which the library stays readable, and small edits possible, when the phone has no free space left. When the library cannot be opened, the app SHALL say why, delete nothing, and offer to try again.
+
+#### Scenario: No space left
+- **WHEN** another app has used up all storage and the user opens whitepaper
+- **THEN** the documents on the phone can be listed, searched and read

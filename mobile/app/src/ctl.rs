@@ -55,6 +55,13 @@ pub fn on_screen(f: impl FnOnce(&Rc<Ctl>) + Send + 'static) {
 static EARLY: Mutex<Option<Vec<Event>>> = Mutex::new(Some(Vec::new()));
 
 pub fn event(e: Event) {
+    match e {
+        // never kept for later, or the app would leave as soon as it is there
+        Event::Back => return on_screen(|c| c.back()),
+        // perhaps from the system's settings, where some space was freed
+        Event::Resumed => on_screen(|c| c.open_library()),
+        _ => {}
+    }
     if let Some(early) = &mut *EARLY.lock().unwrap_or_else(|e| e.into_inner()) {
         early.push(e);
         return;
@@ -192,7 +199,8 @@ pub struct Ctl {
     corner: RefCell<Option<scan::Page>>,
     /// Counts previews asked for; only the last answer is shown.
     corner_job: Cell<u64>,
-    /// The page "Retake" is for.
+    /// The library could be read; until then the window only says why not.
+    open: Cell<bool>,
     names: RefCell<HashMap<(&'static str, i64), Entity>>,
     banner: Cell<Banner>,
     stop_backup: Arc<AtomicBool>,
@@ -330,7 +338,7 @@ fn enqueue(s: &mut Store, files: Vec<Incoming>) -> (usize, Option<String>) {
         let _ = std::fs::remove_file(&f.path);
         match res {
             Ok(()) => n += 1,
-            Err(e) => problem = Some(format!("{}: {e:#}", f.name)),
+            Err(e) => problem = Some(format!("{}: {}", f.name, util::say(&e))),
         }
     }
     (n, problem)
@@ -372,6 +380,7 @@ impl Ctl {
             step: Default::default(),
             soon: Default::default(),
             pause: Default::default(),
+            open: Default::default(),
         });
         CTL.set(Some(c.clone()));
         c.connect_callbacks();
@@ -389,6 +398,27 @@ impl Ctl {
         );
         ui.set_scan_title(default_scan_title().into());
 
+        c.open_library();
+        Ok(c)
+    }
+
+    /// Fill the window, or say why that is not possible; it can be tried again.
+    fn open_library(self: &Rc<Self>) {
+        if self.open.get() {
+            return;
+        }
+        if let Err(e) = self.try_open_library() {
+            let why = if util::is_full(&e) {
+                util::say(&e)
+            } else {
+                format!("Nothing was deleted. The phone says: {}", e.root_cause())
+            };
+            self.ui().set_trouble(why.into());
+        }
+    }
+
+    fn try_open_library(self: &Rc<Self>) -> Result<()> {
+        let (c, ui) = (self, self.ui());
         let s = c.engine.store()?;
         c.load_settings(&s);
         if s.flag("filter_remember", false)
@@ -403,7 +433,9 @@ impl Ctl {
         ui.set_has_library(known);
         // the database in the first frame, not a moment later
         c.refresh_now()?;
-        let weak = Rc::downgrade(&c);
+        ui.set_trouble("".into());
+        c.open.set(true);
+        let weak = Rc::downgrade(c);
         c.tick
             .start(TimerMode::Repeated, Duration::from_secs(30), move || {
                 if let Some(c) = weak.upgrade() {
@@ -418,7 +450,7 @@ impl Ctl {
         for e in early.into_iter().flatten() {
             c.event(e);
         }
-        Ok(c)
+        Ok(())
     }
 
     fn ui(&self) -> Ui<'_> {
@@ -436,6 +468,7 @@ impl Ctl {
             }};
         }
         on!(on_dialog_answer, |c, yes| c.answer(yes));
+        on!(on_open_again, |c| c.open_library());
         on!(on_go, |c, p| c.go(p));
         on!(on_back, |c| c.back());
         on!(on_connect, |c| c.sign_in(false, None));
@@ -689,7 +722,7 @@ impl Ctl {
                 Some(v)
             }
             Err(e) => {
-                self.toast(&format!("{e:#}"));
+                self.toast(&util::say(&e));
                 None
             }
         }
@@ -717,7 +750,7 @@ impl Ctl {
 
     fn ask_phone(&self, f: impl FnOnce(&dyn Phone) -> Result<()>) {
         if let Err(e) = f(&*self.phone) {
-            self.toast(&format!("{e:#}"));
+            self.toast(&util::say(&e));
         }
     }
 
@@ -782,6 +815,9 @@ impl Ctl {
 
     pub fn back(self: &Rc<Self>) {
         let ui = self.ui();
+        if !self.open.get() {
+            return self.phone.leave();
+        }
         if ui.get_dialog_open() {
             return self.answer(false);
         }
@@ -838,6 +874,27 @@ impl Ctl {
                 self.sync_soon();
                 self.refresh();
             }
+            Event::Shortcut(name) => {
+                let ui = self.ui();
+                // nowhere to put anything yet, or a question is open that has to be answered first
+                if !ui.get_has_library() || ui.get_dialog_open() {
+                    return;
+                }
+                ui.set_calendar_open(false);
+                if ui.get_pick_open() {
+                    self.close_pick(false);
+                }
+                ui.set_sheet(Sheet::None);
+                match name.as_str() {
+                    "scan" => {
+                        self.go(Page::Scan);
+                        self.photograph(None);
+                    }
+                    "files" => self.ask_phone(|p| p.pick_files(false)),
+                    "search" => ui.invoke_search(),
+                    _ => {}
+                }
+            }
             Event::Dark => self.apply_theme(),
             Event::Photo => self.take_over_photo(),
             Event::Pictures(l) => {
@@ -850,7 +907,7 @@ impl Ctl {
                             let r = e.store().and_then(|mut s| s.add_scan_photo(&f.path, None));
                             let _ = std::fs::remove_file(&f.path);
                             if let Err(e) = r {
-                                problem = Some(format!("{}: {e:#}", f.name));
+                                problem = Some(format!("{}: {}", f.name, util::say(&e)));
                             }
                         }
                         problem
@@ -908,7 +965,7 @@ impl Ctl {
                 c.refresh_queued.set(false);
                 match r {
                     Ok(v) => c.show(v),
-                    Err(e) => c.toast(&format!("{e:#}")),
+                    Err(e) => c.toast(&util::say(&e)),
                 }
             },
         );
@@ -1576,7 +1633,7 @@ impl Ctl {
                             c.go(c.tab.get());
                         }
                     }
-                    Err(e) => c.toast(&format!("{e:#}")),
+                    Err(e) => c.toast(&util::say(&e)),
                 }
             },
         );
@@ -1710,7 +1767,7 @@ impl Ctl {
             },
             move |c, r| match r.and_then(|(p, n, m)| c.phone.hand_over(&p, &n, &m, share)) {
                 Ok(()) => {}
-                Err(e) => c.toast(&format!("{e:#}")),
+                Err(e) => c.toast(&util::say(&e)),
             },
         );
     }
@@ -1895,7 +1952,7 @@ impl Ctl {
             .and_then(|s| s.start_capture(replace))
             .and_then(|p| self.phone.take_photo(&p));
         if let Err(e) = r {
-            self.toast(&format!("{e:#}"));
+            self.toast(&util::say(&e));
         }
     }
 
@@ -1918,7 +1975,7 @@ impl Ctl {
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => c.toast(&format!("The photo cannot be used: {e:#}")),
+                    Err(e) => c.toast(&format!("The photo cannot be used: {}", util::say(&e))),
                 }
                 c.load_scan();
             },
@@ -1928,7 +1985,7 @@ impl Ctl {
     fn scan_change(self: &Rc<Self>, f: impl FnOnce(&mut Store) -> Result<()> + Send + 'static) {
         self.with_store(f, |c, r| {
             if let Err(e) = r {
-                c.toast(&format!("{e:#}"));
+                c.toast(&util::say(&e));
             }
             c.load_scan();
         });
@@ -2011,7 +2068,7 @@ impl Ctl {
                         c.reschedule();
                         c.sync(false);
                     }
-                    Err(e) => c.toast(&format!("The scan was not saved: {e:#}")),
+                    Err(e) => c.toast(&format!("The scan was not saved: {}", util::say(&e))),
                 }
                 c.load_scan();
             },
@@ -2040,7 +2097,7 @@ impl Ctl {
             move || render::thumbnail(&p.photo, 1200).map(|i| to_buffer(&i)),
             move |c, r| match r {
                 Ok(b) => c.ui().set_corner_photo(Image::from_rgba8(b)),
-                Err(e) => c.toast(&format!("{e:#}")),
+                Err(e) => c.toast(&util::say(&e)),
             },
         );
     }
@@ -2069,7 +2126,7 @@ impl Ctl {
             |c, r| match r {
                 Ok(Some(k)) => c.set_corners(k),
                 Ok(None) => c.toast("No sheet found. Move the corners by hand."),
-                Err(e) => c.toast(&format!("{e:#}")),
+                Err(e) => c.toast(&util::say(&e)),
             },
         );
     }
@@ -2113,7 +2170,7 @@ impl Ctl {
                         c.ui().set_corner_result(Image::from_rgba8(b));
                         c.ui().set_corner_ready(true);
                     }
-                    Err(e) => c.toast(&format!("{e:#}")),
+                    Err(e) => c.toast(&util::say(&e)),
                 }
             },
         );
@@ -2251,6 +2308,8 @@ impl Ctl {
                     None => {}
                 }
                 match r {
+                    // the banner says so, with a button to sign in
+                    Some(Outcome::Failed(NetError::SignIn(_))) => {}
                     Some(Outcome::Failed(e)) if asked && e != NetError::Cancelled => {
                         c.toast(&e.to_string())
                     }
@@ -2466,7 +2525,7 @@ impl Ctl {
             move || e.sign_out(),
             move |c, r| {
                 if let Err(e) = r {
-                    return c.toast(&format!("{e:#}"));
+                    return c.toast(&util::say(&e));
                 }
                 c.docs.forget_thumbs();
                 c.inbox.forget_thumbs();
@@ -2549,7 +2608,7 @@ impl Ctl {
             Ok(())
         }) {
             Ok(()) => self.reschedule(),
-            Err(e) => self.toast(&format!("{e:#}")),
+            Err(e) => self.toast(&util::say(&e)),
         }
     }
 
@@ -2614,7 +2673,7 @@ impl Ctl {
                 c.ui().set_backup_busy(false);
                 match r {
                     Ok(_) => c.toast("The backup is complete and was checked."),
-                    Err(e) => c.toast(&format!("The backup failed: {e:#}")),
+                    Err(e) => c.toast(&format!("The backup failed: {}", util::say(&e))),
                 }
                 c.refresh();
                 c.sync(false);
@@ -2670,7 +2729,7 @@ impl Ctl {
                         c.toast(&format!("{} documents restored.", s.documents));
                     }
                     Err(e) => {
-                        let m = format!("{e:#}");
+                        let m = util::say(&e);
                         if m.contains("passphrase") {
                             c.dialog(
                                 "Encrypted backup",

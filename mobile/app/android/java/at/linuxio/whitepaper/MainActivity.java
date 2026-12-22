@@ -34,6 +34,8 @@ import org.json.JSONObject;
 /** The window. Slint draws in it; this class passes on what only an activity is told. */
 public final class MainActivity extends NativeActivity {
     private static final ExecutorService COPY = Executors.newSingleThreadExecutor();
+    /** The actions in res/xml/shortcuts.xml. */
+    private static final String SHORTCUT = "at.linuxio.whitepaper.shortcut.";
     private ConnectivityManager.NetworkCallback network;
 
     @Override
@@ -96,6 +98,10 @@ public final class MainActivity extends NativeActivity {
     @SuppressWarnings("deprecation")
     private void shared(Intent i) {
         if (i == null || i.getAction() == null) return;
+        if (i.getAction().startsWith(SHORTCUT)) {
+            Bridge.event("shortcut", i.getAction().substring(SHORTCUT.length()));
+            return;
+        }
         List<Uri> l = new ArrayList<>();
         if (i.getAction().equals(Intent.ACTION_SEND)) {
             Uri u = i.getParcelableExtra(Intent.EXTRA_STREAM);

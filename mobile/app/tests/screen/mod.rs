@@ -394,6 +394,17 @@ impl Screen {
         self.finger(0, to, TouchPhase::Ended);
         self.pump(50);
     }
+    /// Pull the page down from its top, stopping for a look half way.
+    pub fn pull(&self) {
+        self.finger(0, (200.0, 300.0), TouchPhase::Started);
+        for i in 1..=15 {
+            self.finger(0, (200.0, 300.0 + 10.0 * i as f32), TouchPhase::Moved);
+            self.pump(12);
+        }
+        self.shot("04b-pull");
+        self.finger(0, (200.0, 450.0), TouchPhase::Ended);
+        self.pump(50);
+    }
     /// With a system font half as large again on a small phone, and with the phone on its side.
     pub fn stretched(&self, name: &str) {
         let ctx = i_slint_core::window::WindowInner::from_pub(self.ctl.app.window())

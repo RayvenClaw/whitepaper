@@ -602,6 +602,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_script_that_signs_in_all_the_time_signs_nobody_else_out() {
+        let (app, st, _d) = app().await;
+        let creds = json!({"username": "admin", "password": "pw"});
+        let sign_in = async || {
+            let (s, _, j) =
+                call(&app, "POST", "/api/token/", None, Some(creds.clone()), None).await;
+            assert_eq!(s, StatusCode::OK, "{j}");
+            j["token"].as_str().unwrap().to_string()
+        };
+        let works = async |t: &str| {
+            let (s, _, _) = call(&app, "GET", "/api/profile/", Some(t), None, None).await;
+            s == StatusCode::OK
+        };
+        let (phone, forgotten) = (sign_in().await, sign_in().await);
+        // both a year old; only the phone's is still in use
+        crate::sql::query("UPDATE tokens SET created = '2020-01-01T00:00:00+00:00'")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        assert!(works(&phone).await);
+        for _ in 0..25 {
+            sign_in().await;
+        }
+        assert!(works(&phone).await);
+        assert!(!works(&forgotten).await);
+    }
+
+    #[tokio::test]
     async fn auth_versions_and_errors() {
         let (app, _st, _d) = app().await;
         assert_eq!(
