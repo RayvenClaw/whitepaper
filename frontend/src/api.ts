@@ -90,6 +90,23 @@ export interface User {
   is_staff: boolean;
   is_active: boolean;
   is_mfa_enabled?: boolean;
+  groups: number[];
+  user_permissions: string[];
+  inherited_permissions: string[];
+}
+export interface Group {
+  id: number;
+  name: string;
+  permissions: string[];
+}
+export interface ShareLink {
+  id: number;
+  slug: string;
+  created: string;
+  expiration: string | null;
+  document: number;
+  document_title: string | null;
+  file_version: "archive" | "original";
 }
 
 export class ApiError extends Error {
@@ -161,6 +178,12 @@ export function blobUrl(path: string): Promise<string> {
   }
   return p;
 }
+
+/** Documents whose file changed in this session: their address gets a new suffix, past every cache. */
+const changed = new Map<number, number>();
+export const fileChanged = (id: number) => changed.set(id, Date.now());
+export const fileUrl = (id: number, what: "preview" | "thumb") =>
+  `/api/documents/${id}/${what}/${changed.has(id) ? `?v=${changed.get(id)}` : ""}`;
 
 /** Offer a blob as a file download. */
 export function saveBlob(blob: Blob, name: string) {

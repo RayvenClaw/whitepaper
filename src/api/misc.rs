@@ -836,7 +836,10 @@ pub async fn cf_patch(
             .bind(n)
             .bind(id)
             .execute(&st.pool)
-            .await?;
+            .await
+            .map_err(|_| {
+                ApiError::Fields(json!({"name": ["custom field with this name already exists."]}))
+            })?;
     }
     if let Some(e) = b.get("extra_data") {
         let dt: String = crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?")
@@ -1109,6 +1112,8 @@ pub async fn sl_patch(
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     u.require("change_sharelink")?;
+    // answers 404 for a link of someone else, before anything is changed
+    let _ = sl_get(State(st.clone()), u.clone(), Path(id)).await?;
     if let Some(e) = b.get("expiration") {
         crate::sql::query("UPDATE share_links SET expiration = ? WHERE id = ?")
             .bind(e.as_str())

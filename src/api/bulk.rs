@@ -220,6 +220,13 @@ pub async fn execute(
     } else {
         "change_document"
     })?;
+    // merging, splitting and the like can also move the originals to the trash
+    if ["delete_originals", "delete_original"]
+        .iter()
+        .any(|k| params[*k].as_bool() == Some(true))
+    {
+        u.require("delete_document")?;
+    }
     for id in &docs {
         let can: i64 = crate::sql::scalar(format!(
             "SELECT count(*) FROM documents d WHERE d.id = ? AND d.deleted_at IS NULL AND {}",

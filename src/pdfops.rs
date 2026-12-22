@@ -6,6 +6,7 @@ use crate::{
 };
 use lopdf::{Document, Object};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 struct DocFiles {
@@ -65,12 +66,7 @@ fn save(doc: &mut Document, path: &std::path::Path) -> ApiResult<()> {
 fn rotate_doc(path: &std::path::Path, degrees: i64) -> ApiResult<()> {
     let mut doc = Document::load(path).map_err(|e| anyhow::anyhow!("{e}"))?;
     for (_, pid) in doc.get_pages() {
-        let cur = doc
-            .get_dictionary(pid)
-            .ok()
-            .and_then(|d| d.get(b"Rotate").ok())
-            .and_then(|o| o.as_i64().ok())
-            .unwrap_or(0);
+        let cur = crate::ingest::pdf_turns(&doc, pid) as i64 * 90;
         if let Ok(d) = doc.get_dictionary_mut(pid) {
             d.set("Rotate", Object::Integer((cur + degrees).rem_euclid(360)));
         }
@@ -233,7 +229,15 @@ pub async fn run(
                     rotate_doc(a, deg)?;
                 }
                 rotate_thumb(st, *id, deg);
-                crate::ingest::enqueue_reprocess(st, *id, Some(u.id)).await?;
+                // The text layer turns with its page, so nothing has to be read again. (Doing so would
+                // also turn a page back that Tesseract finds upright the other way.)
+                let sum = |p: &std::path::Path| -> ApiResult<String> {
+                    Ok(crate::enc::hex(Sha256::digest(std::fs::read(p)?)))
+                };
+                let archive_sum = f.archive.as_deref().map(sum).transpose()?;
+                crate::sql::query("UPDATE documents SET checksum = ?, archive_checksum = ?, modified = ? WHERE id = ?")
+                    .bind(sum(&f.orig)?).bind(archive_sum).bind(chrono::Utc::now().to_rfc3339()).bind(id)
+                    .execute(&st.pool).await?;
             }
         }
         "delete_pages" => {

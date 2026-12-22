@@ -1713,4 +1713,73 @@ mod tests {
         let (s, _, _) = patch(&user(&weak), &admin, json!({"user_permissions": ["delete_document"], "groups": [other["id"]], "is_staff": true})).await;
         assert_eq!(s, StatusCode::OK, "a superuser may grant anything");
     }
+
+    /// Checks behind the web UI's share link, custom field and merge dialogs.
+    #[tokio::test]
+    async fn share_links_custom_fields_and_originals_are_guarded() {
+        let (app, st, _d) = app().await;
+        let admin = login(&app).await;
+        let now = "2026-01-01T00:00:00Z";
+        for id in [1, 2] {
+            // without an owner: everyone may change them
+            crate::sql::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename) VALUES (?,'a','','application/pdf','c','2024-01-01',?,?,?)")
+                .bind(id).bind(now).bind(now).bind(format!("{id:07}.pdf")).execute(&st.pool).await.unwrap();
+        }
+        let post = async |uri: &str, t: &str, b: Value| {
+            call(&app, "POST", uri, Some(t), Some(b), None).await
+        };
+        let patch = async |uri: &str, t: &str, b: Value| {
+            call(&app, "PATCH", uri, Some(t), Some(b), None).await
+        };
+        post("/api/users/", &admin, json!({"username": "eve", "password": "Eve-pass-111", "user_permissions": ["view_document", "change_document", "change_sharelink"]})).await;
+        let body = json!({"username": "eve", "password": "Eve-pass-111"});
+        let (_, _, j) = call(&app, "POST", "/api/token/", None, Some(body), None).await;
+        let eve = j["token"].as_str().unwrap().to_string();
+
+        let end = "2030-01-01T00:00:00Z";
+        let body = json!({"document": 1, "expiration": end});
+        let (s, _, link) = post("/api/share_links/", &admin, body).await;
+        assert_eq!(s, StatusCode::CREATED);
+        let uri = format!("/api/share_links/{}/", link["id"]);
+        let (s, _, _) = patch(&uri, &eve, json!({"expiration": null})).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (_, _, j) = call(&app, "GET", &uri, Some(&admin), None, None).await;
+        assert_eq!(j["expiration"], end, "someone else's link is unchanged");
+
+        for (uri, b) in [
+            (
+                "/api/documents/merge/",
+                json!({"documents": [1, 2], "delete_originals": true}),
+            ),
+            (
+                "/api/documents/bulk_edit/",
+                json!({"documents": [1], "method": "split", "parameters": {"pages": [[1]], "delete_originals": true}}),
+            ),
+        ] {
+            let (s, _, j) = post(uri, &eve, b).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{uri}: {j}");
+        }
+
+        let field = |n: &str| json!({"name": n, "data_type": "string"});
+        post("/api/custom_fields/", &admin, field("one")).await;
+        let (_, _, two) = post("/api/custom_fields/", &admin, field("two")).await;
+        let uri = format!("/api/custom_fields/{}/", two["id"]);
+        // conditions name the field by id or by name
+        let set = json!({"custom_fields": [{"field": two["id"], "value": "blue sky"}]});
+        patch("/api/documents/1/", &admin, set).await;
+        for (field, op, hits) in [
+            (two["id"].clone(), "icontains", 1),
+            ("two".into(), "icontains", 1),
+            ("one".into(), "icontains", 0),
+        ] {
+            let q = json!([field, op, "sky"]).to_string();
+            let q = q.replace('"', "%22").replace(' ', "%20");
+            let uri = format!("/api/documents/?custom_field_query={q}");
+            let (_, _, j) = call(&app, "GET", &uri, Some(&admin), None, None).await;
+            assert_eq!(j["count"], hits, "{uri}");
+        }
+        let (s, _, j) = patch(&uri, &admin, json!({"name": "one"})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(j["name"][0].as_str().unwrap().contains("already exists"));
+    }
 }

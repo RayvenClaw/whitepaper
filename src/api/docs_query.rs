@@ -240,7 +240,8 @@ fn field_ref(f: &Value) -> Option<(String, Vec<Bind>)> {
 /// Compile a `custom_field_query` expression tree into SQL.
 fn cfq(j: &Value, binds: &mut Vec<Bind>) -> Option<String> {
     let arr = j.as_array()?;
-    let head = arr.first()?.as_str()?;
+    // a condition may start with the numeric id of its field instead of a name
+    let head = arr.first()?.as_str().unwrap_or_default();
     match head.to_uppercase().as_str() {
         op @ ("AND" | "OR") if arr.len() == 2 && arr[1].is_array() => {
             let mut parts = vec![];

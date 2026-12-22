@@ -1,11 +1,12 @@
 import { type JSX, render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { ApiError, api, authed, login, logout } from "./api";
-import { match, navigate, path } from "./router";
+import { match, mayLeave, navigate, path } from "./router";
 import { viewHref } from "./rules";
-import { can, loadEntities, type Me, me, savedViews } from "./session";
+import { can, loadEntities, type Me, me, queue, savedViews } from "./session";
 import { adoptServerTheme, setTheme, type Theme, theme } from "./theme";
 import { Async, errMsg, Link, Logo, Toasts, toast } from "./ui";
+import { upload, uploads } from "./uploads";
 import "./style.css";
 
 function Login() {
@@ -76,11 +77,9 @@ const nav: [string, string, string?][] = [
   ["/backup", "Backup", "@admin"],
   ["/settings", "Settings"],
   ["/admin", "Users & groups", "view_user"],
+  ["/status", "System", "@admin"],
 ];
 
-const A = <P extends object>(load: () => Promise<{ default: (p: P) => JSX.Element }>, props?: P) => (
-  <Async load={load} {...(props as P)} />
-);
 const loaders = {
   dashboard: () => import("./views/Dashboard"),
   documents: () => import("./views/Documents"),
@@ -92,21 +91,27 @@ const loaders = {
   tasks: () => import("./views/Tasks"),
   settings: () => import("./views/Settings"),
   admin: () => import("./views/Admin"),
+  status: () => import("./views/Status"),
 };
+// `key` keeps pages apart: without it the old page would be drawn once more with the new page's properties
+const show = <P extends object>(name: keyof typeof loaders, props?: P, key: string = name) => (
+  <Async key={key} load={loaders[name] as () => Promise<{ default: (p: P) => JSX.Element }>} {...(props as P)} />
+);
 
 function View() {
   const p = path.value;
   const doc = match("/documents/:id", p);
-  if (doc) return A(loaders.doc, { id: Number(doc.id) });
-  if (match("/documents", p)) return A(loaders.documents, { path: p });
-  if (match("/upload", p)) return A(loaders.upload);
-  if (match("/manage", p)) return A(loaders.manage);
-  if (match("/trash", p)) return A(loaders.trash);
-  if (match("/tasks", p)) return A(loaders.tasks);
-  if (match("/settings", p)) return A(loaders.settings);
-  if (match("/admin", p)) return A(loaders.admin);
-  if (match("/backup", p)) return A(loaders.backup);
-  return A(loaders.dashboard);
+  if (doc) return show("doc", { id: Number(doc.id) }, `doc-${doc.id}`);
+  if (match("/documents", p)) return show("documents", { path: p });
+  if (match("/upload", p)) return show("upload");
+  if (match("/manage", p)) return show("manage");
+  if (match("/trash", p)) return show("trash");
+  if (match("/tasks", p)) return show("tasks");
+  if (match("/settings", p)) return show("settings");
+  if (match("/admin", p)) return show("admin");
+  if (match("/backup", p)) return show("backup");
+  if (match("/status", p)) return show("status");
+  return show("dashboard");
 }
 
 const NEXT: Record<Theme, Theme> = { system: "light", light: "dark", dark: "system" };
@@ -117,16 +122,51 @@ function Shell() {
     if (path.value === "/") navigate("/dashboard", true);
   }, []);
   const active = path.value.split("?")[0];
+  const [menu, setMenu] = useState(false);
+  useEffect(() => setMenu(false), [path.value]);
+  const [drag, setDrag] = useState(false);
+  // files dropped anywhere are uploaded; the upload page's own drop zone answers first (defaultPrevented)
+  useEffect(() => {
+    if (!can("add_document")) return;
+    const files = (e: DragEvent) => !!e.dataTransfer?.types.includes("Files");
+    const over = (e: DragEvent) => {
+      if (!files(e)) return;
+      setDrag(!e.defaultPrevented);
+      e.preventDefault();
+    };
+    const leave = (e: DragEvent) => e.relatedTarget === null && setDrag(false);
+    const drop = (e: DragEvent) => {
+      setDrag(false);
+      if (e.defaultPrevented || !files(e)) return;
+      e.preventDefault();
+      const list = [...(e.dataTransfer?.files ?? [])];
+      if (!list.length) return;
+      void upload(list);
+      toast(`Uploading ${list.length === 1 ? list[0].name : `${list.length} files`}`);
+    };
+    addEventListener("dragover", over);
+    addEventListener("dragleave", leave);
+    addEventListener("drop", drop);
+    return () => {
+      removeEventListener("dragover", over);
+      removeEventListener("dragleave", leave);
+      removeEventListener("drop", drop);
+    };
+  }, []);
   const page = nav.find(([href]) => active.startsWith(href))?.[1];
   useEffect(() => {
     document.title = page ? `${page} · whitepaper` : "whitepaper";
   }, [active]);
   return (
     <div class="shell">
-      <aside>
+      {drag && <div class="dropover">Drop to upload</div>}
+      <aside class={menu ? "open" : ""}>
         <Link href="/dashboard" class="brand">
           <Logo />
         </Link>
+        <button class="menubtn" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+          ☰ Menu
+        </button>
         <nav aria-label="Main">
           {nav
             .filter(([, , perm]) => !perm || (perm === "@admin" ? !!me.value?.user.is_superuser : can(perm)))
@@ -150,7 +190,7 @@ function Shell() {
           <span>{me.value?.user.username}</span>
           <button
             class="themebtn"
-            onClick={() => setTheme(NEXT[theme.value], me.value?.settings)}
+            onClick={() => setTheme(NEXT[theme.value])}
             title={`Theme: ${theme.value} (click to change)`}
             aria-label={`Theme: ${theme.value}. Switch theme`}
           >
@@ -158,7 +198,7 @@ function Shell() {
           </button>
           <button
             onClick={() => {
-              void logout().then(() => (me.value = null));
+              if (mayLeave()) void logout().then(() => (me.value = null));
             }}
           >
             Sign out
@@ -194,6 +234,8 @@ function App() {
     if (authed.value && !me.value) load();
     if (authed.value === false) {
       me.value = null;
+      queue.value = null;
+      uploads.value = [];
       document.title = "whitepaper";
     }
   }, [authed.value]);

@@ -1,5 +1,5 @@
 import { signal } from "@preact/signals";
-import { api } from "./api";
+import { me, saveSettings } from "./session";
 
 export type Theme = "system" | "light" | "dark";
 const stored = (): Theme => {
@@ -26,16 +26,11 @@ function apply(t: Theme) {
 }
 
 /** Switch theme now; also remember it in the user's UI settings (same keys as paperless-ngx's `dark_mode`). */
-export function setTheme(t: Theme, settings?: Record<string, unknown>) {
+export function setTheme(t: Theme) {
   theme.value = t;
   apply(t);
-  if (settings) {
-    const next = {
-      ...settings,
-      dark_mode: { ...(settings.dark_mode as object | undefined), use_system: t === "system", enabled: t === "dark" },
-    };
-    void api("/api/ui_settings/", { method: "POST", json: { settings: next } }).catch(() => {});
-  }
+  const dark_mode = me.value?.settings.dark_mode as object | undefined;
+  void saveSettings({ dark_mode: { ...dark_mode, use_system: t === "system", enabled: t === "dark" } }).catch(() => {});
 }
 
 /** First visit on this browser: adopt the choice stored with the account. */

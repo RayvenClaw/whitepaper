@@ -1,12 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, type Page, type User } from "../api";
+import { api, type Group, type Page, type User } from "../api";
 import { can, me } from "../session";
 import { attempt, errMsg, Modal, toast } from "../ui";
-
-interface Group {
-  id: number;
-  name: string;
-}
 
 // permission presets for new users (the SPA itself needs view/add_uisettings to work)
 const MODELS = ["document", "tag", "correspondent", "documenttype", "storagepath", "savedview", "sharelink", "note"];
@@ -36,15 +31,88 @@ const PRESETS: Record<string, { label: string; perms: string[] }> = {
   none: { label: "No permissions (set later)", perms: [] },
 };
 
+/** What a permission can be about, as this app names it. (Mail and workflows exist for other clients only.) */
+const SUBJECTS: [string, string][] = [
+  ["document", "Documents"],
+  ["tag", "Tags"],
+  ["correspondent", "Correspondents"],
+  ["documenttype", "Document types"],
+  ["storagepath", "Storage paths"],
+  ["customfield", "Custom fields"],
+  ["savedview", "Saved views"],
+  ["sharelink", "Share links"],
+  ["note", "Notes"],
+  ["paperlesstask", "Tasks"],
+  ["uisettings", "Own settings"],
+  ["user", "Users"],
+  ["group", "Groups"],
+  ["applicationconfiguration", "Configuration"],
+];
+const ACTIONS = ["view", "add", "change", "delete"];
+
+function PermissionTable({
+  value,
+  before,
+  inherited = [],
+  onChange,
+}: {
+  value: string[];
+  /** What the account or group has now: the server accepts that back from everyone, but nothing beyond one's own. */
+  before: string[];
+  inherited?: string[];
+  onChange: (v: string[]) => void;
+}) {
+  return (
+    <div class="table">
+      <table class="perms">
+        <thead>
+          <tr>
+            <th></th>
+            {ACTIONS.map((a) => (
+              <th key={a}>{a}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {SUBJECTS.map(([s, label]) => (
+            <tr key={s}>
+              <td>{label}</td>
+              {ACTIONS.map((a) => {
+                const p = `${a}_${s}`;
+                const viaGroup = inherited.includes(p);
+                return (
+                  <td key={a}>
+                    <input
+                      type="checkbox"
+                      aria-label={`${a} ${label}`}
+                      title={viaGroup ? "Given by a group" : undefined}
+                      checked={viaGroup || value.includes(p)}
+                      disabled={viaGroup || (!can(p) && !before.includes(p))}
+                      onChange={(e) =>
+                        onChange((e.target as HTMLInputElement).checked ? [...value, p] : value.filter((x) => x !== p))
+                      }
+                    />
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export default function Admin() {
   const [users, setUsers] = useState<User[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
   const [edit, setEdit] = useState<(Partial<User> & { password?: string; preset?: string }) | null>(null);
+  const [group, setGroup] = useState<Omit<Group, "id"> & { id?: number }>();
   const load = () => {
-    api<Page<User>>("/api/users/")
+    api<Page<User>>("/api/users/?page_size=1000")
       .then((r) => setUsers(r.results))
       .catch((e) => toast(errMsg(e), true));
-    api<Page<Group>>("/api/groups/")
+    api<Page<Group>>("/api/groups/?page_size=1000")
       .then((r) => setGroups(r.results))
       .catch(() => {});
   };
@@ -52,13 +120,14 @@ export default function Admin() {
   const save = async () => {
     if (!edit) return;
     try {
-      const { preset, ...body } = edit;
+      const { preset: _, inherited_permissions: __, ...body } = edit;
       await api(edit.id ? `/api/users/${edit.id}/` : "/api/users/", {
         method: edit.id ? "PATCH" : "POST",
-        json: edit.id || !preset ? body : { ...body, user_permissions: PRESETS[preset].perms },
+        json: body,
       });
       setEdit(null);
       load();
+      toast("Saved");
     } catch (e) {
       toast(errMsg(e), true);
     }
@@ -86,17 +155,19 @@ export default function Admin() {
   // … and handing out permissions the account does not have itself
   const grantable = Object.keys(PRESETS).filter((k) => PRESETS[k].perms.every(can));
   const mayTouch = (u: User) => root || !u.is_superuser;
-  const addGroup = async () => {
-    const name = prompt("Group name");
-    if (name) {
-      try {
-        await api("/api/groups/", { method: "POST", json: { name } });
-        load();
-      } catch (e) {
-        toast(errMsg(e), true);
-      }
-    }
-  };
+  const before = users.find((u) => u.id === edit?.id);
+  const pickPreset = (preset: string) => setEdit({ ...edit, preset, user_permissions: PRESETS[preset].perms });
+  const saveGroup = () =>
+    attempt(async () => {
+      if (!group) return;
+      await api(group.id ? `/api/groups/${group.id}/` : "/api/groups/", {
+        method: group.id ? "PATCH" : "POST",
+        json: { name: group.name.trim(), permissions: group.permissions },
+      });
+      setGroup(undefined);
+      load();
+      toast("Saved");
+    });
   return (
     <>
       <h1>Users &amp; groups</h1>
@@ -104,12 +175,21 @@ export default function Admin() {
         {can("add_user") && (
           <button
             class="primary"
-            onClick={() => setEdit({ username: "", password: "", is_active: true, preset: grantable[0] })}
+            onClick={() =>
+              setEdit({
+                username: "",
+                password: "",
+                is_active: true,
+                groups: [],
+                preset: grantable[0],
+                user_permissions: PRESETS[grantable[0]].perms,
+              })
+            }
           >
             New user
           </button>
         )}
-        {can("add_group") && <button onClick={addGroup}>New group</button>}
+        {can("add_group") && <button onClick={() => setGroup({ name: "", permissions: [] })}>New group</button>}
       </div>
       <div class="table">
         <table>
@@ -155,6 +235,7 @@ export default function Admin() {
           <thead>
             <tr>
               <th>Group</th>
+              <th>Members</th>
               <th></th>
             </tr>
           </thead>
@@ -162,7 +243,14 @@ export default function Admin() {
             {groups.map((g) => (
               <tr key={g.id}>
                 <td>{g.name}</td>
+                <td>
+                  {users
+                    .filter((u) => u.groups.includes(g.id))
+                    .map((u) => u.username)
+                    .join(", ") || <span class="muted">none</span>}
+                </td>
                 <td class="right">
+                  {can("change_group") && <button onClick={() => setGroup(g)}>Edit</button>}{" "}
                   {can("delete_group") && (
                     <button class="danger" onClick={() => delGroup(g)}>
                       Delete
@@ -173,7 +261,7 @@ export default function Admin() {
             ))}
             {!groups.length && (
               <tr>
-                <td colspan={2} class="muted">
+                <td colspan={3} class="muted">
                   No groups.
                 </td>
               </tr>
@@ -207,20 +295,55 @@ export default function Admin() {
                 onInput={(e) => setEdit({ ...edit, password: (e.target as HTMLInputElement).value })}
               />
             </label>
-            {!edit.id && (
-              <label>
-                Permissions
-                <select
-                  value={edit.preset}
-                  onChange={(e) => setEdit({ ...edit, preset: (e.target as HTMLSelectElement).value })}
-                >
-                  {grantable.map((k) => (
-                    <option key={k} value={k}>
-                      {PRESETS[k].label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+            <label>
+              Permissions
+              <select value={edit.preset ?? ""} onChange={(e) => pickPreset((e.target as HTMLSelectElement).value)}>
+                {!edit.preset && (
+                  <option value="" disabled>
+                    {edit.id ? "As they are" : "Chosen below"}
+                  </option>
+                )}
+                {grantable.map((k) => (
+                  <option key={k} value={k}>
+                    {PRESETS[k].label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <details>
+              <summary>Individual permissions</summary>
+              <PermissionTable
+                value={edit.user_permissions ?? []}
+                before={before?.user_permissions ?? []}
+                inherited={groups.filter((g) => edit.groups?.includes(g.id)).flatMap((g) => g.permissions)}
+                onChange={(user_permissions) => setEdit({ ...edit, user_permissions, preset: undefined })}
+              />
+            </details>
+            {groups.length > 0 && (
+              <fieldset>
+                <legend>Groups</legend>
+                {groups.map((g) => {
+                  const on = !!edit.groups?.includes(g.id);
+                  // whoever is not a superuser can only add to groups they belong to
+                  const allowed = root || !!before?.groups.includes(g.id) || !!me.value?.user.groups.includes(g.id);
+                  return (
+                    <label class="inline" key={g.id}>
+                      <input
+                        type="checkbox"
+                        checked={on}
+                        disabled={!allowed}
+                        onChange={() =>
+                          setEdit({
+                            ...edit,
+                            groups: on ? edit.groups?.filter((x) => x !== g.id) : [...(edit.groups ?? []), g.id],
+                          })
+                        }
+                      />
+                      {g.name}
+                    </label>
+                  );
+                })}
+              </fieldset>
             )}
             {root && (
               <label class="inline">
@@ -243,6 +366,38 @@ export default function Admin() {
             <div class="row">
               <button class="primary">Save</button>
               <button type="button" onClick={() => setEdit(null)}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {group && (
+        <Modal title={group.id ? "Edit group" : "New group"} onClose={() => setGroup(undefined)}>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveGroup();
+            }}
+          >
+            <label>
+              Name
+              <input
+                type="text"
+                value={group.name}
+                required
+                onInput={(e) => setGroup({ ...group, name: (e.target as HTMLInputElement).value })}
+              />
+            </label>
+            <p class="muted">Every member gets these permissions. Members are chosen when editing a user.</p>
+            <PermissionTable
+              value={group.permissions}
+              before={groups.find((g) => g.id === group.id)?.permissions ?? []}
+              onChange={(permissions) => setGroup({ ...group, permissions })}
+            />
+            <div class="row">
+              <button class="primary">Save</button>
+              <button type="button" onClick={() => setGroup(undefined)}>
                 Cancel
               </button>
             </div>

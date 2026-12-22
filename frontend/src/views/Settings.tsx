@@ -1,6 +1,5 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, saveBlob } from "../api";
-import { me } from "../session";
 import { setTheme, type Theme, theme } from "../theme";
 import { attempt, copyText, errMsg, fmtDateTime, toast } from "../ui";
 
@@ -355,7 +354,7 @@ function AppearanceTab() {
       <h2>Theme</h2>
       <div class="seg" role="group" aria-label="Theme">
         {opts.map(([k, l]) => (
-          <button key={k} aria-pressed={theme.value === k} onClick={() => setTheme(k, me.value?.settings)}>
+          <button key={k} aria-pressed={theme.value === k} onClick={() => setTheme(k)}>
             {l}
           </button>
         ))}

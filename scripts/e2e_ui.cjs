@@ -19,7 +19,8 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   const p = await ctx.newPage();
   const errors = [];
   p.on("pageerror", (e) => errors.push("pageerror: " + e.message));
-  p.on("dialog", (d) => d.accept(d.type() === "prompt" ? "Meine Ansicht" : undefined));
+  let answer = true;
+  p.on("dialog", (d) => (answer ? d.accept(d.type() === "prompt" ? "Meine Ansicht" : undefined) : d.dismiss()));
   const login = async (u, pw, code) => {
     await p.goto(base + "/"); await p.waitForSelector("input[name=u]");
     await p.fill("input[name=u]", u); await p.fill("input[name=p]", pw); await p.click("button.primary");
@@ -69,11 +70,38 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.fill("input[maxlength='128']", "Stadtwerke Januar 2025"); await p.fill("input[type=number]", "4711");
   await p.click("button:has-text('Save')"); await p.waitForSelector("text=Saved");
   await p.locator("details:has-text('Notes') summary").click(); await p.fill("textarea", "Notiz zum Beleg"); await p.click("button:has-text('Add')"); await p.waitForSelector(".note");
-  await p.click("button:has-text('Share link')"); await p.waitForSelector("input[aria-label='Share link']");
+  await p.click("button:has-text('Share link')"); await p.click(".modal button:has-text('Create link')"); await p.waitForSelector("input[aria-label='Share link']");
   const link = await p.inputValue("input[aria-label='Share link']");
   const shared = await ctx.request.get(link);
   check("document edited, note added, share link serves the file", /^application\/pdf/.test(shared.headers()["content-type"] || "") && shared.status() === 200, `${shared.status()}`);
+  await p.click(".modal button:has-text('Revoke')"); await p.waitForFunction(() => !document.querySelector("input[aria-label='Share link']"));
+  check("revoked share link stops working", (await ctx.request.get(link)).status() === 404);
+  await p.click(".modal button:has-text('Close')");
   await p.screenshot({ path: `${shots}/detail.png` });
+
+  // ---- unsaved input: stay on "no", leave on "yes"
+  const here = p.url();
+  await p.fill("input[maxlength='128']", "not saved"); answer = false; await p.click("aside a:has-text('Tasks')"); await p.waitForTimeout(300);
+  const stayed = p.url() === here && (await p.inputValue("input[maxlength='128']")) === "not saved"; answer = true;
+  await p.click("aside a:has-text('Documents')"); await p.waitForSelector("h1:has-text('Documents')");
+  check("unsaved changes are asked about before leaving", stayed);
+
+  // ---- custom field, created in the UI, set on several documents, filtered by
+  await p.goto(base + "/manage"); await p.click("button[role=tab]:has-text('Custom fields')"); await p.click("button:has-text('New custom field')");
+  await p.fill(".modal input[type=text]", "Betrag netto"); await p.selectOption(".modal select", "float"); await p.click(".modal button.primary"); await p.waitForSelector("td:has-text('Betrag netto')");
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  for (const n of [0, 1]) await p.locator("tbody input[type=checkbox]").nth(n).check();
+  await p.click(".bulk button:has-text('Custom field')"); await p.fill(".modal input[type=number]", "42.5"); await p.click(".modal button.primary"); await p.waitForSelector(".toast:has-text('Done')");
+  await p.click("button:has-text('More filters')"); await p.selectOption(".more form select", { label: "Betrag netto" }); await p.selectOption(".more select[aria-label=Condition]", "gte");
+  await p.fill(".more input[aria-label=Value]", "40"); await p.click(".more button:has-text('Apply')"); await p.waitForSelector(".active-filters"); await p.waitForTimeout(600);
+  check("custom field created, set in bulk and used as a filter", (await p.locator("table.docs tbody tr a").count()) === 2);
+  await p.click("button:has-text('Clear filters')"); await p.selectOption("select[aria-label='Document type']", "none"); await p.waitForTimeout(600);
+  check("filter for documents without a type", (await p.locator("table.docs tbody tr a").count()) === 3);
+
+  // ---- going through a list
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a"); await p.click("table.docs tbody tr a >> nth=0"); await p.waitForSelector(".queue");
+  await p.click(".queue button:has-text('Next')"); await p.waitForSelector(".queue:has-text('2 of 3')");
+  check("next document of the list", true);
 
   // ---- bulk edit, trash, restore
   await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
@@ -119,9 +147,12 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   check("recovery code signs in", true);
 
   // ---- admin: create a limited user and sign in as them
-  await p.goto(base + "/admin"); await p.click("button:has-text('New group')"); await p.waitForSelector("tr:has-text('Meine Ansicht')");
-  await p.click("tr:has-text('Meine Ansicht') button:has-text('Delete')"); await p.waitForSelector("td:has-text('No groups')");
-  check("group created and deleted", true);
+  await p.goto(base + "/admin"); await p.click("button:has-text('New group')"); await p.fill(".modal input[type=text]", "Buchhaltung");
+  await p.check(".modal input[aria-label='view Tasks']"); await p.click(".modal button.primary"); await p.waitForSelector("tr:has-text('Buchhaltung')");
+  await p.click("tr:has-text('Buchhaltung') button:has-text('Edit')"); await p.waitForSelector(".modal");
+  check("group created with its permissions", (await p.isChecked(".modal input[aria-label='view Tasks']")) && !(await p.isChecked(".modal input[aria-label='delete Tasks']")));
+  await p.click(".modal button:has-text('Cancel')"); await p.click("tr:has-text('Buchhaltung') button:has-text('Delete')"); await p.waitForSelector("td:has-text('No groups')");
+  check("group deleted", true);
   await p.click("button:has-text('New user')");
   await p.fill(".modal input:not([type=password]):not([type=checkbox])", "erika"); await p.fill(".modal input[type=password]", "Erika-Passwort-1");
   await p.selectOption(".modal select", { label: "Read only" }); await p.click(".modal button.primary"); await p.waitForSelector("td:has-text('erika')");

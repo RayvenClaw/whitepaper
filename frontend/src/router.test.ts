@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { match, navigate, params, path } from "./router";
+import { match, navigate, params, path, setGuard } from "./router";
 
 describe("router", () => {
   beforeAll(() => {
@@ -22,5 +22,24 @@ describe("router", () => {
     navigate("/tags", true);
     expect(location.pathname).toBe("/tags");
     expect(params().get("page")).toBeNull();
+  });
+});
+
+describe("leaving a page with unsaved input", () => {
+  beforeAll(() => {
+    vi.stubGlobal("scrollTo", () => {});
+  });
+
+  it("stays while the guard says no", () => {
+    navigate("/documents/1");
+    setGuard(() => false);
+    expect(navigate("/tasks")).toBe(false);
+    expect(path.value).toBe("/documents/1");
+    // the Back button has already changed the address
+    history.replaceState(null, "", "/tasks");
+    dispatchEvent(new PopStateEvent("popstate"));
+    expect([path.value, location.pathname]).toEqual(["/documents/1", "/documents/1"]);
+    setGuard(null);
+    expect(navigate("/tasks")).toBe(true);
   });
 });

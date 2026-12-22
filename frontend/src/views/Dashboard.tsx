@@ -1,6 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, type Doc, type Page } from "../api";
-import { can, tags } from "../session";
+import { api, type Doc, type Page, qs, type SavedView } from "../api";
+import { navigate } from "../router";
+import { toApi, viewFilters, viewHref, viewOrder } from "../rules";
+import { can, dashboardViews, queue, savedViews, tags } from "../session";
 import { fmtDate, Link, Thumb } from "../ui";
 
 interface Stats {
@@ -16,6 +18,7 @@ interface Stats {
 export default function Dashboard() {
   const [stats, setStats] = useState<Stats>();
   const [inbox, setInbox] = useState<Doc[]>([]);
+  const [inboxIds, setInboxIds] = useState<number[]>([]);
   const [recent, setRecent] = useState<Doc[]>([]);
   useEffect(() => {
     api<Stats>("/api/statistics/")
@@ -23,24 +26,19 @@ export default function Dashboard() {
       .catch(() => {});
     if (can("view_document")) {
       api<Page<Doc>>("/api/documents/?is_in_inbox=true&ordering=-added&page_size=8&fields=id,title,added,created")
-        .then((r) => setInbox(r.results))
+        .then((r) => {
+          setInbox(r.results);
+          setInboxIds(r.all?.length ? r.all : r.results.map((d) => d.id));
+        })
         .catch(() => {});
       api<Page<Doc>>("/api/documents/?ordering=-added&page_size=8&fields=id,title,added,created")
         .then((r) => setRecent(r.results))
         .catch(() => {});
     }
   }, []);
-  const row = (d: Doc) => (
-    <li key={d.id}>
-      <Link href={`/documents/${d.id}`}>
-        <Thumb id={d.id} title={d.title} />
-        <span>
-          {d.title}
-          <small>{fmtDate(d.added)}</small>
-        </span>
-      </Link>
-    </li>
-  );
+  const openInbox = () => {
+    queue.value = { ids: inboxIds, href: "/documents?inbox=true&ordering=-added" };
+  };
   return (
     <>
       <h1>Dashboard</h1>
@@ -76,15 +74,38 @@ export default function Dashboard() {
       )}
       {tags.value.some((t) => t.is_inbox_tag) && (
         <section>
-          <h2>Inbox</h2>
-          <ul class="cards">{inbox.length ? inbox.map(row) : <li class="muted">Nothing in the inbox.</li>}</ul>
+          <div class="row heading">
+            <h2>Inbox</h2>
+            {inbox.length > 0 && (
+              <button
+                onClick={() => {
+                  openInbox();
+                  navigate(`/documents/${inboxIds[0]}`);
+                }}
+              >
+                Go through inbox
+              </button>
+            )}
+          </div>
+          <ul class="cards">
+            {inbox.length ? (
+              inbox.map((d) => <Card key={d.id} d={d} onFollow={openInbox} />)
+            ) : (
+              <li class="muted">Nothing in the inbox.</li>
+            )}
+          </ul>
         </section>
       )}
+      {savedViews.value
+        .filter((v) => dashboardViews().includes(v.id))
+        .map((v) => (
+          <ViewSection key={v.id} v={v} />
+        ))}
       <section>
         <h2>Recently added</h2>
         <ul class="cards">
           {recent.length ? (
-            recent.map(row)
+            recent.map((d) => <Card key={d.id} d={d} onFollow={() => (queue.value = null)} />)
           ) : (
             <li class="muted">
               No documents yet.
@@ -99,5 +120,51 @@ export default function Dashboard() {
         </ul>
       </section>
     </>
+  );
+}
+
+function Card({ d, onFollow }: { d: Doc; onFollow: () => void }) {
+  return (
+    <li>
+      <Link href={`/documents/${d.id}`} onFollow={onFollow}>
+        <Thumb id={d.id} title={d.title} />
+        <span>
+          {d.title}
+          <small>{fmtDate(d.added)}</small>
+        </span>
+      </Link>
+    </li>
+  );
+}
+
+/** The first documents of a saved view (chosen under Manage → Saved views). */
+function ViewSection({ v }: { v: SavedView }) {
+  const [data, setData] = useState<Page<Doc>>();
+  const href = viewHref(v);
+  useEffect(() => {
+    const query = { ...toApi(viewFilters(v)), ordering: viewOrder(v), page_size: 8, fields: "id,title,added,created" };
+    api<Page<Doc>>(`/api/documents/?${qs(query)}`)
+      .then(setData)
+      .catch(() => {});
+  }, [href]);
+  return (
+    <section>
+      <div class="row heading">
+        <h2>{v.name}</h2>
+        {data && <Link href={href}>Show all {data.count}</Link>}
+      </div>
+      <ul class="cards">
+        {data?.results.map((d) => (
+          <Card
+            key={d.id}
+            d={d}
+            onFollow={() => {
+              queue.value = { ids: data.all?.length ? data.all : data.results.map((x) => x.id), href };
+            }}
+          />
+        ))}
+        {data && !data.results.length && <li class="muted">No documents.</li>}
+      </ul>
+    </section>
   );
 }

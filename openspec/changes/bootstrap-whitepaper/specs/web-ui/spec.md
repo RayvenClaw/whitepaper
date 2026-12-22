@@ -14,6 +14,27 @@ The UI SHALL provide: login, dashboard (inbox + saved views + stats), document l
 - **WHEN** a user drops a PDF
 - **THEN** progress is shown, then a link to the new document where metadata can be edited
 
+### Requirement: Filters and saved views
+The document list SHALL filter by text, several tags, missing tag/correspondent/type/storage path, excluded tags, document date range and one custom field condition, keep all filters in the URL, and store them as paperless-ngx filter rules. Rules of a saved view without a form field SHALL still be applied and shown; rules the server cannot apply SHALL be named as not applied. A search SHALL sort by relevance unless the user chose another order.
+
+#### Scenario: View from another client
+- **WHEN** a saved view has a rule the filter form does not offer, e.g. "correspondent is one of"
+- **THEN** the list applies it and shows it as an active filter
+
+### Requirement: Reviewing documents
+A document opened from a list SHALL offer the previous and next one of that list, saving and moving on in one step, and removing the inbox tag; suggestions from the matching rules SHALL be applied with one click. Leaving with unsaved input SHALL ask first.
+
+#### Scenario: Unsaved title
+- **WHEN** a user changes the title and follows a link without saving
+- **THEN** the UI asks, and stays with the input intact if the user declines
+
+### Requirement: File tools and sharing
+The UI SHALL offer turning, deleting, splitting and merging pages and reading the text again, each asking first where the stored file or text changes; share links with an end date that can be listed and revoked; and permissions of documents, users and groups within what the server lets the account grant.
+
+#### Scenario: Turned scan
+- **WHEN** a user turns the pages of a scanned PDF
+- **THEN** the preview shows them turned and the text stays searchable
+
 ### Requirement: Lean and accessible
 Initial JS SHALL be ≤ 150 KB gzipped, routes code-split, UI keyboard-navigable (WCAG 2.2 AA), light/dark themes, English strings via a simple catalog designed for later i18n.
 

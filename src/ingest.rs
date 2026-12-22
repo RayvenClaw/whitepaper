@@ -323,6 +323,43 @@ fn decode_tiff_pages(bytes: &[u8]) -> Result<Vec<Src>> {
     Ok(out)
 }
 
+/// Clockwise quarter turns a PDF page is shown with (`/Rotate`, which pages inherit).
+pub fn pdf_turns(doc: &lopdf::Document, page: lopdf::ObjectId) -> u8 {
+    let mut cur = page;
+    for _ in 0..16 {
+        let Ok(d) = doc.get_dictionary(cur) else {
+            break;
+        };
+        if let Ok(r) = d.get(b"Rotate").and_then(|o| o.as_i64()) {
+            return (r.rem_euclid(360) / 90) as u8;
+        }
+        match d.get(b"Parent").and_then(|p| p.as_reference()) {
+            Ok(p) => cur = p,
+            Err(_) => break,
+        }
+    }
+    0
+}
+
+fn turned(img: &DynamicImage, turns: u8) -> DynamicImage {
+    match turns {
+        1 => img.rotate90(),
+        2 => img.rotate180(),
+        3 => img.rotate270(),
+        _ => img.clone(),
+    }
+}
+
+/// Size of the page as it is shown, in points.
+fn pdf_page_size(doc: &lopdf::Document, page: lopdf::ObjectId) -> Option<(f32, f32)> {
+    let (w, h) = pdf_mediabox(doc, page)?;
+    Some(if pdf_turns(doc, page) % 2 == 1 {
+        (h, w)
+    } else {
+        (w, h)
+    })
+}
+
 fn pdf_mediabox(doc: &lopdf::Document, page: lopdf::ObjectId) -> Option<(f32, f32)> {
     let mut cur = page;
     for _ in 0..16 {
@@ -345,18 +382,27 @@ fn pdf_mediabox(doc: &lopdf::Document, page: lopdf::ObjectId) -> Option<(f32, f3
     None
 }
 
+/// The scan a page consists of, the way round the page shows it.
 fn pdf_page_image(doc: &lopdf::Document, page: lopdf::ObjectId) -> Result<Src> {
+    let mut s = embedded_image(doc, page)?;
+    let turns = pdf_turns(doc, page);
+    if turns != 0 {
+        s.img = turned(&s.img, turns);
+        s.jpeg = None;
+    }
+    s.size_pt = pdf_page_size(doc, page);
+    Ok(s)
+}
+
+fn embedded_image(doc: &lopdf::Document, page: lopdf::ObjectId) -> Result<Src> {
     let imgs = doc.get_page_images(page)?;
     let best = imgs
         .iter()
         .max_by_key(|i| i.width * i.height)
         .ok_or_else(|| anyhow!("page has no embedded image"))?;
     let filters = best.filters.clone().unwrap_or_default();
-    let size_pt = pdf_mediabox(doc, page);
     if filters.last().map(String::as_str) == Some("DCTDecode") && filters.len() == 1 {
-        let mut s = decode_image(best.content)?;
-        s.size_pt = size_pt;
-        return Ok(s);
+        return decode_image(best.content);
     }
     let stream = doc.get_object(best.id)?.as_stream()?;
     let raw = stream
@@ -375,7 +421,7 @@ fn pdf_page_image(doc: &lopdf::Document, page: lopdf::ObjectId) -> Result<Src> {
     Ok(Src {
         img,
         jpeg: None,
-        size_pt,
+        size_pt: None,
     })
 }
 
@@ -429,14 +475,7 @@ pub fn extract(st: &AppState, bytes: &[u8], mime: &str, name: &str) -> Result<Ex
         match &eng {
             Some(e) => match e.recognize(&s.img, dpi_for(&s.img) as u32) {
                 Ok((o, 0)) => (o, s.img.clone(), s.jpeg.clone()),
-                Ok((o, turns)) => {
-                    let rotated = match turns {
-                        1 => s.img.rotate90(),
-                        2 => s.img.rotate180(),
-                        _ => s.img.rotate270(),
-                    };
-                    (o, rotated, None)
-                }
+                Ok((o, turns)) => (o, turned(&s.img, turns), None),
                 Err(err) => {
                     notes.push(format!("OCR failed: {err:#}"));
                     (ocr::PageOcr::default(), s.img.clone(), s.jpeg.clone())
@@ -517,14 +556,19 @@ pub fn extract(st: &AppState, bytes: &[u8], mime: &str, name: &str) -> Result<Ex
                         .map(|img| Src {
                             img,
                             jpeg: None,
-                            size_pt: pdf_mediabox(&doc, *pid),
+                            size_pt: pdf_page_size(&doc, *pid),
                         })
                         .map_err(|r| anyhow!("{e:#}; rasterising failed: {r:#}"))
                 });
                 match src {
                     Ok(src) => {
                         let (o, img, jpeg) = ocr_page(&src, &mut notes);
-                        ocred.push((o, img, jpeg, src.size_pt));
+                        // turned upright by a quarter: the page turns with its image
+                        let quarter = img.width() != src.img.width();
+                        let size = src
+                            .size_pt
+                            .map(|(w, h)| if quarter { (h, w) } else { (w, h) });
+                        ocred.push((o, img, jpeg, size));
                     }
                     Err(e) => {
                         notes.push(format!("page not OCR'd: {e:#}"));
@@ -1155,5 +1199,30 @@ mod tests {
         assert!(glob_match("._*", "._foo"));
         assert!(glob_match("@eaDir/*", "@eaDir/x"));
         assert!(!glob_match("Thumbs.db", "a.pdf"));
+    }
+    /// A scan is read the way round its page is shown, also when the rotation is inherited.
+    #[test]
+    fn scans_follow_the_page_rotation() {
+        let mut img = image::RgbImage::from_pixel(40, 20, image::Rgb([255, 255, 255]));
+        img.put_pixel(0, 0, image::Rgb([0, 0, 0]));
+        let page = PdfPage {
+            img: DynamicImage::ImageRgb8(img),
+            jpeg: None,
+            words: vec![],
+            size_pt: Some((400.0, 200.0)),
+            dpi: 72.0,
+        };
+        let pdf = pdfgen::build(&[page], "t").unwrap();
+        let mut doc = lopdf::Document::load_mem(&pdf).unwrap();
+        let id = doc.get_pages()[&1];
+        let s = pdf_page_image(&doc, id).unwrap();
+        assert_eq!((s.img.width(), s.size_pt), (40, Some((400.0, 200.0))));
+        let parent = doc.get_dictionary(id).unwrap().get(b"Parent").unwrap();
+        let parent = parent.as_reference().unwrap();
+        doc.get_dictionary_mut(parent).unwrap().set("Rotate", 90);
+        let s = pdf_page_image(&doc, id).unwrap();
+        assert_eq!((s.img.width(), s.size_pt), (20, Some((200.0, 400.0))));
+        // clockwise: the top left corner is now at the top right
+        assert_eq!(s.img.to_rgb8().get_pixel(19, 0).0, [0, 0, 0]);
     }
 }

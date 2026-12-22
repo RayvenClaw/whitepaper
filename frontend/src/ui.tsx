@@ -1,7 +1,7 @@
 import { signal } from "@preact/signals";
 import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { blobUrl } from "./api";
+import { blobUrl, fileUrl } from "./api";
 import { navigate } from "./router";
 
 export const toasts = signal<{ id: number; msg: string; error?: boolean }[]>([]);
@@ -88,12 +88,15 @@ export function Link({
   children,
   class: c,
   current,
+  onFollow,
 }: {
   href: string;
   children: ComponentChildren;
   class?: string;
   /** This link is the page being shown (navigation menus). */
   current?: boolean;
+  /** Runs just before the page changes. */
+  onFollow?: () => void;
 }) {
   return (
     <a
@@ -103,6 +106,7 @@ export function Link({
       onClick={(e: MouseEvent) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
         e.preventDefault();
+        onFollow?.();
         navigate(href);
       }}
     >
@@ -113,15 +117,16 @@ export function Link({
 
 export function Thumb({ id, title }: { id: number; title: string }) {
   const [src, setSrc] = useState<string>();
+  const url = fileUrl(id, "thumb");
   useEffect(() => {
     let on = true;
-    blobUrl(`/api/documents/${id}/thumb/`)
+    blobUrl(url)
       .then((u) => on && setSrc(u))
       .catch(() => {});
     return () => {
       on = false;
     };
-  }, [id]);
+  }, [url]);
   return src ? <img class="thumb" src={src} alt={title} loading="lazy" /> : <div class="thumb ph" aria-hidden="true" />;
 }
 
@@ -225,6 +230,13 @@ export function Pager({
     </nav>
   );
 }
+
+export const fmtBytes = (n: number) => {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  for (; n >= 1024 && i < units.length - 1; i++) n /= 1024;
+  return `${n.toLocaleString([], { maximumFractionDigits: n < 10 && i ? 1 : 0 })} ${units[i]}`;
+};
 
 /** A bare date ("2025-01-15") is that day everywhere; `new Date` would read it as UTC and show the day before in America. */
 export const fmtDate = (s: string | null | undefined) =>

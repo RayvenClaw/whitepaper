@@ -1,77 +1,166 @@
-import { useEffect, useState } from "preact/hooks";
-import { api, blobUrl, type Doc, download } from "../api";
-import { navigate } from "../router";
-import { can, correspondents, customFields, docTypes, loadEntities, storagePaths, tags } from "../session";
-import { attempt, errMsg, fmtDate, toast } from "../ui";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { api, blobUrl, type Doc, download, fileChanged, fileUrl, type Page } from "../api";
+import { CfInput } from "../cf";
+import { parsePages } from "../pages";
+import { navigate, setGuard } from "../router";
+import {
+  can,
+  correspondents,
+  customFields,
+  docTypes,
+  loadEntities,
+  me,
+  nameOf,
+  queue,
+  storagePaths,
+  tags,
+} from "../session";
+import { Permissions, ShareLinks } from "../sharing";
+import { attempt, errMsg, fmtDate, Link, Modal, Thumb, toast } from "../ui";
 
+const toForm = (d: Doc): Partial<Doc> => ({
+  title: d.title,
+  created: d.created_date,
+  correspondent: d.correspondent,
+  document_type: d.document_type,
+  storage_path: d.storage_path,
+  tags: d.tags,
+  archive_serial_number: d.archive_serial_number,
+  custom_fields: d.custom_fields,
+});
+/** For comparing: the order of tags carries no meaning. */
+const snapshot = (f: Partial<Doc>) => JSON.stringify({ ...f, tags: [...(f.tags ?? [])].sort((a, b) => a - b) });
+
+/** Where this document stands in the list it was opened from. */
+function QueueNav({ id }: { id: number }) {
+  const q = queue.value;
+  const at = q ? q.ids.indexOf(id) : -1;
+  if (!q || at < 0) return null;
+  const go = (n: number) => navigate(`/documents/${q.ids[n]}`);
+  return (
+    <nav class="queue" aria-label="Documents in this list">
+      <Link href={q.href}>Back to list</Link>
+      <span class="muted">
+        {at + 1} of {q.ids.length}
+      </span>
+      <button disabled={at === 0} onClick={() => go(at - 1)}>
+        ‹ Previous
+      </button>
+      <button disabled={at + 1 >= q.ids.length} onClick={() => go(at + 1)}>
+        Next ›
+      </button>
+    </nav>
+  );
+}
+
+/** Drawn anew for every document (see `show` in main.tsx), so `id` never changes here. */
 export default function DocDetail({ id }: { id: number }) {
   const [doc, setDoc] = useState<Doc>();
   const [form, setForm] = useState<Partial<Doc>>({});
   const [src, setSrc] = useState<string>();
-  const [mime, setMime] = useState("application/pdf");
+  const [rev, setRev] = useState(0);
   const [note, setNote] = useState("");
-  const [shareUrl, setShareUrl] = useState("");
   const [failed, setFailed] = useState("");
   const [noPreview, setNoPreview] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [processing, setProcessing] = useState(false);
+  const [dialog, setDialog] = useState<"share" | "permissions" | null>(null);
+  const [phoneTab, setPhoneTab] = useState<"details" | "preview">("details");
+  const alive = useRef(true);
+  const base = useRef("");
+  const modified = useRef("");
+  const dirty = useRef(false);
+  dirty.current = !!doc && (snapshot(form) !== base.current || !!note.trim());
 
-  const load = () =>
-    api<Doc>(`/api/documents/${id}/`)
-      .then((d) => {
-        setDoc(d);
-        document.title = `${d.title} · whitepaper`;
-        setForm({
-          title: d.title,
-          created: d.created_date,
-          correspondent: d.correspondent,
-          document_type: d.document_type,
-          storage_path: d.storage_path,
-          tags: d.tags,
-          archive_serial_number: d.archive_serial_number,
-          custom_fields: d.custom_fields,
-        });
-      })
-      .catch((e) => setFailed(errMsg(e)));
+  /** Take over what the server has; the form too, unless it holds unsaved input. */
+  const adopt = (d: Doc, keepForm = false) => {
+    setDoc(d);
+    modified.current = d.modified;
+    document.title = `${d.title} · whitepaper`;
+    if (keepForm) return;
+    const f = toForm(d);
+    setForm(f);
+    base.current = snapshot(f);
+  };
   useEffect(() => {
-    setDoc(undefined);
-    setSrc(undefined);
-    setShareUrl("");
-    setNote("");
-    setFailed("");
-    setNoPreview(false);
-    void load();
-  }, [id]);
+    api<Doc>(`/api/documents/${id}/`)
+      .then((d) => alive.current && adopt(d))
+      .catch((e) => setFailed(errMsg(e)));
+    setGuard(() => !dirty.current || confirm("Leave without saving your changes?"));
+    const unload = (e: BeforeUnloadEvent) => {
+      if (dirty.current) e.preventDefault();
+    };
+    addEventListener("beforeunload", unload);
+    return () => {
+      alive.current = false;
+      setGuard(null);
+      removeEventListener("beforeunload", unload);
+    };
+  }, []);
   useEffect(() => {
     if (!doc) return;
-    blobUrl(`/api/documents/${id}/preview/`)
-      .then(setSrc)
-      .catch(() => setNoPreview(true));
-    setMime(doc.archived_file_name || !doc.mime_type.startsWith("image/") ? "application/pdf" : doc.mime_type);
-  }, [doc?.id]);
+    let on = true;
+    setNoPreview(false);
+    blobUrl(fileUrl(id, "preview"))
+      .then((u) => on && setSrc(u))
+      .catch(() => on && setNoPreview(true));
+    return () => {
+      on = false;
+    };
+  }, [doc?.id, rev]);
 
   if (failed)
     return (
       <>
+        <QueueNav id={id} />
         <h1>Document #{id}</h1>
         <p class="err">{failed}</p>
       </>
     );
   if (!doc) return <p class="muted">Loading…</p>;
+  const isImage = !doc.archived_file_name && doc.mime_type.startsWith("image/");
   const edit = doc.user_can_change && can("change_document");
+  const mine = !!me.value?.user.is_superuser || doc.owner === null || doc.owner === me.value?.user.id;
   const set = <K extends keyof Doc>(k: K, v: Doc[K] | null) => setForm((cur) => ({ ...cur, [k]: v }));
   const num = (v: string) => (v === "" ? null : Number(v));
-  const save = async () => {
+  const at = queue.value ? queue.value.ids.indexOf(id) : -1;
+  const following = at >= 0 ? queue.value?.ids[at + 1] : undefined;
+
+  const save = async (patch: Partial<Doc> = {}) => {
+    setBusy(true);
     try {
-      setDoc(await api<Doc>(`/api/documents/${id}/`, { method: "PATCH", json: form }));
+      adopt(await api<Doc>(`/api/documents/${id}/`, { method: "PATCH", json: { ...form, ...patch } }));
       toast("Saved");
+      return true;
     } catch (e) {
       toast(errMsg(e), true);
+      return false;
+    } finally {
+      setBusy(false);
     }
+  };
+  /** On to the next document of the list, or back to the list after the last one. */
+  const onward = () => {
+    // the form is saved; an unfinished note still asks
+    dirty.current = !!note.trim();
+    if (following) navigate(`/documents/${following}`);
+    else navigate(queue.value && at >= 0 ? queue.value.href : "/documents");
+  };
+  const inboxTags = tags.value.filter((t) => t.is_inbox_tag).map((t) => t.id);
+  const inInbox = !!form.tags?.some((t) => inboxTags.includes(t));
+  const done = async () => {
+    const ok = await save({ tags: form.tags?.filter((t) => !inboxTags.includes(t)) });
+    if (ok && at >= 0) onward();
   };
   const del = async () => {
     if (!confirm("Move this document to the trash?")) return;
     try {
       await api(`/api/documents/${id}/`, { method: "DELETE" });
-      navigate("/documents");
+      dirty.current = false;
+      setNote("");
+      setGuard(null);
+      onward();
+      if (queue.value) queue.value = { ...queue.value, ids: queue.value.ids.filter((x) => x !== id) };
     } catch (e) {
       toast(errMsg(e), true);
     }
@@ -93,17 +182,6 @@ export default function DocDetail({ id }: { id: number }) {
       setDoc({ ...doc, notes });
     });
   const original = doc.original_file_name ?? doc.title;
-  const share = async () => {
-    try {
-      const s = await api<{ slug: string }>("/api/share_links/", {
-        method: "POST",
-        json: { document: id, file_version: "archive" },
-      });
-      setShareUrl(`${location.origin}/share/${s.slug}`);
-    } catch (e) {
-      toast(errMsg(e), true);
-    }
-  };
   const newEntity = async (kind: "tags" | "correspondents" | "document_types") => {
     const name = prompt("Name");
     if (!name) return;
@@ -117,88 +195,27 @@ export default function DocDetail({ id }: { id: number }) {
       toast(errMsg(e), true);
     }
   };
-  const cfs = form.custom_fields ?? [];
-  const setCf = (field: number, value: unknown) =>
-    set(
-      "custom_fields",
-      cfs.map((c) => (c.field === field ? { ...c, value } : c)),
-    );
-  const cfInput = (field: number, value: unknown) => {
-    const def = customFields.value.find((f) => f.id === field);
-    const on = (v: unknown) => setCf(field, v);
-    const str = value == null ? "" : String(value);
-    switch (def?.data_type) {
-      case "boolean":
-        return (
-          <input
-            type="checkbox"
-            checked={!!value}
-            disabled={!edit}
-            onChange={(e) => on((e.target as HTMLInputElement).checked)}
-          />
-        );
-      case "integer":
-      case "float":
-        return (
-          <input
-            type="number"
-            step={def.data_type === "float" ? "any" : "1"}
-            value={str}
-            disabled={!edit}
-            onInput={(e) => {
-              const v = (e.target as HTMLInputElement).value;
-              on(v === "" ? null : Number(v));
-            }}
-          />
-        );
-      case "date":
-        return (
-          <input
-            type="date"
-            value={str}
-            disabled={!edit}
-            onInput={(e) => on((e.target as HTMLInputElement).value || null)}
-          />
-        );
-      case "select":
-        return (
-          <select value={str} disabled={!edit} onChange={(e) => on((e.target as HTMLSelectElement).value || null)}>
-            <option value="">—</option>
-            {(def.extra_data?.select_options ?? []).map((o) => (
-              <option value={o.id}>{o.label}</option>
-            ))}
-          </select>
-        );
-      case "documentlink":
-        return (
-          <input
-            value={Array.isArray(value) ? value.join(", ") : ""}
-            disabled={!edit}
-            placeholder="document ids, comma separated"
-            onInput={(e) =>
-              on(
-                (e.target as HTMLInputElement).value
-                  .split(",")
-                  .map((x) => Number(x.trim()))
-                  .filter((x) => x > 0),
-              )
-            }
-          />
-        );
-      default:
-        return def?.data_type === "url" ? (
-          <input type="url" value={str} disabled={!edit} onInput={(e) => on((e.target as HTMLInputElement).value)} />
-        ) : (
-          <input
-            type="text"
-            value={str}
-            disabled={!edit}
-            onInput={(e) => on((e.target as HTMLInputElement).value)}
-            placeholder={def?.data_type === "monetary" ? "EUR12.50" : ""}
-          />
-        );
+  /** The server changed the file and reads its text again in the background: follow until that is done. */
+  const follow = async () => {
+    const refresh = () => {
+      fileChanged(id);
+      setRev((r) => r + 1);
+    };
+    refresh();
+    setProcessing(true);
+    for (let i = 0; i < 90 && alive.current; i++) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const d = await api<Doc>(`/api/documents/${id}/`).catch(() => null);
+      if (!alive.current || !d || d.modified === modified.current) continue;
+      adopt(d, dirty.current);
+      refresh();
+      break;
     }
+    // also when the user has left: the list's thumbnail is another one now
+    fileChanged(id);
+    if (alive.current) setProcessing(false);
   };
+  const cfs = form.custom_fields ?? [];
   const sel = (
     label: string,
     value: number | null | undefined,
@@ -230,225 +247,516 @@ export default function DocDetail({ id }: { id: number }) {
   );
 
   return (
-    <div class="detail">
-      <section class="preview">
-        {src ? (
-          mime.startsWith("image/") ? (
-            <img src={src} alt={doc.title} />
+    <>
+      <QueueNav id={id} />
+      <div class="seg phone-only" role="group" aria-label="Show">
+        {(["details", "preview"] as const).map((t) => (
+          <button key={t} aria-pressed={phoneTab === t} onClick={() => setPhoneTab(t)}>
+            {t === "details" ? "Details" : "Preview"}
+          </button>
+        ))}
+      </div>
+      <div class={`detail show-${phoneTab}`}>
+        <section class="preview">
+          {src && !noPreview ? (
+            isImage ? (
+              <img src={src} alt={doc.title} />
+            ) : (
+              <iframe src={src} title={doc.title} />
+            )
           ) : (
-            <iframe src={src} title={doc.title} />
-          )
-        ) : (
-          <p class="muted">{noPreview ? "No preview available." : "Loading preview…"}</p>
-        )}
-      </section>
-      <section class="meta">
-        <h1>{doc.title}</h1>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            void save();
-          }}
-        >
-          <label>
-            Title
-            <input
-              value={form.title ?? ""}
-              disabled={!edit}
-              maxLength={128}
-              onInput={(e) => set("title", (e.target as HTMLInputElement).value)}
-            />
-          </label>
-          <label>
-            Created
-            <input
-              type="date"
-              value={form.created ?? ""}
-              disabled={!edit}
-              onInput={(e) => set("created", (e.target as HTMLInputElement).value)}
-            />
-          </label>
-          <label>
-            Archive serial number
-            <input
-              type="number"
-              value={form.archive_serial_number ?? ""}
-              disabled={!edit}
-              onInput={(e) => set("archive_serial_number", num((e.target as HTMLInputElement).value))}
-            />
-          </label>
-          {sel(
-            "Correspondent",
-            form.correspondent,
-            correspondents.value,
-            (v) => set("correspondent", v),
-            () => newEntity("correspondents"),
+            <p class="muted">{noPreview ? "No preview available." : "Loading preview…"}</p>
           )}
-          {sel(
-            "Document type",
-            form.document_type,
-            docTypes.value,
-            (v) => set("document_type", v),
-            () => newEntity("document_types"),
+        </section>
+        <section class="meta">
+          <h1>{doc.title}</h1>
+          {edit && (
+            <Suggestions
+              id={id}
+              form={form}
+              onTag={(t) => setForm((cur) => ({ ...cur, tags: [...(cur.tags ?? []), t] }))}
+              onSet={set}
+            />
           )}
-          {sel("Storage path", form.storage_path, storagePaths.value, (v) => set("storage_path", v))}
-          <fieldset>
-            <legend>
-              Tags{" "}
-              {edit && (
-                <button type="button" title="New tag" aria-label="New tag" onClick={() => newEntity("tags")}>
-                  +
-                </button>
-              )}
-            </legend>
-            <div class="chips">
-              {tags.value.map((t) => {
-                const on = form.tags?.includes(t.id);
-                return (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void save();
+            }}
+          >
+            <label>
+              Title
+              <input
+                value={form.title ?? ""}
+                disabled={!edit}
+                maxLength={128}
+                onInput={(e) => set("title", (e.target as HTMLInputElement).value)}
+              />
+            </label>
+            <label>
+              Created
+              <input
+                type="date"
+                value={form.created ?? ""}
+                disabled={!edit}
+                onInput={(e) => set("created", (e.target as HTMLInputElement).value)}
+              />
+            </label>
+            <label>
+              Archive serial number
+              <span class="row">
+                <input
+                  type="number"
+                  value={form.archive_serial_number ?? ""}
+                  disabled={!edit}
+                  onInput={(e) => set("archive_serial_number", num((e.target as HTMLInputElement).value))}
+                />
+                {edit && form.archive_serial_number == null && (
                   <button
                     type="button"
-                    key={t.id}
-                    class={`chip${on ? " on" : ""}`}
-                    aria-pressed={!!on}
-                    disabled={!edit}
-                    style={{ "--chip-bg": t.color, "--chip-fg": t.text_color }}
                     onClick={() =>
-                      set("tags", on ? form.tags!.filter((x) => x !== t.id) : [...(form.tags ?? []), t.id])
+                      attempt(async () => set("archive_serial_number", await api<number>("/api/documents/next_asn/")))
                     }
                   >
-                    {t.name}
+                    Next free
                   </button>
-                );
-              })}
-            </div>
-          </fieldset>
-          {(cfs.length > 0 || (edit && customFields.value.length > 0)) && (
+                )}
+              </span>
+            </label>
+            {sel(
+              "Correspondent",
+              form.correspondent,
+              correspondents.value,
+              (v) => set("correspondent", v),
+              () => newEntity("correspondents"),
+            )}
+            {sel(
+              "Document type",
+              form.document_type,
+              docTypes.value,
+              (v) => set("document_type", v),
+              () => newEntity("document_types"),
+            )}
+            {sel("Storage path", form.storage_path, storagePaths.value, (v) => set("storage_path", v))}
             <fieldset>
-              <legend>Custom fields</legend>
-              {cfs.map((c) => (
-                <div class="cf" key={c.field}>
-                  <label>
-                    {customFields.value.find((f) => f.id === c.field)?.name ?? `#${c.field}`}
-                    {cfInput(c.field, c.value)}
-                  </label>
-                  {edit && (
+              <legend>
+                Tags{" "}
+                {edit && (
+                  <button type="button" title="New tag" aria-label="New tag" onClick={() => newEntity("tags")}>
+                    +
+                  </button>
+                )}
+              </legend>
+              <div class="chips">
+                {tags.value.map((t) => {
+                  const on = form.tags?.includes(t.id);
+                  return (
                     <button
                       type="button"
-                      aria-label="Remove field"
+                      key={t.id}
+                      class={`chip${on ? " on" : ""}`}
+                      aria-pressed={!!on}
+                      disabled={!edit}
+                      style={{ "--chip-bg": t.color, "--chip-fg": t.text_color }}
                       onClick={() =>
-                        set(
-                          "custom_fields",
-                          cfs.filter((x) => x.field !== c.field),
-                        )
+                        set("tags", on ? form.tags!.filter((x) => x !== t.id) : [...(form.tags ?? []), t.id])
                       }
                     >
-                      ×
+                      {t.name}
                     </button>
-                  )}
-                </div>
-              ))}
-              {edit && customFields.value.some((f) => !cfs.some((c) => c.field === f.id)) && (
-                <select
-                  aria-label="Add custom field"
-                  onChange={(e) => {
-                    const v = Number((e.target as HTMLSelectElement).value);
-                    if (v) set("custom_fields", [...cfs, { field: v, value: null }]);
-                    (e.target as HTMLSelectElement).value = "";
-                  }}
-                >
-                  <option value="">Add field…</option>
-                  {customFields.value
-                    .filter((f) => !cfs.some((c) => c.field === f.id))
-                    .map((f) => (
-                      <option value={f.id}>{f.name}</option>
-                    ))}
-                </select>
-              )}
+                  );
+                })}
+              </div>
             </fieldset>
-          )}
-          {edit && (
-            <div class="row">
-              <button class="primary">Save</button>
-              {can("delete_document") && (
-                <button type="button" class="danger" onClick={del}>
-                  Delete
+            {(cfs.length > 0 || (edit && customFields.value.length > 0)) && (
+              <fieldset>
+                <legend>Custom fields</legend>
+                {cfs.map((c) => {
+                  const def = customFields.value.find((f) => f.id === c.field);
+                  return (
+                    <div class="cf" key={c.field}>
+                      <label>
+                        {def?.name ?? `#${c.field}`}
+                        <CfInput
+                          def={def}
+                          value={c.value}
+                          disabled={!edit}
+                          onChange={(value) =>
+                            setForm((cur) => ({
+                              ...cur,
+                              custom_fields: cur.custom_fields?.map((x) => (x.field === c.field ? { ...x, value } : x)),
+                            }))
+                          }
+                        />
+                      </label>
+                      {edit && (
+                        <button
+                          type="button"
+                          aria-label="Remove field"
+                          onClick={() =>
+                            set(
+                              "custom_fields",
+                              cfs.filter((x) => x.field !== c.field),
+                            )
+                          }
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+                {edit && customFields.value.some((f) => !cfs.some((c) => c.field === f.id)) && (
+                  <select
+                    aria-label="Add custom field"
+                    onChange={(e) => {
+                      const v = Number((e.target as HTMLSelectElement).value);
+                      if (v) set("custom_fields", [...cfs, { field: v, value: null }]);
+                      (e.target as HTMLSelectElement).value = "";
+                    }}
+                  >
+                    <option value="">Add field…</option>
+                    {customFields.value
+                      .filter((f) => !cfs.some((c) => c.field === f.id))
+                      .map((f) => (
+                        <option value={f.id}>{f.name}</option>
+                      ))}
+                  </select>
+                )}
+              </fieldset>
+            )}
+            {edit && (
+              <div class="row">
+                <button class="primary" disabled={busy}>
+                  Save
                 </button>
-              )}
-            </div>
-          )}
-        </form>
-        <div class="row">
-          <button
-            onClick={() =>
-              attempt(() =>
-                download(
-                  `/api/documents/${id}/download/`,
-                  doc.archived_file_name ? `${original.replace(/\.[^.]+$/, "")}.pdf` : original,
-                ),
-              )
-            }
-          >
-            Download
-          </button>
-          <button onClick={() => attempt(() => download(`/api/documents/${id}/download/?original=true`, original))}>
-            Download original
-          </button>
-          {can("add_sharelink") && <button onClick={share}>Share link</button>}
-        </div>
-        {shareUrl && (
-          <p>
-            <input
-              class="share"
-              readOnly
-              value={shareUrl}
-              onFocus={(e) => (e.target as HTMLInputElement).select()}
-              aria-label="Share link"
-            />
-          </p>
-        )}
-        <dl>
-          <dt>Added</dt>
-          <dd>{fmtDate(doc.added)}</dd>
-          <dt>Pages</dt>
-          <dd>{doc.page_count ?? "?"}</dd>
-          <dt>File</dt>
-          <dd>
-            {doc.original_file_name} ({doc.mime_type})
-          </dd>
-        </dl>
-        <details>
-          <summary>Notes ({doc.notes.length})</summary>
-          {doc.notes.map((n) => (
-            <div class="note" key={n.id}>
-              <p>{n.note}</p>
-              <small>
-                {n.user && `${n.user.username} · `}
-                {fmtDate(n.created)}
-              </small>
-              {edit && (
-                <button onClick={() => delNote(n.id)} aria-label="Delete note">
-                  ×
-                </button>
-              )}
-            </div>
-          ))}
-          {edit && (
-            <div class="row">
-              <textarea
-                value={note}
-                onInput={(e) => setNote((e.target as HTMLTextAreaElement).value)}
-                placeholder="Add a note"
-                aria-label="New note"
-              />
-              <button onClick={addNote}>Add</button>
-            </div>
-          )}
-        </details>
-        <details>
-          <summary>Content</summary>
-          <pre class="content">{doc.content || "(no text extracted)"}</pre>
-        </details>
-      </section>
+                {following && (
+                  <button type="button" disabled={busy} onClick={async () => (await save()) && onward()}>
+                    Save &amp; next
+                  </button>
+                )}
+                {inInbox && (
+                  <button type="button" disabled={busy} onClick={done} title="Saves and takes the inbox tag off">
+                    {following ? "Done, next" : "Remove from inbox"}
+                  </button>
+                )}
+                {can("delete_document") && (
+                  <button type="button" class="danger" disabled={busy} onClick={del}>
+                    Delete
+                  </button>
+                )}
+              </div>
+            )}
+          </form>
+          <div class="row">
+            <button
+              onClick={() =>
+                attempt(() =>
+                  download(
+                    `/api/documents/${id}/download/`,
+                    doc.archived_file_name ? `${original.replace(/\.[^.]+$/, "")}.pdf` : original,
+                  ),
+                )
+              }
+            >
+              Download
+            </button>
+            <button onClick={() => attempt(() => download(`/api/documents/${id}/download/?original=true`, original))}>
+              Download original
+            </button>
+            <a class="button" href={fileUrl(id, "preview")} target="_blank" rel="noopener">
+              Open
+            </a>
+            {(can("add_sharelink") || can("view_sharelink")) && (
+              <button onClick={() => setDialog("share")}>Share link</button>
+            )}
+            {edit && mine && <button onClick={() => setDialog("permissions")}>Permissions</button>}
+          </div>
+          <dl>
+            <dt>Added</dt>
+            <dd>{fmtDate(doc.added)}</dd>
+            <dt>Pages</dt>
+            <dd>{doc.page_count ?? "?"}</dd>
+            <dt>File</dt>
+            <dd>
+              {doc.original_file_name} ({doc.mime_type})
+            </dd>
+          </dl>
+          <details>
+            <summary>Notes ({doc.notes.length})</summary>
+            {doc.notes.map((n) => (
+              <div class="note" key={n.id}>
+                <p>{n.note}</p>
+                <small>
+                  {n.user && `${n.user.username} · `}
+                  {fmtDate(n.created)}
+                </small>
+                {edit && (
+                  <button onClick={() => delNote(n.id)} aria-label="Delete note">
+                    ×
+                  </button>
+                )}
+              </div>
+            ))}
+            {edit && (
+              <div class="row">
+                <textarea
+                  value={note}
+                  onInput={(e) => setNote((e.target as HTMLTextAreaElement).value)}
+                  placeholder="Add a note"
+                  aria-label="New note"
+                />
+                <button onClick={addNote}>Add</button>
+              </div>
+            )}
+          </details>
+          {edit && <FileTools doc={doc} processing={processing} onChanged={follow} />}
+          <Similar id={id} />
+          <details>
+            <summary>Content</summary>
+            <pre class="content">{doc.content || "(no text extracted)"}</pre>
+          </details>
+        </section>
+      </div>
+      {dialog === "share" && (
+        <Modal title="Share links" onClose={() => setDialog(null)}>
+          <ShareLinks document={id} />
+          <div class="row">
+            <button onClick={() => setDialog(null)}>Close</button>
+          </div>
+        </Modal>
+      )}
+      {dialog === "permissions" && (
+        <Permissions
+          ids={[id]}
+          onClose={() => setDialog(null)}
+          onSaved={() => {
+            api<Doc>(`/api/documents/${id}/`)
+              .then((d) => adopt(d, dirty.current))
+              // the owner may have given the document away
+              .catch(() => {
+                dirty.current = false;
+                navigate("/documents");
+              });
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+interface Suggested {
+  tags: number[];
+  correspondents: number[];
+  document_types: number[];
+  storage_paths: number[];
+  dates: string[];
+}
+/** What the matching rules and the classifier read from the text, as far as the form does not say it already. */
+function Suggestions({
+  id,
+  form,
+  onTag,
+  onSet,
+}: {
+  id: number;
+  form: Partial<Doc>;
+  onTag: (id: number) => void;
+  onSet: <K extends keyof Doc>(k: K, v: Doc[K]) => void;
+}) {
+  const [s, setS] = useState<Suggested>();
+  useEffect(() => {
+    api<Suggested>(`/api/documents/${id}/suggestions/`)
+      .then(setS)
+      .catch(() => {});
+  }, []);
+  if (!s) return null;
+  const known = (list: { id: number }[], x: number) => list.some((e) => e.id === x);
+  const chips: [string, () => void][] = [
+    ...s.tags
+      .filter((t) => !form.tags?.includes(t) && known(tags.value, t))
+      .map((t): [string, () => void] => [`Tag: ${nameOf(tags.value, t)}`, () => onTag(t)]),
+    ...s.correspondents
+      .filter((x) => x !== form.correspondent && known(correspondents.value, x))
+      .map((x): [string, () => void] => [
+        `Correspondent: ${nameOf(correspondents.value, x)}`,
+        () => onSet("correspondent", x),
+      ]),
+    ...s.document_types
+      .filter((x) => x !== form.document_type && known(docTypes.value, x))
+      .map((x): [string, () => void] => [`Type: ${nameOf(docTypes.value, x)}`, () => onSet("document_type", x)]),
+    ...s.storage_paths
+      .filter((x) => x !== form.storage_path && known(storagePaths.value, x))
+      .map((x): [string, () => void] => [
+        `Storage path: ${nameOf(storagePaths.value, x)}`,
+        () => onSet("storage_path", x),
+      ]),
+    ...s.dates
+      .filter((d) => d !== form.created)
+      .map((d): [string, () => void] => [`Date: ${fmtDate(d)}`, () => onSet("created", d)]),
+  ];
+  if (!chips.length) return null;
+  return (
+    <div class="chips" role="group" aria-label="Suggestions">
+      <span class="muted">Suggestions</span>
+      {chips.map(([label, apply]) => (
+        <button key={label} class="chip" onClick={apply}>
+          + {label}
+        </button>
+      ))}
     </div>
+  );
+}
+
+function Similar({ id }: { id: number }) {
+  const [docs, setDocs] = useState<Doc[]>();
+  const load = () =>
+    attempt(async () =>
+      setDocs(
+        (await api<Page<Doc>>(`/api/documents/?more_like_id=${id}&page_size=6&fields=id,title,created,added`)).results,
+      ),
+    );
+  return (
+    <details onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && !docs && load()}>
+      <summary>Similar documents</summary>
+      {docs ? (
+        <ul class="cards">
+          {docs.map((d) => (
+            <li key={d.id}>
+              <Link href={`/documents/${d.id}`}>
+                <Thumb id={d.id} title="" />
+                <span>
+                  {d.title}
+                  <small>{fmtDate(d.created)}</small>
+                </span>
+              </Link>
+            </li>
+          ))}
+          {!docs.length && <li class="muted">Nothing similar found.</li>}
+        </ul>
+      ) : (
+        <p class="muted">Loading…</p>
+      )}
+    </details>
+  );
+}
+
+/** Operations on the file itself. Turning and removing pages change the stored file, so each asks first. */
+function FileTools({ doc, processing, onChanged }: { doc: Doc; processing: boolean; onChanged: () => void }) {
+  const [remove, setRemove] = useState("");
+  const [parts, setParts] = useState("");
+  const [trash, setTrash] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const pdf = doc.mime_type === "application/pdf";
+  const pages = doc.page_count ?? undefined;
+  const off = busy || processing;
+  const run = async (question: string, path: string, json: object, message: string) => {
+    if (!confirm(question)) return false;
+    setBusy(true);
+    try {
+      await api(path, { method: "POST", json });
+      toast(message);
+      return true;
+    } catch (e) {
+      toast(errMsg(e), true);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  const bulk = "/api/documents/bulk_edit/";
+  const documents = [doc.id];
+  const rotate = async (degrees: number) => {
+    const q = "Turn all pages? This changes the stored file, the original included.";
+    if (await run(q, "/api/documents/rotate/", { documents, degrees }, "Pages turned")) onChanged();
+  };
+  const removePages = async () => {
+    const list = [...new Set(parsePages(remove, pages)?.flat())];
+    if (!list.length) return toast(`Enter pages like 2, 5-7${pages ? ` (1 to ${pages})` : ""}`, true);
+    if (list.length === pages) return toast("At least one page has to stay", true);
+    const q = `Delete ${list.length === 1 ? `page ${list[0]}` : `${list.length} pages (${remove})`} for good? This changes the stored file, the original included, and cannot be undone.`;
+    if (await run(q, bulk, { documents, method: "delete_pages", parameters: { pages: list } }, "Pages deleted")) {
+      setRemove("");
+      onChanged();
+    }
+  };
+  const split = async () => {
+    const groups = parsePages(parts, pages);
+    if (!groups) return toast(`Enter parts like 1-2, 3${pages ? ` (pages 1 to ${pages})` : ""}`, true);
+    const q = `Create ${groups.length} new document${groups.length === 1 ? "" : "s"} from this one${trash ? " and move this one to the trash" : ""}?`;
+    const parameters = { pages: groups, delete_originals: trash };
+    if (await run(q, bulk, { documents, method: "split", parameters }, "The parts appear once they are processed")) {
+      setParts("");
+      if (trash) navigate("/tasks");
+    }
+  };
+  const again = async () => {
+    const q = "Read the text of this document again? The text stored now is replaced.";
+    if (await run(q, "/api/documents/reprocess/", { documents }, "Reading the text again")) onChanged();
+  };
+  return (
+    <details>
+      <summary>File tools {processing && <span class="badge">processing</span>}</summary>
+      {pdf && (
+        <>
+          <div class="row">
+            <button disabled={off} onClick={() => rotate(270)}>
+              Turn left
+            </button>
+            <button disabled={off} onClick={() => rotate(90)}>
+              Turn right
+            </button>
+            <button disabled={off} onClick={() => rotate(180)}>
+              Turn 180°
+            </button>
+          </div>
+          {pages !== 1 && (
+            <>
+              <div class="row">
+                <label>
+                  Delete pages
+                  <input
+                    value={remove}
+                    placeholder="2, 5-7"
+                    onInput={(e) => setRemove((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+                <button class="danger" disabled={off || !remove.trim()} onClick={removePages}>
+                  Delete pages
+                </button>
+              </div>
+              <div class="row">
+                <label>
+                  Split into documents
+                  <input
+                    value={parts}
+                    placeholder="1-2, 3"
+                    onInput={(e) => setParts((e.target as HTMLInputElement).value)}
+                  />
+                </label>
+                <button disabled={off || !parts.trim()} onClick={split}>
+                  Split
+                </button>
+              </div>
+              {can("delete_document") && (
+                <label class="inline">
+                  <input
+                    type="checkbox"
+                    checked={trash}
+                    onChange={(e) => setTrash((e.target as HTMLInputElement).checked)}
+                  />
+                  Move this document to the trash after splitting
+                </label>
+              )}
+            </>
+          )}
+        </>
+      )}
+      <div class="row">
+        <button disabled={off} onClick={again}>
+          Read text again
+        </button>
+      </div>
+    </details>
   );
 }
