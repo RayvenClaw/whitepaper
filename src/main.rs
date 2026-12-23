@@ -10,6 +10,7 @@ mod db;
 mod enc;
 mod error;
 mod files;
+mod import;
 mod ingest;
 mod matching;
 mod mfa;
@@ -24,6 +25,7 @@ mod serve;
 mod sql;
 mod state;
 mod ui;
+mod unzip;
 mod version;
 mod zipw;
 
@@ -49,15 +51,17 @@ struct Cli {
 enum Cmd {
     /// Run the server (default)
     Serve,
-    /// Import a paperless-ngx exporter bundle, a whitepaper export, or a backup file of the Android app
+    /// Import a paperless-ngx export, a whitepaper export, or a backup file of the Android app
+    ///
+    /// Adds to what is here: accounts, labels and documents that exist already are kept and not imported twice.
     Import {
-        /// directory with manifest.json, or a whitepaper-phone-….tar.zst[.age] file
+        /// directory with manifest.json, a ZIP file of it, or a whitepaper-phone-….tar.zst[.age] file
         #[arg(value_name = "DIR|FILE")]
         dir: std::path::PathBuf,
         /// file containing the passphrase of an encrypted backup file (or PAPERLESS_BACKUP_PASSPHRASE)
         #[arg(long)]
         passphrase_file: Option<std::path::PathBuf>,
-        /// import even if checksums fail or the database is not empty
+        /// import even if files are missing (their documents are left out) or damaged
         #[arg(long)]
         force: bool,
     },
@@ -175,6 +179,7 @@ async fn state_from_env() -> Result<AppState> {
         pool,
         cfg,
         wake: Arc::new(tokio::sync::Notify::new()),
+        import: Default::default(),
     })
 }
 
@@ -208,6 +213,7 @@ async fn main() -> Result<()> {
             let st = state_from_env().await?;
             check_ocr(&st.cfg)?;
             auth::ensure_admin(&st.pool, &st.cfg).await?;
+            api::import::clean_up(&st.cfg);
             ingest::spawn_background(st.clone());
             backup::spawn_scheduler(st.clone());
             let app: Router = api::router(st.clone())
@@ -402,15 +408,18 @@ async fn main() -> Result<()> {
             force,
         } => {
             let st = state_from_env().await?;
-            if dir.is_file() {
+            let report = if unzip::is_zip(&dir) {
+                import::import_zip(&st, &dir, force).await?
+            } else if dir.is_file() {
                 let pass = match passphrase_file {
                     Some(p) => Some(std::fs::read_to_string(p)?.trim().to_string()),
                     None => backup::local_passphrase(&st.cfg),
                 };
-                migrate::import_phone_backup(&st, &dir, pass.as_deref(), force).await?;
+                import::import_phone_backup(&st, &dir, pass.as_deref(), force).await?
             } else {
-                migrate::import(&st, &dir, force).await?;
-            }
+                import::import_dir(&st, &dir, force).await?
+            };
+            println!("{report}");
         }
     }
     Ok(())

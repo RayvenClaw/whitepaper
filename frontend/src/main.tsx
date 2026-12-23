@@ -86,6 +86,7 @@ const loaders = {
   doc: () => import("./views/DocDetail"),
   upload: () => import("./views/Upload"),
   scan: () => import("./views/Scan"),
+  import: () => import("./views/Import"),
   backup: () => import("./views/Backup"),
   trash: () => import("./views/Trash"),
   manage: () => import("./views/Manage"),
@@ -106,6 +107,7 @@ function View() {
   if (match("/documents", p)) return show("documents", { path: p });
   if (match("/upload", p)) return show("upload");
   if (match("/upload/scan", p)) return show("scan");
+  if (match("/upload/import", p) && me.value?.user.is_superuser) return show("import");
   if (match("/manage", p)) return show("manage");
   if (match("/trash", p)) return show("trash");
   if (match("/tasks", p)) return show("tasks");

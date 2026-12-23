@@ -11,6 +11,24 @@
 - **WHEN** a file's checksum mismatches
 - **THEN** the importer reports it and (unless `--force`) aborts before committing
 
+### Requirement: Import into an archive in use
+An import SHALL only add. It SHALL be atomic: a failed import changes neither the database nor the stored files. Existing accounts SHALL keep their password and permissions. Accounts, groups and custom fields are matched by name (custom fields also by type), labels by name and owner, documents by content; what matches SHALL be used and not imported again. An id that is taken SHALL be replaced by a free one, with all references following it.
+
+#### Scenario: Admin account exists
+- **WHEN** a bundle contains an account with the name of an existing administrator
+- **THEN** the administrator keeps password and rights, and owns what the bundle's account owned
+
+#### Scenario: Import again
+- **WHEN** a newer export of the same paperless-ngx is imported
+- **THEN** only documents that are not here yet are added
+
+### Requirement: Import in the web UI
+Administrators SHALL be able to upload an export as a ZIP file of any size, in parts that can be resumed, see what it contains and which files are missing or damaged, and only then start the import, which continues when the page is closed. Other users SHALL get 403.
+
+#### Scenario: Bulk import
+- **WHEN** an administrator chooses the ZIP file made by `document_exporter --zip` and confirms
+- **THEN** all its documents and metadata are imported
+
 ### Requirement: Export
 `export <dir>` SHALL produce a Django-fixture style bundle (`manifest.json` + files) importable by whitepaper; compatibility with paperless-ngx's own importer is best effort for the shared subset of models.
 

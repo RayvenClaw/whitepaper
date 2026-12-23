@@ -5,6 +5,7 @@ pub mod bulk;
 pub mod docs_query;
 pub mod documents;
 pub mod entities;
+pub mod import;
 pub mod misc;
 pub mod util;
 
@@ -19,7 +20,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::Response,
-    routing::{any, delete, get, post},
+    routing::{any, delete, get, post, put},
 };
 use serde_json::{Value, json};
 
@@ -344,6 +345,9 @@ pub fn router(st: AppState) -> Router {
         .route("/api/backup/pbs/key/", post(backup::key_action))
         .route("/api/backup/pbs/key/download/", get(backup::key_download))
         .route("/api/backup/pbs/master-key/", post(backup::master_key))
+        .route("/api/import/", get(import::get).delete(import::discard))
+        .route("/api/import/upload/", put(import::upload))
+        .route("/api/import/run/", post(import::run))
         .route("/api/auth/login/", post(account::login))
         .route("/api/auth/logout/", post(account::logout))
         .route(
@@ -550,6 +554,7 @@ mod tests {
             pool,
             cfg: Arc::new(cfg),
             wake: Arc::new(tokio::sync::Notify::new()),
+            import: Default::default(),
         };
         (router(st.clone()), st, dir)
     }
@@ -2178,5 +2183,120 @@ mod tests {
         call(&app, "PATCH", &uri, Some(&admin), Some(b), None).await;
         let (s, _, _) = call(&app, "GET", "/api/profile/", Some(&token), None, None).await;
         assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn imports_an_uploaded_export_in_parts() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let manifest = json!([
+            {"model": "auth.user", "pk": 9, "fields": {"username": "eve", "password": "x"}},
+            {"model": "documents.document", "pk": 40, "fields": {"title": "Imported", "content": "", "mime_type": "text/plain", "checksum": "", "created": "2023-05-04"}, "__exported_file_name__": "a.txt"},
+        ]);
+        let mut z = crate::zipw::ZipWriter::new(Vec::new());
+        z.add_file("manifest.json", manifest.to_string().as_bytes(), true)
+            .unwrap();
+        z.add_file("a.txt", b"hello", false).unwrap();
+        let zip = z.finish().unwrap();
+        let put = async |token: &str, offset: usize, part: &[u8]| {
+            let req = Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/api/import/upload/?name=e.zip&size={}&offset={offset}",
+                    zip.len()
+                ))
+                .header("authorization", format!("Token {token}"))
+                .body(Body::from(part.to_vec()))
+                .unwrap();
+            app.clone().oneshot(req).await.unwrap().status()
+        };
+        let wait = async |state: &str| {
+            for _ in 0..2400 {
+                let j = call(&app, "GET", "/api/import/", Some(&t), None, None)
+                    .await
+                    .2;
+                if j["state"] == state {
+                    return j;
+                }
+                assert_ne!(j["state"], "failed", "{j}");
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            panic!("never {state}");
+        };
+        let run = async || {
+            call(
+                &app,
+                "POST",
+                "/api/import/run/",
+                Some(&t),
+                Some(json!({})),
+                None,
+            )
+            .await
+            .0
+        };
+        // administrators only
+        crate::auth::create_user(&st.pool, "carl", "pw", false)
+            .await
+            .unwrap();
+        let carl = call(
+            &app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(json!({"username": "carl", "password": "pw"})),
+            None,
+        )
+        .await
+        .2;
+        let carl = carl["token"].as_str().unwrap();
+        assert_eq!(put(carl, 0, &zip).await, StatusCode::FORBIDDEN);
+        for (m, p) in [("GET", ""), ("DELETE", ""), ("POST", "run/")] {
+            let s = call(&app, m, &format!("/api/import/{p}"), Some(carl), None, None)
+                .await
+                .0;
+            assert_eq!(s, StatusCode::FORBIDDEN);
+        }
+
+        assert_eq!(run().await, StatusCode::CONFLICT);
+        assert_eq!(put(&t, 0, &zip[..100]).await, StatusCode::OK);
+        assert_eq!(put(&t, 50, &zip[50..]).await, StatusCode::CONFLICT);
+        assert_eq!(put(&t, 100, &zip[100..]).await, StatusCode::OK);
+        let j = wait("ready").await;
+        assert_eq!(j["summary"]["documents"], 1);
+        assert_eq!(j["summary"]["new_users"], json!(["eve"]));
+        let n = async || {
+            crate::sql::scalar::<i64>("SELECT count(*) FROM documents WHERE id = 40")
+                .fetch_one(&st.pool)
+                .await
+                .unwrap()
+        };
+        assert_eq!(n().await, 0, "nothing is imported before it is confirmed");
+        assert_eq!(run().await, StatusCode::ACCEPTED);
+        let j = wait("done").await;
+        assert_eq!(j["report"]["imported"], 1, "{j}");
+        assert_eq!(n().await, 1);
+        assert!(!st.cfg.media_root.join("import-upload").exists());
+
+        // a file that is no export says so and can be replaced
+        let s = call(&app, "DELETE", "/api/import/", Some(&t), None, None)
+            .await
+            .0;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        let junk = vec![b'x'; zip.len()];
+        assert_eq!(put(&t, 0, &junk).await, StatusCode::OK);
+        for _ in 0..2400 {
+            if call(&app, "GET", "/api/import/", Some(&t), None, None)
+                .await
+                .2["state"]
+                == "failed"
+            {
+                assert_eq!(put(&t, 0, &zip).await, StatusCode::OK);
+                wait("ready").await;
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("never failed");
     }
 }

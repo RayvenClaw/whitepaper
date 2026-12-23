@@ -1376,6 +1376,7 @@ mod tests {
                 pool,
                 cfg: Arc::new(cfg),
                 wake: Arc::new(tokio::sync::Notify::new()),
+                import: Default::default(),
             },
             root,
         )

@@ -19,8 +19,8 @@ docker compose logs whitepaper | grep password   # the password made up on the f
 * **Web UI**: filters (dates, several tags, "without", custom field conditions) that save as views, a review mode for the inbox with suggestions, bulk editing, PDF tools (turn, delete pages, split, merge, read again), scanning with the phone camera (several photos, turned and cropped, become one PDF), custom fields, share links with an end date, per-document permissions, users and groups, system status; works on phones.
 * **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this.
 * **Matching**: `any/all/literal/regex/fuzzy` plus a pure-Rust `auto` classifier (TF-IDF + naive Bayes).
-* **Migration**: `whitepaper import <paperless-ngx export dir>` keeps IDs, notes, custom fields, saved views, share links,
-  users, password hashes and API tokens (apps stay logged in). `whitepaper export <dir>` writes the same format.
+* **Migration**: import a whole paperless-ngx archive in the web UI or on the command line ([how](#moving-from-paperless-ngx)): files, text, IDs,
+  notes, custom fields, saved views, share links, permissions, users and their passwords. `whitepaper export <dir>` writes the same format.
 
 ## Android app
 
@@ -61,9 +61,27 @@ $run env SCREENSHOTS=/src/target/shots cargo test -p whitepaper-mobile   # pictu
 $run env VERSION=v0.0.1 sh build-apk.sh /src/app-unsigned.apk            # ABI=x86_64 for an emulator; then sign-apk.sh
 ```
 
+## Moving from paperless-ngx
+
+1. Where paperless-ngx runs: `docker compose exec webserver document_exporter ../export --zip`
+2. In whitepaper, as administrator: *Upload* → *Import everything at once*, and choose the ZIP file. It is sent in parts of 16 MB (so proxies
+   with a size limit are fine) and goes on after a lost connection. You see what it contains, then start the import.
+
+Or without the browser, e.g. for a very large archive. It takes the ZIP file or the export directory:
+
+```sh
+docker compose run --rm -v /path/to/export:/export:ro whitepaper import /export
+```
+
+An import only adds. What is here already stays as it is and is not doubled: accounts, groups and custom fields with the same name, labels with the
+same name and owner, documents with the same content. So you can import again later to fetch what is new. IDs are kept unless they are taken, so an
+import into an empty archive keeps all of them. If anything fails, nothing is changed. Files are compared with their checksums first; missing or
+damaged ones stop the import unless you allow it (`--force`). An uploaded export needs free space for the ZIP file (data volume) and
+its files (media volume). Mail rules and workflows are not imported, and nested tags become separate ones. Apps sign in again with the same username and password.
+
 ## CLI
 
-`serve` · `import <dir or phone backup>` · `export <dir>` · `reindex` · `user create|passwd|reset-mfa` · `backup run|list|verify|key` · `restore`
+`serve` · `import <export dir, ZIP file or phone backup>` · `export <dir>` · `reindex` · `user create|passwd|reset-mfa` · `backup run|list|verify|key` · `restore`
 
 ## Configuration
 
@@ -78,6 +96,7 @@ cargo test                                   # unit + API integration tests (nee
 scripts/routes_check.py URL USER PASS         # every paperless-ngx route exists
 scripts/e2e_compare.py REF OURS USER PASS FX  # same scenario against real paperless-ngx and whitepaper, diffed
 node scripts/e2e_ui.cjs URL USER PASS FX      # browser end-to-end test of the web UI (Playwright)
+node scripts/e2e_import_ui.cjs URL USER PASS ZIP   # import page with a real paperless-ngx export (fresh whitepaper)
 scripts/e2e_backup.py URL PASS REPO FINGERPRINT PBSPASS   # backups against a real Proxmox Backup Server + local archives + restores
 ```
 

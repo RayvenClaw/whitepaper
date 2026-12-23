@@ -1020,6 +1020,12 @@ dd {
   border-color: var(--accent);
   background: var(--accent-soft);
 }
+.progress progress {
+  display: block;
+  width: 100%;
+  margin-top: 0.5rem;
+  accent-color: var(--accent);
+}
 .uploads,
 .sessions {
   list-style: none;

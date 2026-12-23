@@ -212,7 +212,7 @@ async fn desired(st: &AppState, id: i64, ext: &str) -> Result<Option<String>> {
     Ok(Some(format!("{}{ext}", parts.join("/"))))
 }
 
-fn unique(dir: &Path, rel: &str, own: Option<&str>) -> String {
+pub fn unique(dir: &Path, rel: &str, own: Option<&str>) -> String {
     if Some(rel) == own || !dir.join(rel).exists() {
         return rel.to_string();
     }

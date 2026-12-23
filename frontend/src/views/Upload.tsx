@@ -1,4 +1,5 @@
 import { useRef, useState } from "preact/hooks";
+import { me } from "../session";
 import { Link } from "../ui";
 import { upload, uploads } from "../uploads";
 
@@ -44,6 +45,11 @@ export default function Upload() {
       <p>
         Paper in front of you? <Link href="/upload/scan">Photograph its pages</Link> and save them as one PDF.
       </p>
+      {me.value?.user.is_superuser && (
+        <p>
+          Coming from paperless-ngx? <Link href="/upload/import">Import everything at once</Link>.
+        </p>
+      )}
       <ul class="uploads">
         {uploads.value.map((it) => (
           <li key={it.id}>

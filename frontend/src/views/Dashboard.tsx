@@ -2,7 +2,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api, type Doc, type Page, qs, type SavedView } from "../api";
 import { navigate } from "../router";
 import { toApi, viewFilters, viewHref, viewOrder } from "../rules";
-import { can, dashboardViews, queue, savedViews, tags } from "../session";
+import { can, dashboardViews, me, queue, savedViews, tags } from "../session";
 import { fmtDate, Link, Thumb } from "../ui";
 
 interface Stats {
@@ -112,7 +112,14 @@ export default function Dashboard() {
               {can("add_document") && (
                 <>
                   {" "}
-                  <Link href="/upload">Upload one</Link>.
+                  <Link href="/upload">Upload one</Link>
+                  {me.value?.user.is_superuser && (
+                    <>
+                      {" "}
+                      or <Link href="/upload/import">import a paperless-ngx archive</Link>
+                    </>
+                  )}
+                  .
                 </>
               )}
             </li>

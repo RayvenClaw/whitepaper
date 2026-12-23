@@ -45,6 +45,7 @@
 
 ## 7. Migration
 - [x] 7.1 `export` / `import` commands; 7.2 token + password continuity
+- [x] 7.3 Import into an archive in use (merging, atomic), ZIP files and split manifests, import page in the web UI
 
 ## 7b. Backup
 - [x] 7b.1 Consistent snapshot (VACUUM INTO + integrity check), manifest with checksums
