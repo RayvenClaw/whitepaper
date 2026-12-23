@@ -81,10 +81,13 @@ pub async fn resolve_selection(st: &AppState, u: &AuthUser, b: &Value) -> ApiRes
     }
     let mut seen = std::collections::HashSet::new();
     for id in &docs {
-        let n: i64 = crate::sql::scalar("SELECT count(*) FROM documents WHERE id = ?")
-            .bind(id)
-            .fetch_one(&st.pool)
-            .await?;
+        let n: i64 = crate::sql::scalar(format!(
+            "SELECT count(*) FROM documents d WHERE d.id = ? AND {}",
+            u.visible("document", "d")
+        ))
+        .bind(id)
+        .fetch_one(&st.pool)
+        .await?;
         if n == 0 || !seen.insert(*id) {
             return Err(ApiError::Fields(
                 json!({"documents": ["Some documents in documents don't exist or were specified twice."]}),
@@ -227,10 +230,15 @@ pub async fn execute(
     {
         u.require("delete_document")?;
     }
+    // who else sees a document is up to its owner
+    let allowed = if method == "set_permissions" {
+        u.owned("d")
+    } else {
+        u.changeable("document", "d")
+    };
     for id in &docs {
         let can: i64 = crate::sql::scalar(format!(
-            "SELECT count(*) FROM documents d WHERE d.id = ? AND d.deleted_at IS NULL AND {}",
-            u.changeable("document", "d")
+            "SELECT count(*) FROM documents d WHERE d.id = ? AND d.deleted_at IS NULL AND {allowed}"
         ))
         .bind(id)
         .fetch_one(&st.pool)

@@ -381,11 +381,13 @@ async fn main() -> Result<()> {
                             .await?
                             .rows_affected();
                     anyhow::ensure!(n > 0, "no such user");
-                    // the old password is gone: end every session of that user
-                    crate::sql::query("DELETE FROM sessions WHERE user_id = (SELECT id FROM users WHERE username = ?)")
-                        .bind(&username)
-                        .execute(&st.pool)
-                        .await?;
+                    // the old password is gone: end every session of that user and what signed in with it
+                    for table in ["sessions", "tokens"] {
+                        crate::sql::query(format!("DELETE FROM {table} WHERE user_id = (SELECT id FROM users WHERE username = ?)"))
+                            .bind(&username)
+                            .execute(&st.pool)
+                            .await?;
+                    }
                     println!("password updated");
                 }
             }

@@ -77,7 +77,6 @@ pub async fn check_credentials(st: &AppState, headers: &HeaderMap, b: &Value) ->
     }
     let uid = auth::authenticate_password(&st.pool, un, pw).await?;
     let Some(uid) = uid else {
-        auth::record_login(un, false);
         // one parseable line per failure, for fail2ban-style tooling
         tracing::warn!(target: "whitepaper::auth", "failed login for user {un:?} from {}", client_ip(headers));
         return Err(ApiError::Fields(
@@ -100,6 +99,30 @@ pub async fn check_credentials(st: &AppState, headers: &HeaderMap, b: &Value) ->
     }
     auth::record_login(un, true);
     Ok(uid)
+}
+
+/// The signed-in user types their password again before something sensitive. Throttled like a sign-in, so that a
+/// session left open is no way to guess the password.
+pub async fn confirm_password(
+    st: &AppState,
+    uid: i64,
+    pw: &str,
+    wrong: ApiError,
+) -> Result<(), ApiError> {
+    let name: String = crate::sql::scalar("SELECT username FROM users WHERE id = ?")
+        .bind(uid)
+        .fetch_one(&st.pool)
+        .await?;
+    if auth::throttled(&name) {
+        return Err(ApiError::Detail(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Request was throttled. Try again in a minute.".into(),
+        ));
+    }
+    match auth::authenticate_password(&st.pool, &name, pw).await? {
+        Some(_) => Ok(()),
+        None => Err(wrong),
+    }
 }
 
 pub async fn login(
@@ -208,6 +231,12 @@ pub async fn totp_post(
     {
         return Err(ApiError::field("secret", "Invalid secret."));
     }
+    // replacing the authenticator would get around the password that switching it off asks for
+    if mfa::is_enabled(&st.pool, u.id).await? {
+        return Err(ApiError::bad(
+            "Two-factor authentication is already on. Switch it off first.",
+        ));
+    }
     let codes = mfa::activate(&st.pool, u.id, secret, code).await?;
     Ok(Json(
         json!({"success": codes.is_some(), "recovery_codes": codes}),
@@ -226,16 +255,8 @@ pub async fn totp_delete(
             .as_ref()
             .and_then(|b| b["password"].as_str())
             .unwrap_or("");
-        let name: String = crate::sql::scalar("SELECT username FROM users WHERE id = ?")
-            .bind(u.id)
-            .fetch_one(&st.pool)
-            .await?;
-        if auth::authenticate_password(&st.pool, &name, pw)
-            .await?
-            .is_none()
-        {
-            return Err(ApiError::field("password", "Password is incorrect."));
-        }
+        let wrong = ApiError::field("password", "Password is incorrect.");
+        confirm_password(&st, u.id, pw, wrong).await?;
     }
     if mfa::deactivate(&st.pool, u.id).await? {
         Ok(Json(json!(true)).into_response())

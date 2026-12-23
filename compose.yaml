@@ -4,7 +4,8 @@ services:
     ports: ["8000:8000"]
     environment:
       PAPERLESS_ADMIN_USER: admin
-      PAPERLESS_ADMIN_PASSWORD: change-me   # only used on first start
+      # only used on first start; without one a password is made up and written to the log
+      PAPERLESS_ADMIN_PASSWORD: ${PAPERLESS_ADMIN_PASSWORD:-}
       PAPERLESS_OCR_LANGUAGE: eng
     volumes:
       - data:/usr/src/paperless/data

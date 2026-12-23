@@ -129,6 +129,19 @@ fn secret(cfg: &Config, env_name: &str, stored: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Creates (or empties) a file that only this user can read, from the start and not only once it is written.
+fn private_file(p: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let f = o.open(p)?;
+    // it may have existed with other permissions
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(f)
+}
+
 pub fn secret_dir(cfg: &Config) -> PathBuf {
     cfg.data_dir.join("backup")
 }
@@ -137,11 +150,7 @@ fn write_secret(cfg: &Config, name: &str, value: &str) -> Result<()> {
     let dir = secret_dir(cfg);
     std::fs::create_dir_all(&dir)?;
     let p = dir.join(name);
-    std::fs::write(&p, value)?;
-    #[cfg(unix)]
-    std::os::unix::fs::PermissionsExt::set_mode(&mut std::fs::metadata(&p)?.permissions(), 0o600);
-    #[cfg(unix)]
-    std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    private_file(&p)?.write_all(value.as_bytes())?;
     Ok(())
 }
 
@@ -599,7 +608,15 @@ pub fn verify_archive(path: &Path, passphrase: Option<&str>) -> Result<VerifyRep
     let mut ar = tar::Archive::new(open_archive_reader(path, passphrase)?);
     let mut seen: std::collections::HashMap<String, (u64, String)> = Default::default();
     let mut manifest: Option<Manifest> = None;
-    let tmp = std::env::temp_dir().join(format!("wp-verify-{}.db", uuid::Uuid::new_v4()));
+    // removed on every way out: it holds everything, password hashes included
+    struct Tmp(PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let tmp = Tmp(std::env::temp_dir().join(format!("wp-verify-{}.db", uuid::Uuid::new_v4())));
+    let tmp = &tmp.0;
     for e in ar.entries()? {
         let mut e = e?;
         let name = e.path()?.to_string_lossy().to_string();
@@ -612,7 +629,7 @@ pub fn verify_archive(path: &Path, passphrase: Option<&str>) -> Result<VerifyRep
         let mut h = Sha256::new();
         let mut n = 0u64;
         let mut out = if name == "whitepaper.db" {
-            Some(std::fs::File::create(&tmp)?)
+            Some(private_file(tmp)?)
         } else {
             None
         };
@@ -641,11 +658,10 @@ pub fn verify_archive(path: &Path, passphrase: Option<&str>) -> Result<VerifyRep
     }
     let mut documents = m.documents;
     if tmp.exists() {
-        match rusqlite_lite::check(&tmp) {
+        match rusqlite_lite::check(tmp) {
             Ok((d, _)) => documents = d,
             Err(e) => problems.push(format!("{e:#}")),
         }
-        let _ = std::fs::remove_file(&tmp);
     }
     for f in &m.media {
         match seen.get(&f.path) {
@@ -698,11 +714,13 @@ pub fn restore_archive(
         } else {
             continue;
         };
-        // never write outside the target (tar entries are untrusted input)
-        if dest
+        // never write outside the target (tar entries are untrusted input): no `..`, no absolute path after
+        // `media/`, and no links that a later entry could be written through
+        let plain = Path::new(name.strip_prefix("media/").unwrap_or(&name))
             .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+        let kind = e.header().entry_type();
+        if !plain || !(kind.is_file() || kind.is_dir()) {
             bail!("unsafe path in archive: {name}");
         }
         if let Some(p) = dest.parent() {
@@ -1457,6 +1475,56 @@ mod tests {
             !out.join("whitepaper-backup-20260101T000000Z.tar.zst.sha256")
                 .exists()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Whoever hands over an archive must not get to write outside the target directory.
+    #[tokio::test]
+    async fn restore_stays_inside_the_target() {
+        let (st, root) = test_state().await;
+        let stage = stage_database(&st).await.unwrap();
+        let db = std::fs::read(stage.dir.join("whitepaper.db")).unwrap();
+        let manifest = json!({"format": 1, "app_version": "x", "created": "x", "schema_version": 1, "documents": 3, "db_sha256": stage.db_sha256, "media": []}).to_string();
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let abs = format!("media/{}/file", outside.display());
+        for (n, (name, link)) in [
+            (abs.as_str(), None),
+            ("media/../../outside/file", None),
+            ("media/link", Some(&outside)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let file = root.join(format!("{n}.tar.zst"));
+            let enc = zstd::stream::write::Encoder::new(std::fs::File::create(&file).unwrap(), 1)
+                .unwrap();
+            let mut tar = tar::Builder::new(enc);
+            let mut add = |name: &str, data: &[u8], link: Option<&PathBuf>| {
+                let mut h = tar::Header::new_gnu();
+                // written directly: the library refuses such names
+                h.as_gnu_mut().unwrap().name[..name.len()].copy_from_slice(name.as_bytes());
+                h.set_size(data.len() as u64);
+                h.set_mode(0o600);
+                if let Some(to) = link {
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_link_name(to).unwrap();
+                }
+                h.set_cksum();
+                tar.append(&h, data).unwrap();
+            };
+            add("whitepaper.db", &db, None);
+            add("manifest.json", manifest.as_bytes(), None);
+            add(name, if link.is_some() { b"" } else { b"x" }, link);
+            if link.is_some() {
+                add("media/link/file", b"x", None);
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+            let r = restore_archive(&file, &root.join(format!("to{n}")), None, false);
+            assert!(!outside.join("file").exists(), "{name}");
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("unsafe path"), "{name}: {e}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 

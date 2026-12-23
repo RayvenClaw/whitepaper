@@ -213,11 +213,19 @@ pub async fn list(
     let mut join = String::new();
     let mut join_binds: Vec<Bind> = vec![];
     if let Some(id) = dq.more_like {
-        if let Some(q) = crate::search::more_like_terms(&st.pool, id).await? {
+        // the words of a document say what is in it: only for one the user may see
+        let visible = load_row(&st, &u, id, false).await.is_ok();
+        let terms = match visible {
+            true => crate::search::more_like_terms(&st.pool, id).await?,
+            false => None,
+        };
+        if let Some(q) = terms {
             dq.fts = Some(q);
             dq.qb.push("d.id != ?", vec![Bind::Int(id)]);
         } else {
             dq.qb.push("1=0", vec![]);
+            // without a search there is no score to sort by
+            dq.order = "d.id".into();
         }
     }
     if let Some(q) = &dq.fts {
@@ -423,6 +431,7 @@ async fn update(
     u.require("change_document")?;
     require_change(&st, &u, id).await?;
     let o = obj(&b)?;
+    guard_sharing(&st.pool, &u, "document", "documents", id, &b).await?;
     let mut tx = st.pool.begin().await?;
     if let Some(v) = o.get("title") {
         crate::sql::query("UPDATE documents SET title = ? WHERE id = ?")
@@ -786,6 +795,27 @@ pub async fn download(
     )
     .await
 }
+/// The content type to show a file with. Imported documents can be of any type, and HTML or SVG opened from here
+/// would run its scripts as the signed-in user: what can hold scripts is shown as text or only offered to save.
+fn inline_type(mime: &str) -> &'static str {
+    const SAFE: &[&str] = &[
+        "application/pdf",
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/tiff",
+        "image/webp",
+        "image/bmp",
+        "text/plain",
+        "text/csv",
+    ];
+    match SAFE.iter().find(|s| **s == mime) {
+        Some(s) => s,
+        None if mime.starts_with("text/") || mime == "message/rfc822" => "text/plain",
+        None => "application/octet-stream",
+    }
+}
+
 pub async fn preview(
     State(st): State<AppState>,
     u: AuthUser,
@@ -804,7 +834,7 @@ pub async fn preview(
     serve_file(
         f.path,
         req,
-        Some(&f.mime),
+        Some(inline_type(&f.mime)),
         disposition("inline", &f.name),
         Some(f.etag),
     )
@@ -953,7 +983,7 @@ pub async fn selection_json(st: &AppState, ids: &[i64]) -> ApiResult<Value> {
         vec!["?"; ids.len()].join(",")
     };
     let bind = |sql: String| {
-        let mut q = crate::sql::query(Box::leak(sql.into_boxed_str()) as &'static str);
+        let mut q = crate::sql::query(sql);
         for i in ids {
             q = q.bind(*i);
         }

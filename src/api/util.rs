@@ -290,6 +290,58 @@ pub async fn perms_json(pool: &crate::sql::Pool, kind: &str, id: i64) -> ApiResu
     Ok(v)
 }
 
+/// Who owns something and who else sees it is up to its owner: refuses a request that changes either and comes from
+/// someone it was only shared with. Clients send whole objects back, so unchanged values are fine.
+pub async fn guard_sharing(
+    pool: &crate::sql::Pool,
+    u: &crate::auth::AuthUser,
+    kind: &str,
+    table: &str,
+    id: i64,
+    body: &Value,
+) -> ApiResult<()> {
+    let (owner, perms) = (body.get("owner"), body.get("set_permissions"));
+    if owner.is_none() && perms.is_none() {
+        return Ok(());
+    }
+    let Some(r) = crate::sql::query(format!(
+        "SELECT t.owner_id, {} AS mine FROM {table} t WHERE t.id = ?",
+        u.owned("t")
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Err(ApiError::not_found());
+    };
+    if r.get::<i64, _>("mine") != 0 {
+        return Ok(());
+    }
+    let mut same = owner.is_none_or(|o| o.as_i64() == r.get::<Option<i64>, _>("owner_id"));
+    if let Some(new) = perms {
+        let cur = perms_json(pool, kind, id).await?;
+        let ids = |v: &Value, perm: &str, key: &str| -> std::collections::BTreeSet<i64> {
+            v[perm][key]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default()
+        };
+        for perm in ["view", "change"] {
+            for key in ["users", "groups"] {
+                same &= ids(&cur, perm, key) == ids(new, perm, key);
+            }
+        }
+    }
+    if same {
+        Ok(())
+    } else {
+        Err(ApiError::Detail(
+            axum::http::StatusCode::FORBIDDEN,
+            "Only the owner can change the owner and the permissions.".into(),
+        ))
+    }
+}
+
 /// Replace object permissions from `set_permissions` body.
 pub async fn set_perms(pool: &crate::sql::Pool, kind: &str, id: i64, sp: &Value) -> ApiResult<()> {
     crate::sql::query("DELETE FROM object_perms WHERE object_type = ? AND object_id = ?")

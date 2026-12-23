@@ -164,7 +164,7 @@ public final class MainActivity extends NativeActivity {
             dir.mkdirs();
             for (Uri u : l) {
                 // a file: address or our own provider could name this app's private files
-                if (!ContentResolver.SCHEME_CONTENT.equals(u.getScheme()) || Files.AUTHORITY.equals(u.getAuthority())) {
+                if (!ContentResolver.SCHEME_CONTENT.equals(u.getScheme()) || ours(u)) {
                     failed++;
                     continue;
                 }
@@ -188,6 +188,12 @@ public final class MainActivity extends NativeActivity {
                 Bridge.event("problem", failed == 1 ? "One file could not be read." : failed + " files could not be read.");
             }
         });
+    }
+
+    /** Android also takes an address with a user in front, content://0@authority/. */
+    private static boolean ours(Uri u) {
+        String a = u.getAuthority();
+        return a == null || Files.AUTHORITY.equals(a.substring(a.lastIndexOf('@') + 1));
     }
 
     private void copy(Uri u, File to) throws IOException {

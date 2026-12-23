@@ -150,12 +150,17 @@ pub async fn verify_login(pool: &crate::sql::Pool, user_id: i64, code: &str) -> 
     let h = hash_recovery(code);
     if let Some(pos) = hashes.iter().position(|x| *x == h) {
         hashes.remove(pos);
-        crate::sql::query("UPDATE mfa_totp SET recovery_codes = ? WHERE user_id = ?")
-            .bind(serde_json::to_string(&hashes)?)
-            .bind(user_id)
-            .execute(pool)
-            .await?;
-        return Ok(true);
+        // only if nobody used a code in the meantime: two requests at once must not both succeed with one code
+        let n = crate::sql::query(
+            "UPDATE mfa_totp SET recovery_codes = ? WHERE user_id = ? AND recovery_codes = ?",
+        )
+        .bind(serde_json::to_string(&hashes)?)
+        .bind(user_id)
+        .bind(&recovery)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        return Ok(n == 1);
     }
     Ok(false)
 }

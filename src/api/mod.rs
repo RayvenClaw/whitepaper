@@ -69,6 +69,16 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
     resp
 }
 
+/// An uploaded file that is removed again unless it was handed over: an upload can break off at any point.
+struct Upload(Option<std::path::PathBuf>);
+impl Drop for Upload {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 async fn post_document(
     State(st): State<AppState>,
     u: AuthUser,
@@ -77,7 +87,7 @@ async fn post_document(
     u.require("add_document")?;
     let dir = st.cfg.data_dir.join("tmp");
     tokio::fs::create_dir_all(&dir).await?;
-    let mut file: Option<(std::path::PathBuf, String)> = None;
+    let mut file: Option<(std::path::PathBuf, String, Upload)> = None;
     let mut ov = json!({});
     let mut tags: Vec<i64> = vec![];
     let mut from_webui = false;
@@ -91,6 +101,7 @@ async fn post_document(
         if name == "document" {
             let fname = field.file_name().unwrap_or("document").to_string();
             let path = dir.join(uuid::Uuid::new_v4().to_string());
+            let guard = Upload(Some(path.clone()));
             let mut f = tokio::fs::File::create(&path).await?;
             while let Some(chunk) = field
                 .chunk()
@@ -100,7 +111,7 @@ async fn post_document(
                 tokio::io::AsyncWriteExt::write_all(&mut f, &chunk).await?;
             }
             tokio::io::AsyncWriteExt::flush(&mut f).await?;
-            file = Some((path, fname));
+            file = Some((path, fname, guard));
             continue;
         }
         let text = field
@@ -128,7 +139,7 @@ async fn post_document(
             _ => {}
         }
     }
-    let (path, fname) =
+    let (path, fname, mut guard) =
         file.ok_or_else(|| ApiError::field("document", "No file was submitted."))?;
     // unsupported types are refused up front, with upstream's message
     let head = {
@@ -137,7 +148,6 @@ async fn post_document(
         buf[..n].to_vec()
     };
     if crate::ingest::sniff_mime(&head, &fname).is_none() {
-        let _ = tokio::fs::remove_file(&path).await;
         let guessed = crate::mime::from_path(&fname);
         return Err(ApiError::field(
             "document",
@@ -166,6 +176,16 @@ async fn post_document(
                 _ => {}
             }
         }
+        for (id, v) in &obj {
+            let kind: Option<String> =
+                crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?")
+                    .bind(id.parse::<i64>().unwrap_or(-1))
+                    .fetch_optional(&st.pool)
+                    .await?;
+            if let Some(kind) = kind {
+                documents::validate_cf(&kind, v)?;
+            }
+        }
         ov["custom_fields"] = Value::Object(obj);
     }
     let id = crate::ingest::enqueue_file(
@@ -178,6 +198,7 @@ async fn post_document(
         if from_webui { "web_ui" } else { "api_upload" },
     )
     .await?;
+    guard.0 = None;
     Ok(Json(Value::String(id)))
 }
 
@@ -1809,5 +1830,353 @@ mod tests {
         let (s, _, j) = patch(&uri, &admin, json!({"name": "one"})).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
         assert!(j["name"][0].as_str().unwrap().contains("already exists"));
+    }
+
+    /// An account with the given permissions, and a token for it.
+    async fn account(app: &Router, admin: &str, name: &str, perms: Value) -> (i64, String) {
+        let b = json!({"username": name, "password": "Some-pass-111", "user_permissions": perms});
+        let (s, _, u) = call(app, "POST", "/api/users/", Some(admin), Some(b), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{u}");
+        let b = json!({"username": name, "password": "Some-pass-111"});
+        let (_, _, j) = call(app, "POST", "/api/token/", None, Some(b), None).await;
+        (
+            u["id"].as_i64().unwrap(),
+            j["token"].as_str().unwrap().to_string(),
+        )
+    }
+
+    async fn document(st: &AppState, id: i64, owner: Option<i64>, mime: &str, content: &str) {
+        let now = "2026-01-01T00:00:00Z";
+        crate::sql::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename, owner_id) VALUES (?,'t',?,?,?,'2024-01-01',?,?,?,?)")
+            .bind(id).bind(content).bind(mime).bind(format!("c{id}")).bind(now).bind(now).bind(format!("{id:07}")).bind(owner)
+            .execute(&st.pool).await.unwrap();
+        crate::search::reindex_document(&st.pool, id).await.unwrap();
+    }
+
+    async fn share(st: &AppState, kind: &str, id: i64, user: i64, perms: &[&str]) {
+        for p in perms {
+            crate::sql::query("INSERT INTO object_perms (object_type, object_id, subject_type, subject_id, perm) VALUES (?,?,'user',?,?)")
+                .bind(kind).bind(id).bind(user).bind(*p).execute(&st.pool).await.unwrap();
+        }
+    }
+
+    /// Something shared with a user can be changed as far as allowed, but not taken over or destroyed.
+    #[tokio::test]
+    async fn sharing_is_not_ownership() {
+        let (app, st, _d) = app().await;
+        let admin = login(&app).await;
+        let all = json!([
+            "view_document",
+            "change_document",
+            "delete_document",
+            "view_tag",
+            "change_tag",
+            "delete_tag"
+        ]);
+        let (eve_id, eve) = account(&app, &admin, "eve", all).await;
+        let (_, mal) = account(
+            &app,
+            &admin,
+            "mal",
+            json!(["view_document", "change_document"]),
+        )
+        .await;
+        document(&st, 1, Some(1), "application/pdf", "x").await; // shared with eve to change
+        document(&st, 2, Some(1), "application/pdf", "x").await; // shared to view
+        document(&st, 3, Some(eve_id), "application/pdf", "x").await;
+        document(&st, 4, Some(1), "application/pdf", "x").await; // not shared
+        document(&st, 5, None, "application/pdf", "x").await;
+        share(&st, "document", 1, eve_id, &["view", "change"]).await;
+        share(&st, "document", 2, eve_id, &["view"]).await;
+        let post = async |uri: &str, t: &str, b: Value| {
+            call(&app, "POST", uri, Some(t), Some(b), None).await
+        };
+        let patch = async |uri: &str, t: &str, b: Value| {
+            call(&app, "PATCH", uri, Some(t), Some(b), None).await
+        };
+        let mine = json!({"view": {"users": [eve_id], "groups": []}, "change": {"users": [eve_id], "groups": []}});
+
+        for b in [
+            json!({"owner": eve_id}),
+            json!({"owner": null}),
+            json!({"set_permissions": {}}),
+        ] {
+            let (s, _, j) = patch("/api/documents/1/", &eve, b.clone()).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{b}: {j}");
+        }
+        let same = json!({"title": "new", "owner": 1, "set_permissions": mine});
+        let (s, _, j) = patch("/api/documents/1/", &eve, same).await;
+        assert_eq!((s, &j["title"]), (StatusCode::OK, &json!("new")));
+        let own = json!({"set_permissions": {"view": {"users": [1]}}});
+        assert_eq!(
+            patch("/api/documents/3/", &eve, own).await.0,
+            StatusCode::OK
+        );
+        let b =
+            json!({"documents": [1], "method": "set_permissions", "parameters": {"owner": eve_id}});
+        let (s, _, _) = post("/api/documents/bulk_edit/", &eve, b).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        // one that is not shared looks like one that does not exist
+        for id in [4, 999] {
+            let b = json!({"documents": [id]});
+            let (s, _, _) = post("/api/documents/selection_data/", &eve, b).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+        }
+        let b = json!({"documents": [3, 5], "metadata_document_id": 4});
+        let (s, _, j) = post("/api/documents/merge/", &eve, b).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(j["metadata_document_id"].is_array(), "{j}");
+
+        // trash: restoring needs change permission, emptying ownership, both delete_document
+        crate::sql::query("UPDATE documents SET deleted_at = '2026-01-02T00:00:00Z'")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        for (t, id, action, want) in [
+            (&mal, 5, "empty", StatusCode::FORBIDDEN),
+            (&mal, 5, "restore", StatusCode::FORBIDDEN),
+            (&eve, 2, "restore", StatusCode::FORBIDDEN),
+            (&eve, 2, "empty", StatusCode::FORBIDDEN),
+            (&eve, 1, "empty", StatusCode::FORBIDDEN),
+            (&eve, 4, "empty", StatusCode::BAD_REQUEST),
+            (&eve, 1, "restore", StatusCode::OK),
+        ] {
+            let b = json!({"documents": [id], "action": action});
+            let (s, _, j) = post("/api/trash/", t, b).await;
+            assert_eq!(s, want, "{action} {id}: {j}");
+        }
+        // "empty all" leaves what belongs to others
+        let (s, _, _) = post("/api/trash/", &eve, json!({"action": "empty"})).await;
+        assert_eq!(s, StatusCode::OK);
+        let left: Vec<i64> = crate::sql::scalar("SELECT id FROM documents ORDER BY id")
+            .fetch_all(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(left, [1, 2, 4]);
+
+        // labels in bulk
+        let (_, _, tag) = post("/api/tags/", &admin, json!({"name": "private"})).await;
+        let id = tag["id"].as_i64().unwrap();
+        share(&st, "tag", id, eve_id, &["view"]).await;
+        let bulk = |op: &str| json!({"objects": [id], "object_type": "tags", "operation": op, "owner": eve_id});
+        for op in ["delete", "set_permissions"] {
+            let (s, _, _) = post("/api/bulk_edit_objects/", &eve, bulk(op)).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{op}");
+        }
+        let (s, _, _) = post("/api/bulk_edit_objects/", &admin, bulk("delete")).await;
+        assert_eq!(s, StatusCode::OK);
+        let uri = format!("/api/tags/{id}/");
+        let (s, _, _) = call(&app, "GET", &uri, Some(&admin), None, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+
+    /// Words of documents a user may not see are not given away by the search helpers.
+    #[tokio::test]
+    async fn search_helpers_keep_other_documents_private() {
+        let (app, st, _d) = app().await;
+        let admin = login(&app).await;
+        let (_, eve) = account(&app, &admin, "eve", json!(["view_document"])).await;
+        let (_, nobody) = account(&app, &admin, "nobody", json!([])).await;
+        document(&st, 1, Some(1), "text/plain", "kontokorrent geheimnis").await;
+        document(&st, 2, None, "text/plain", "kontoauszug geheimnis").await;
+        let get = async |uri: &str, t: &str| call(&app, "GET", uri, Some(t), None, None).await;
+        let auto = "/api/search/autocomplete/?term=konto";
+        assert_eq!(get(auto, &admin).await.2.as_array().unwrap().len(), 2);
+        assert_eq!(get(auto, &eve).await.2, json!(["kontoauszug"]));
+        assert_eq!(get(auto, &nobody).await.0, StatusCode::FORBIDDEN);
+        let like = "/api/documents/?more_like_id=";
+        assert_eq!(get(&format!("{like}1"), &eve).await.2["count"], 0);
+        assert_eq!(get(&format!("{like}2"), &admin).await.2["count"], 1);
+        let (_, _, j) = get("/api/search/?query=geheimnis", &nobody).await;
+        assert_eq!(j["total"], 0, "{j}");
+    }
+
+    #[tokio::test]
+    async fn stored_secrets_are_not_given_out() {
+        let (app, st, _d) = app().await;
+        let admin = login(&app).await;
+        let (_, eve) = account(&app, &admin, "eve", json!(["view_document"])).await;
+        let b = json!({"name": "m", "password": "imap-secret"});
+        let (s, _, m) = call(
+            &app,
+            "POST",
+            "/api/mail_accounts/",
+            Some(&admin),
+            Some(b),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (s, &m["password"]),
+            (StatusCode::CREATED, &json!("**********"))
+        );
+        let uri = format!("/api/mail_accounts/{}/", m["id"]);
+        for (method, uri, body) in [
+            ("GET", "/api/mail_accounts/", None),
+            ("GET", uri.as_str(), None),
+            ("PATCH", uri.as_str(), Some(json!({"name": "x"}))),
+            ("DELETE", uri.as_str(), None),
+            ("POST", "/api/workflows/", Some(json!({"name": "x"}))),
+        ] {
+            let (s, _, _) = call(&app, method, uri, Some(&eve), body, None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{method} {uri}");
+        }
+        // sending the mask back keeps the value
+        let (_, _, j) = call(&app, "PATCH", &uri, Some(&admin), Some(m), None).await;
+        assert_eq!(j["password"], "**********");
+        let stored: String = crate::sql::scalar("SELECT body FROM stub_objects")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert!(stored.contains("imap-secret"), "{stored}");
+
+        let b = json!({"llm_api_key": "sk-secret", "app_title": "Archive"});
+        for b in [b, json!({"llm_api_key": "**********"})] {
+            call(&app, "PATCH", "/api/config/1/", Some(&admin), Some(b), None).await;
+        }
+        let (_, _, j) = call(&app, "GET", "/api/config/1/", Some(&eve), None, None).await;
+        assert_eq!(
+            (&j["llm_api_key"], &j["app_title"]),
+            (&json!("**********"), &json!("Archive"))
+        );
+        let stored: String = crate::sql::scalar("SELECT value FROM meta WHERE key = 'app_config'")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert!(stored.contains("sk-secret"), "{stored}");
+    }
+
+    #[tokio::test]
+    async fn share_links_end_and_previews_run_no_scripts() {
+        let (app, st, _d) = app().await;
+        let admin = login(&app).await;
+        let (_, eve) = account(
+            &app,
+            &admin,
+            "eve",
+            json!(["view_document", "view_sharelink"]),
+        )
+        .await;
+        let (_, sly) = account(&app, &admin, "sly", json!(["add_sharelink"])).await;
+        document(&st, 1, None, "text/html", "x").await;
+        document(&st, 2, None, "image/svg+xml", "x").await;
+        document(&st, 3, None, "application/pdf", "x").await;
+        for id in 1..=3 {
+            std::fs::write(st.cfg.originals_dir().join(format!("{id:07}")), "<script>").unwrap();
+        }
+        for (id, want) in [
+            (1, "text/plain"),
+            (2, "application/octet-stream"),
+            (3, "application/pdf"),
+        ] {
+            let uri = format!("/api/documents/{id}/preview/");
+            let (s, h, _) = call(&app, "GET", &uri, Some(&admin), None, None).await;
+            assert_eq!(
+                (s, h[header::CONTENT_TYPE].to_str().unwrap()),
+                (StatusCode::OK, want)
+            );
+        }
+
+        let post = async |t: &str, exp: Value| {
+            let b = json!({"document": 1, "file_version": "original", "expiration": exp});
+            call(&app, "POST", "/api/share_links/", Some(t), Some(b), None).await
+        };
+        assert_eq!(post(&sly, Value::Null).await.0, StatusCode::FORBIDDEN);
+        for bad in [json!("soon"), json!(5), json!("")] {
+            assert_eq!(post(&admin, bad).await.0, StatusCode::BAD_REQUEST);
+        }
+        for (exp, want) in [
+            (json!(null), StatusCode::OK),
+            (json!("2199-01-01"), StatusCode::OK),
+            (json!("2020-01-01"), StatusCode::NOT_FOUND),
+            (json!("2020-01-01T10:00:00"), StatusCode::NOT_FOUND),
+        ] {
+            let (s, _, l) = post(&admin, exp.clone()).await;
+            assert_eq!(s, StatusCode::CREATED, "{l}");
+            let uri = format!("/share/{}", l["slug"].as_str().unwrap());
+            assert_eq!(
+                call(&app, "GET", &uri, None, None, None).await.0,
+                want,
+                "{exp}"
+            );
+        }
+        // stored by an earlier version or an import, and unreadable: no longer valid instead of forever
+        crate::sql::query("UPDATE share_links SET expiration = 'soon', slug = 'abc' WHERE id = 1")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        let (s, _, _) = call(&app, "GET", "/share/abc", None, None, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // who may only see the document does not get the links others made
+        crate::sql::query("UPDATE documents SET owner_id = 1")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        let eve_id: i64 = crate::sql::scalar("SELECT id FROM users WHERE username = 'eve'")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        share(&st, "document", 1, eve_id, &["view"]).await;
+        let uri = "/api/documents/1/share_links/";
+        let n = async |t: &str| {
+            let (_, _, j) = call(&app, "GET", uri, Some(t), None, None).await;
+            j.as_array().unwrap().len()
+        };
+        assert_eq!((n(&admin).await, n(&eve).await), (4, 0));
+    }
+
+    /// Knowing the password is no way around the throttling of the second factor, and a session none around the password.
+    #[tokio::test]
+    async fn second_factor_cannot_be_guessed_or_replaced() {
+        let (app, st, _d) = app().await;
+        let admin = login(&app).await;
+        let (id, token) = account(&app, &admin, "otto2fa", json!(["view_tag"])).await;
+        let hash = crate::enc::hex(<sha2::Sha256 as sha2::Digest>::digest(b"aaaaa-bbbbb"));
+        crate::sql::query("INSERT INTO mfa_totp (user_id, secret, recovery_codes, created) VALUES (?, ?, ?, 'now')")
+            .bind(id).bind(mfa::new_secret()).bind(json!([hash]).to_string()).execute(&st.pool).await.unwrap();
+        let b = json!({"secret": mfa::new_secret(), "code": "123456"});
+        let (s, _, j) = call(
+            &app,
+            "POST",
+            "/api/profile/totp/",
+            Some(&token),
+            Some(b),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+
+        // one recovery code used twice at the same moment works once
+        let (a, b) = tokio::join!(
+            mfa::verify_login(&st.pool, id, "aaaaa-bbbbb"),
+            mfa::verify_login(&st.pool, id, "aaaaa-bbbbb")
+        );
+        assert!(a.unwrap() != b.unwrap());
+
+        let basic = format!("Basic {}", crate::enc::b64("otto2fa:Some-pass-111"));
+        let mut last = StatusCode::OK;
+        for _ in 0..9 {
+            let b = json!({"username": "otto2fa", "password": "Some-pass-111", "code": "wrong"});
+            last = call(&app, "POST", "/api/token/", None, Some(b), None)
+                .await
+                .0;
+            raw(
+                &app,
+                "GET",
+                "/api/tags/",
+                &[("authorization", &basic)],
+                None,
+            )
+            .await;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+
+        // an administrator's reset also ends what signed in before
+        let uri = format!("/api/users/{id}/");
+        let b = json!({"password": "Other-pass-222"});
+        call(&app, "PATCH", &uri, Some(&admin), Some(b), None).await;
+        let (s, _, _) = call(&app, "GET", "/api/profile/", Some(&token), None, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
     }
 }

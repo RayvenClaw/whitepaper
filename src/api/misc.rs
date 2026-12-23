@@ -75,19 +75,10 @@ pub async fn profile_patch(
             .await?;
         super::account::validate_new_password(pw, &name)?;
         // from the browser the current password must be confirmed (API clients keep paperless-ngx behaviour)
-        if u.via_session
-            && auth::authenticate_password(
-                &st.pool,
-                &name,
-                b["current_password"].as_str().unwrap_or(""),
-            )
-            .await?
-            .is_none()
-        {
-            return Err(ApiError::field(
-                "current_password",
-                "Current password is incorrect.",
-            ));
+        if u.via_session {
+            let pw = b["current_password"].as_str().unwrap_or("");
+            let wrong = ApiError::field("current_password", "Current password is incorrect.");
+            super::account::confirm_password(&st, u.id, pw, wrong).await?;
         }
         crate::sql::query("UPDATE users SET password_hash = ? WHERE id = ?")
             .bind(auth::hash_password(pw)?)
@@ -587,6 +578,13 @@ pub async fn users_patch(
     user_by_id(&st, id).await?;
     guard_escalation(&st, &u, Some(id), &b).await?;
     apply_user(&st, id, &b).await?;
+    // apps included, unless it is the own password: that would end the client that is asking
+    if id != u.id && new_password(&b).is_some() {
+        crate::sql::query("DELETE FROM tokens WHERE user_id = ?")
+            .bind(id)
+            .execute(&st.pool)
+            .await?;
+    }
     Ok(Json(user_by_id(&st, id).await?))
 }
 pub async fn users_delete(
@@ -1023,6 +1021,16 @@ pub async fn sv_patch(
 ) -> ApiResult<Json<Value>> {
     u.require("change_savedview")?;
     let _ = sv_get(State(st.clone()), u.clone(), Extension(ver), Path(id)).await?;
+    let can: i64 = crate::sql::scalar(format!(
+        "SELECT count(*) FROM saved_views s WHERE id = ? AND {}",
+        u.changeable("savedview", "s")
+    ))
+    .bind(id)
+    .fetch_one(&st.pool)
+    .await?;
+    if can == 0 {
+        return Err(ApiError::forbidden());
+    }
     sv_apply(&st, id, &b).await?;
     sv_get(State(st), u, Extension(ver), Path(id)).await
 }
@@ -1050,6 +1058,40 @@ fn sl_json(r: &crate::sql::Row) -> Value {
     json!({"id": r.get::<i64,_>("id"), "created": r.get::<String,_>("created"), "expiration": r.get::<Option<String>,_>("expiration"),
         "slug": r.get::<String,_>("slug"), "document": r.get::<i64,_>("document_id"), "document_title": r.get::<Option<String>,_>("document_title"), "file_version": r.get::<String,_>("file_version")})
 }
+/// When a link ends: RFC 3339, or as Django also takes it a date, or date and time, in UTC.
+fn parse_expiration(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(t.to_utc());
+    }
+    for f in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(t) = chrono::NaiveDateTime::parse_from_str(s, f) {
+            return Some(t.and_utc());
+        }
+    }
+    let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()?;
+    Some(d.and_time(chrono::NaiveTime::MIN).and_utc())
+}
+/// Refuses an end that could not be read later: such a link would have none.
+fn checked_expiration(v: &Value) -> ApiResult<Option<&str>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(s) if parse_expiration(s).is_some() => Ok(Some(s)),
+        _ => Err(ApiError::field("expiration", "Datetime has wrong format.")),
+    }
+}
+fn check_file_version(ver: &str) -> ApiResult<()> {
+    if ["archive", "original"].contains(&ver) {
+        return Ok(());
+    }
+    Err(ApiError::field(
+        "file_version",
+        &format!("\"{ver}\" is not a valid choice."),
+    ))
+}
 pub async fn sl_list(
     State(st): State<AppState>,
     u: AuthUser,
@@ -1073,17 +1115,15 @@ pub async fn sl_create(
     Json(b): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     u.require("add_sharelink")?;
+    // a link gives the file to anyone, the one who makes it included
+    u.require("view_document")?;
     let doc = b["document"]
         .as_i64()
         .ok_or_else(|| ApiError::field("document", "This field is required."))?;
     documents::load_row(&st, &u, doc, false).await?;
     let ver = b["file_version"].as_str().unwrap_or("archive");
-    if !["archive", "original"].contains(&ver) {
-        return Err(ApiError::field(
-            "file_version",
-            &format!("\"{ver}\" is not a valid choice."),
-        ));
-    }
+    check_file_version(ver)?;
+    let expiration = checked_expiration(&b["expiration"])?;
     let slug = format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -1091,7 +1131,7 @@ pub async fn sl_create(
     )[..50]
         .to_string();
     let id = crate::sql::query("INSERT INTO share_links (slug, document_id, created, expiration, file_version, owner_id) VALUES (?,?,?,?,?,?)")
-        .bind(&slug).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(b["expiration"].as_str()).bind(ver).bind(u.id).execute(&st.pool).await?.last_insert_rowid();
+        .bind(&slug).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(expiration).bind(ver).bind(u.id).execute(&st.pool).await?.last_insert_rowid();
     let r = crate::sql::query("SELECT s.*, (SELECT title FROM documents d WHERE d.id = s.document_id) AS document_title FROM share_links s WHERE id = ?")
         .bind(id)
         .fetch_one(&st.pool)
@@ -1121,9 +1161,12 @@ pub async fn sl_patch(
     u.require("change_sharelink")?;
     // answers 404 for a link of someone else, before anything is changed
     let _ = sl_get(State(st.clone()), u.clone(), Path(id)).await?;
+    if let Some(v) = b["file_version"].as_str() {
+        check_file_version(v)?;
+    }
     if let Some(e) = b.get("expiration") {
         crate::sql::query("UPDATE share_links SET expiration = ? WHERE id = ?")
-            .bind(e.as_str())
+            .bind(checked_expiration(e)?)
             .bind(id)
             .execute(&st.pool)
             .await?;
@@ -1156,9 +1199,12 @@ pub async fn doc_share_links(
     u: AuthUser,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    u.require("view_sharelink")?;
     documents::load_row(&st, &u, id, false).await?;
-    let rows = crate::sql::query("SELECT s.*, (SELECT title FROM documents d WHERE d.id = s.document_id) AS document_title FROM share_links s WHERE document_id = ?")
+    // the links of others only for those who may change the document: a link outlives the permission to see it
+    let rows = crate::sql::query(format!("SELECT s.*, (SELECT title FROM documents d WHERE d.id = s.document_id) AS document_title FROM share_links s WHERE document_id = ? AND (s.owner_id = ? OR EXISTS (SELECT 1 FROM documents d WHERE d.id = s.document_id AND {}))", u.changeable("document", "d")))
         .bind(id)
+        .bind(u.id)
         .fetch_all(&st.pool)
         .await?;
     Ok(Json(Value::Array(rows.iter().map(sl_json).collect())))
@@ -1174,9 +1220,7 @@ pub async fn share_public(
         .await?
         .ok_or_else(ApiError::not_found)?;
     if let Some(exp) = r.get::<Option<String>, _>("expiration")
-        && chrono::DateTime::parse_from_rfc3339(&exp)
-            .map(|e| e < chrono::Utc::now())
-            .unwrap_or(false)
+        && parse_expiration(&exp).is_none_or(|e| e < chrono::Utc::now())
     {
         return Err(ApiError::not_found());
     }
@@ -1513,6 +1557,7 @@ pub async fn tasks_summary(
     u: AuthUser,
     Query(p): Query<Params>,
 ) -> ApiResult<Json<Value>> {
+    u.require("view_paperlesstask")?;
     let days: i64 = match p.get1("days") {
         Some(d) => d
             .parse()
@@ -1555,6 +1600,7 @@ pub async fn tasks_status_counts(
     u: AuthUser,
     Query(p): Query<Params>,
 ) -> ApiResult<Json<Value>> {
+    u.require("view_paperlesstask")?;
     let mut p2 = p.clone();
     p2.retain(|(k, _)| k != "status" && k != "is_complete");
     let qb = task_filters(&u, &p2, 10);
@@ -1593,6 +1639,7 @@ pub async fn tasks_active(
     u: AuthUser,
     Extension(ver): Extension<ApiVersion>,
 ) -> ApiResult<Json<Value>> {
+    u.require("view_paperlesstask")?;
     let qb = task_filters(&u, &vec![], ver.0);
     let mut w = qb.wheres.clone();
     w.push("status IN ('PENDING','STARTED')".into());
@@ -1668,7 +1715,14 @@ pub async fn trash_action(
     u: AuthUser,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    u.require("delete_document")?;
     let action = b["action"].as_str().unwrap_or("");
+    // whoever may delete a document may also take that back; deleting for good is up to the owner
+    let allowed = if action == "empty" {
+        u.owned("d")
+    } else {
+        u.changeable("document", "d")
+    };
     let mut errors = serde_json::Map::new();
     if action != "restore" && action != "empty" {
         errors.insert(
@@ -1682,8 +1736,7 @@ pub async fn trash_action(
         .unwrap_or_default();
     if ids.is_empty() {
         ids = crate::sql::scalar(format!(
-            "SELECT d.id FROM documents d WHERE d.deleted_at IS NOT NULL AND {}",
-            u.visible("document", "d")
+            "SELECT d.id FROM documents d WHERE d.deleted_at IS NOT NULL AND {allowed}"
         ))
         .fetch_all(&st.pool)
         .await?;
@@ -1707,6 +1760,17 @@ pub async fn trash_action(
     }
     if !errors.is_empty() {
         return Err(ApiError::Fields(Value::Object(errors)));
+    }
+    for id in &ids {
+        let can: i64 = crate::sql::scalar(format!(
+            "SELECT count(*) FROM documents d WHERE d.id = ? AND {allowed}"
+        ))
+        .bind(id)
+        .fetch_one(&st.pool)
+        .await?;
+        if can == 0 {
+            return Err(ApiError::forbidden());
+        }
     }
     for id in &ids {
         if action == "restore" {
@@ -1734,9 +1798,35 @@ pub async fn stub_list(st: &AppState, kind: &str) -> ApiResult<Json<Value>> {
             .collect(),
     )))
 }
+/// Never answered, only replaced: what gives access to other services.
+const SECRET_KEYS: &[&str] = &[
+    "password",
+    "refresh_token",
+    "llm_embedding_api_key",
+    "llm_api_key",
+    "remote_ocr_api_key",
+];
+const MASK: &str = "**********";
+fn mask_secrets(v: &mut Value) {
+    for k in SECRET_KEYS {
+        if let Some(s) = v.get_mut(*k)
+            && s.as_str().is_some_and(|s| !s.is_empty())
+        {
+            *s = MASK.into();
+        }
+    }
+}
+/// A client that sends back what it was given does not mean the mask as the new value.
+fn is_masked(key: &str, v: &Value) -> bool {
+    SECRET_KEYS.contains(&key) && v.as_str().is_some_and(|s| s.starts_with("***"))
+}
 fn stub_body(id: i64, body: &str) -> Value {
     let mut v: Value = serde_json::from_str(body).unwrap_or(json!({}));
+    if !v.is_object() {
+        v = json!({});
+    }
     v["id"] = id.into();
+    mask_secrets(&mut v);
     v
 }
 pub async fn stub_create(
@@ -1762,9 +1852,15 @@ pub async fn stub_get(st: &AppState, kind: &str, id: i64) -> ApiResult<Json<Valu
     Ok(Json(stub_body(r.get("id"), r.get("body"))))
 }
 pub async fn stub_patch(st: &AppState, kind: &str, id: i64, b: Value) -> ApiResult<Json<Value>> {
-    let Json(mut cur) = stub_get(st, kind, id).await?;
+    let stored: Option<String> =
+        crate::sql::scalar("SELECT body FROM stub_objects WHERE kind = ? AND id = ?")
+            .bind(kind)
+            .bind(id)
+            .fetch_optional(&st.pool)
+            .await?;
+    let mut cur: Value = serde_json::from_str(&stored.ok_or_else(ApiError::not_found)?)?;
     if let (Some(c), Some(n)) = (cur.as_object_mut(), b.as_object()) {
-        for (k, v) in n {
+        for (k, v) in n.iter().filter(|(k, v)| !is_masked(k, v)) {
             c.insert(k.clone(), v.clone());
         }
     }
@@ -1785,51 +1881,56 @@ pub async fn stub_delete(st: &AppState, kind: &str, id: i64) -> ApiResult<Status
 }
 
 macro_rules! stub_routes {
-    ($m:ident, $kind:expr) => {
+    ($m:ident, $kind:expr, $perm:literal) => {
         pub mod $m {
             use super::*;
-            pub async fn list(State(st): State<AppState>, _u: AuthUser) -> ApiResult<Json<Value>> {
+            pub async fn list(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
+                u.require(concat!("view_", $perm))?;
                 stub_list(&st, $kind).await
             }
             pub async fn create(
                 State(st): State<AppState>,
-                _u: AuthUser,
+                u: AuthUser,
                 Json(b): Json<Value>,
             ) -> ApiResult<(StatusCode, Json<Value>)> {
+                u.require(concat!("add_", $perm))?;
                 stub_create(&st, $kind, b).await
             }
             pub async fn get(
                 State(st): State<AppState>,
-                _u: AuthUser,
+                u: AuthUser,
                 Path(id): Path<i64>,
             ) -> ApiResult<Json<Value>> {
+                u.require(concat!("view_", $perm))?;
                 stub_get(&st, $kind, id).await
             }
             pub async fn patch(
                 State(st): State<AppState>,
-                _u: AuthUser,
+                u: AuthUser,
                 Path(id): Path<i64>,
                 Json(b): Json<Value>,
             ) -> ApiResult<Json<Value>> {
+                u.require(concat!("change_", $perm))?;
                 stub_patch(&st, $kind, id, b).await
             }
             pub async fn delete(
                 State(st): State<AppState>,
-                _u: AuthUser,
+                u: AuthUser,
                 Path(id): Path<i64>,
             ) -> ApiResult<StatusCode> {
+                u.require(concat!("delete_", $perm))?;
                 stub_delete(&st, $kind, id).await
             }
         }
     };
 }
-stub_routes!(mail_accounts, "mail_account");
-stub_routes!(mail_rules, "mail_rule");
-stub_routes!(workflows, "workflow");
-stub_routes!(workflow_triggers, "workflow_trigger");
-stub_routes!(workflow_actions, "workflow_action");
-stub_routes!(share_link_bundles, "share_link_bundle");
-stub_routes!(ocr_templates, "ocr_template");
+stub_routes!(mail_accounts, "mail_account", "mailaccount");
+stub_routes!(mail_rules, "mail_rule", "mailrule");
+stub_routes!(workflows, "workflow", "workflow");
+stub_routes!(workflow_triggers, "workflow_trigger", "workflow");
+stub_routes!(workflow_actions, "workflow_action", "workflow");
+stub_routes!(share_link_bundles, "share_link_bundle", "sharelink");
+stub_routes!(ocr_templates, "ocr_template", "applicationconfiguration");
 
 /// Render a storage-path template against a document (`POST /api/storage_paths/test/`).
 pub async fn storage_path_test(
@@ -1843,6 +1944,7 @@ pub async fn storage_path_test(
     let doc = b["document"]
         .as_i64()
         .ok_or_else(|| ApiError::field("document", "This field is required."))?;
+    u.require("view_document")?;
     documents::load_row(&st, &u, doc, false).await?;
     let vars = crate::files::template_vars(&st, doc)
         .await?
@@ -1932,6 +2034,12 @@ const CONFIG_KEYS: &[&str] = &[
 ];
 
 pub async fn config_list(State(st): State<AppState>, _u: AuthUser) -> ApiResult<Json<Value>> {
+    let mut c = app_config(&st).await?;
+    mask_secrets(&mut c);
+    Ok(Json(json!([c])))
+}
+/// The configuration with its secrets.
+async fn app_config(st: &AppState) -> ApiResult<Value> {
     let stored: Option<String> =
         crate::sql::scalar("SELECT value FROM meta WHERE key = 'app_config'")
             .fetch_optional(&st.pool)
@@ -1950,7 +2058,7 @@ pub async fn config_list(State(st): State<AppState>, _u: AuthUser) -> ApiResult<
             o.insert(k.clone(), v.clone());
         }
     }
-    Ok(Json(json!([base])))
+    Ok(base)
 }
 pub async fn config_patch(
     State(st): State<AppState>,
@@ -1960,16 +2068,16 @@ pub async fn config_patch(
     if !u.is_superuser {
         return Err(ApiError::forbidden());
     }
-    let Json(cur) = config_list(State(st.clone()), u).await?;
-    let mut c = cur[0].clone();
+    let mut c = app_config(&st).await?;
     if let (Some(co), Some(bo)) = (c.as_object_mut(), b.as_object()) {
         for (k, v) in bo {
-            if k != "id" {
+            if k != "id" && !is_masked(k, v) {
                 co.insert(k.clone(), v.clone());
             }
         }
     }
     crate::sql::query("INSERT INTO meta (key, value) VALUES ('app_config', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(c.to_string()).execute(&st.pool).await?;
+    mask_secrets(&mut c);
     Ok(Json(c))
 }
 pub async fn config_get(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
@@ -2003,7 +2111,9 @@ pub async fn global_search(
             .into_response());
     }
     let mut total = 0;
-    if let Some(fts) = crate::search::to_fts_query(q) {
+    if u.can("view_document")
+        && let Some(fts) = crate::search::to_fts_query(q)
+    {
         let rows = crate::sql::query(format!("SELECT d.* FROM documents d JOIN (SELECT rowid AS rid, bm25(documents_fts) AS s FROM documents_fts WHERE documents_fts MATCH ?) x ON x.rid = d.id WHERE d.deleted_at IS NULL AND {} ORDER BY x.s LIMIT 5", u.visible("document", "d")))
             .bind(fts).fetch_all(&st.pool).await?;
         let docs =
@@ -2018,6 +2128,9 @@ pub async fn global_search(
         ("storage_paths", "storage_paths", "storagepath"),
         ("tags", "tags", "tag"),
     ] {
+        if !u.can(&format!("view_{kind}")) {
+            continue;
+        }
         let rows = crate::sql::query(format!(
             "SELECT t.id, t.name, t.\"match\" AS m, t.matching_algorithm, t.is_insensitive, t.owner_id FROM {table} t WHERE t.name LIKE ? ESCAPE '\\' AND {} LIMIT 5",
             u.visible(kind, "t")
@@ -2041,12 +2154,13 @@ pub async fn global_search(
 }
 pub async fn autocomplete(
     State(st): State<AppState>,
-    _u: AuthUser,
+    u: AuthUser,
     Query(p): Query<Params>,
 ) -> ApiResult<Json<Value>> {
+    u.require("view_document")?;
     let limit = p.get1("limit").and_then(|v| v.parse().ok()).unwrap_or(10);
     Ok(Json(json!(
-        crate::search::autocomplete(&st.pool, p.get1("term").unwrap_or(""), limit).await?
+        crate::search::autocomplete(&st.pool, &u, p.get1("term").unwrap_or(""), limit).await?
     )))
 }
 
@@ -2058,11 +2172,11 @@ pub async fn bulk_edit_objects(
     let ot = b["object_type"]
         .as_str()
         .ok_or_else(|| ApiError::bad("object_type required"))?;
-    let (table, kind) = match ot {
-        "tags" => ("tags", "tag"),
-        "correspondents" => ("correspondents", "correspondent"),
-        "document_types" => ("document_types", "documenttype"),
-        "storage_paths" => ("storage_paths", "storagepath"),
+    let entity = match ot {
+        "tags" => super::entities::TAGS,
+        "correspondents" => super::entities::CORRESPONDENTS,
+        "document_types" => super::entities::DOCUMENT_TYPES,
+        "storage_paths" => super::entities::STORAGE_PATHS,
         _ => {
             return Err(ApiError::field(
                 "object_type",
@@ -2070,24 +2184,39 @@ pub async fn bulk_edit_objects(
             ));
         }
     };
-    let ids: Vec<i64> = b["objects"]
+    let (table, kind) = (entity.table, entity.kind);
+    // all or nothing: every existing object must be one the user may do this to
+    let (allowed, perm) = match b["operation"].as_str() {
+        Some("delete") => (u.changeable(kind, "t"), format!("delete_{kind}")),
+        Some("set_permissions") => (u.owned("t"), format!("change_{kind}")),
+        _ => return Err(ApiError::bad("invalid operation")),
+    };
+    u.require(&perm)?;
+    let mut ids: Vec<i64> = vec![];
+    for id in b["objects"]
         .as_array()
         .ok_or_else(|| ApiError::bad("objects required"))?
         .iter()
         .filter_map(|x| x.as_i64())
-        .collect();
+    {
+        let ok: Option<i64> =
+            crate::sql::scalar(format!("SELECT {allowed} FROM {table} t WHERE t.id = ?"))
+                .bind(id)
+                .fetch_optional(&st.pool)
+                .await?;
+        match ok {
+            Some(0) => return Err(ApiError::forbidden()),
+            Some(_) if !ids.contains(&id) => ids.push(id),
+            _ => {}
+        }
+    }
     match b["operation"].as_str() {
         Some("delete") => {
-            u.require(&format!("delete_{kind}"))?;
             for id in ids {
-                crate::sql::query(format!("DELETE FROM {table} WHERE id = ?"))
-                    .bind(id)
-                    .execute(&st.pool)
-                    .await?;
+                entity.delete(&st, &u, id).await?;
             }
         }
-        Some("set_permissions") => {
-            u.require(&format!("change_{kind}"))?;
+        _ => {
             for id in ids {
                 if let Some(o) = b.get("owner") {
                     crate::sql::query(format!("UPDATE {table} SET owner_id = ? WHERE id = ?"))
@@ -2101,7 +2230,6 @@ pub async fn bulk_edit_objects(
                 }
             }
         }
-        _ => return Err(ApiError::bad("invalid operation")),
     }
     Ok(Json(json!({"result": "OK"})))
 }

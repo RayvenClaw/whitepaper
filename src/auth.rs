@@ -101,6 +101,15 @@ impl AuthUser {
         )
     }
 
+    /// SQL predicate: rows aliased `a` whose sharing and existence this user decides on: their own and those
+    /// without an owner. Being allowed to change something someone else shared is less than this.
+    pub fn owned(&self, a: &str) -> String {
+        if self.is_superuser {
+            return "1=1".into();
+        }
+        format!("({a}.owner_id IS NULL OR {a}.owner_id = {})", self.id)
+    }
+
     pub fn changeable(&self, kind: &str, a: &str) -> String {
         if self.is_superuser {
             return "1=1".into();
@@ -149,25 +158,48 @@ async fn load_user(pool: &crate::sql::Pool, id: i64) -> anyhow::Result<Option<Au
     }))
 }
 
+/// Checking a password takes about 20 MB and much CPU time, and anyone may ask for it: few at once.
+static CHECKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+/// The user's id if the password is right. A wrong one counts towards the throttling; a right one does not reset
+/// it (`record_login`), because a second factor may still be missing.
 pub async fn authenticate_password(
     pool: &crate::sql::Pool,
     username: &str,
     password: &str,
 ) -> anyhow::Result<Option<i64>> {
-    let Some(row) =
+    let _permit = CHECKING.acquire().await?;
+    // again, for those who were waiting while others used up the attempts
+    if throttled(username) {
+        return Ok(None);
+    }
+    let row =
         crate::sql::query("SELECT id, password_hash, is_active FROM users WHERE username = ?")
             .bind(username)
             .fetch_optional(pool)
-            .await?
-    else {
-        // spend the same time as a real verification so unknown users cannot be told apart by latency
-        static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let dummy = DUMMY.get_or_init(|| hash_password("whitepaper-dummy").unwrap_or_default());
-        let _ = verify_password(password, dummy);
+            .await?;
+    let stored: Option<String> = row.as_ref().map(|r| r.get("password_hash"));
+    let pw = password.to_string();
+    let right = tokio::task::spawn_blocking(move || match stored {
+        Some(stored) => verify_password(&pw, &stored),
+        None => {
+            // spend the same time as a real verification so unknown users cannot be told apart by latency
+            static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let dummy = DUMMY.get_or_init(|| hash_password("whitepaper-dummy").unwrap_or_default());
+            let _ = verify_password(&pw, dummy);
+            false
+        }
+    })
+    .await?;
+    let Some(row) = row else {
+        record_login(username, false);
         return Ok(None);
     };
     let stored: &str = row.get("password_hash");
-    let ok = row.get::<i64, _>("is_active") != 0 && verify_password(password, stored);
+    let ok = row.get::<i64, _>("is_active") != 0 && right;
+    if !ok {
+        record_login(username, false);
+    }
     if ok {
         if !stored.starts_with("$argon2id$")
             && let Ok(h) = hash_password(password)
@@ -234,13 +266,17 @@ impl FromRequestParts<AppState> for AuthUser {
                         ));
                     }
                     let uid = authenticate_password(&state.pool, u, p).await?;
-                    record_login(u, uid.is_some());
                     // basic auth cannot carry a second factor: accounts with 2FA must use a token
                     match uid {
                         Some(id) if crate::mfa::is_enabled(&state.pool, id).await? => {
                             return Err(ApiError::Detail(axum::http::StatusCode::UNAUTHORIZED, "Two-factor authentication is enabled for this account; use an API token.".into()));
                         }
-                        other => other,
+                        other => {
+                            if other.is_some() {
+                                record_login(u, true);
+                            }
+                            other
+                        }
                     }
                 }
                 None => None,
@@ -403,26 +439,30 @@ pub async fn create_user(
 }
 
 /// Login throttling: after 8 failed attempts for a username, further attempts are refused for 60 s.
+/// Keyed by a hash of the name, so that long made-up names do not fill the memory.
 static FAILURES: std::sync::Mutex<
     Option<std::collections::HashMap<String, (u32, std::time::Instant)>>,
 > = std::sync::Mutex::new(None);
+
+fn throttle_key(username: &str) -> String {
+    token_hash(&username.to_lowercase())
+}
 
 pub fn throttled(username: &str) -> bool {
     let mut g = FAILURES.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
     m.retain(|_, (_, t)| t.elapsed() < std::time::Duration::from_secs(60));
-    m.get(&username.to_lowercase())
-        .is_some_and(|(n, _)| *n >= 8)
+    m.get(&throttle_key(username)).is_some_and(|(n, _)| *n >= 8)
 }
 
 pub fn record_login(username: &str, ok: bool) {
     let mut g = FAILURES.lock().unwrap();
     let m = g.get_or_insert_with(Default::default);
     if ok {
-        m.remove(&username.to_lowercase());
+        m.remove(&throttle_key(username));
     } else {
         let e = m
-            .entry(username.to_lowercase())
+            .entry(throttle_key(username))
             .or_insert((0, std::time::Instant::now()));
         e.0 += 1;
         e.1 = std::time::Instant::now();

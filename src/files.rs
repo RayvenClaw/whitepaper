@@ -128,16 +128,35 @@ pub async fn template_vars(
         use chrono::Datelike;
         v.insert(p, d10.clone());
         let (y, m, dd) = (nd.year(), nd.month(), nd.day());
-        let k = |s: &str| -> &'static str { Box::leak(format!("{p}_{s}").into_boxed_str()) };
-        v.insert(k("year"), y.to_string());
-        v.insert(k("year_short"), format!("{:02}", y % 100));
-        v.insert(k("month"), format!("{m:02}"));
-        v.insert(k("month_name"), MONTHS[(m - 1) as usize].to_string());
-        v.insert(
-            k("month_name_short"),
-            MONTHS[(m - 1) as usize][..3].to_string(),
-        );
-        v.insert(k("day"), format!("{dd:02}"));
+        let month = MONTHS[(m - 1) as usize];
+        let names: [&'static str; 6] = if p == "created" {
+            [
+                "created_year",
+                "created_year_short",
+                "created_month",
+                "created_month_name",
+                "created_month_name_short",
+                "created_day",
+            ]
+        } else {
+            [
+                "added_year",
+                "added_year_short",
+                "added_month",
+                "added_month_name",
+                "added_month_name_short",
+                "added_day",
+            ]
+        };
+        let values = [
+            y.to_string(),
+            format!("{:02}", y % 100),
+            format!("{m:02}"),
+            month.to_string(),
+            month[..3].to_string(),
+            format!("{dd:02}"),
+        ];
+        v.extend(names.into_iter().zip(values));
     }
     v.insert("title", r.get("title"));
     v.insert(

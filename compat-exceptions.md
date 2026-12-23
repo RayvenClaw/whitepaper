@@ -12,6 +12,10 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | Two-factor | TOTP + recovery codes only (no WebAuthn); Basic auth is refused for accounts with 2FA | Smaller surface; Basic auth cannot carry a code |
 | Passwords | Minimum 8 characters, not numeric-only, not the username | Replaces Django's validator set |
 | Managing users and groups | An account that is not superuser can only grant permissions it has, add users to groups it belongs to, and set passwords of users with no more permissions than itself (403 otherwise) | `change_user` or `change_group` would otherwise amount to every permission |
+| Owner and permissions | Only the owner (or a superuser) can change them, also with `PATCH`; someone with change permission gets 403 | Otherwise one shared document could be taken over |
+| Trash | `POST /api/trash/` needs `delete_document`; restoring needs change permission, emptying needs to be the owner | Deleting for good cannot be undone |
+| Secrets in `mail_accounts` and `config` | Answered as `**********`; sending that back keeps the stored value | Nobody needs to read them again |
+| Resetting a user's password (administrator, `user passwd`) | Also revokes the user's API tokens | A stolen token would survive the reset |
 | `checksum` | SHA-256 (upstream: MD5) | Imports re-hash files; clients treat it as opaque |
 | `all` in document lists (API v10) | Omitted when more than 10 000 documents match; versions < 10 always include it | Upstream deprecated `all` in v10; building it for huge results dominated list latency |
 | `created` for API versions < 9 | `YYYY-MM-DDT00:00:00Z` | Documents carry a date, not a time |

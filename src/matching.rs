@@ -9,6 +9,9 @@ pub const REGEX: i64 = 4;
 pub const FUZZY: i64 = 5;
 pub const AUTO: i64 = 6;
 
+/// Longest pattern accepted, in characters.
+pub const MAX_PATTERN: usize = 256;
+
 pub fn compile_regex(pattern: &str, insensitive: bool) -> Result<Regex, regex::Error> {
     RegexBuilder::new(pattern)
         .case_insensitive(insensitive)
@@ -58,7 +61,8 @@ fn fuzzy(pattern: &str, text: &str, insensitive: bool) -> bool {
     };
     let p: Vec<char> = p.chars().collect();
     let t: Vec<char> = t.chars().collect();
-    if p.is_empty() {
+    // the work grows with the square of the pattern's length
+    if p.is_empty() || p.len() > 2 * MAX_PATTERN {
         return false;
     }
     if t.len() <= p.len() {

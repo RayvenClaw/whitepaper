@@ -265,6 +265,19 @@ struct Src {
     size_pt: Option<(f32, f32)>,
 }
 
+/// A few kilobytes can unpack to an image that fills the memory. This is far beyond any scan (A0 at 300 dpi has
+/// 140 million pixels).
+const MAX_PIXELS: u64 = 200_000_000;
+/// All pages of one TIFF file together, in bytes.
+const MAX_TIFF_BYTES: u64 = 4 << 30;
+
+fn check_pixels(w: u64, h: u64) -> Result<()> {
+    if w.saturating_mul(h) > MAX_PIXELS {
+        bail!("the image is too large ({w} x {h} pixels)");
+    }
+    Ok(())
+}
+
 fn dpi_for(img: &DynamicImage) -> f32 {
     (img.width().max(img.height()) as f32 / 11.69).max(72.0)
 }
@@ -273,6 +286,8 @@ fn decode_image(bytes: &[u8]) -> Result<Src> {
     let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let is_jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
     let mut dec = reader.into_decoder()?;
+    let (w, h) = dec.dimensions();
+    check_pixels(w as u64, h as u64)?;
     let orientation = dec
         .orientation()
         .unwrap_or(image::metadata::Orientation::NoTransforms);
@@ -291,8 +306,10 @@ fn decode_tiff_pages(bytes: &[u8]) -> Result<Vec<Src>> {
     use tiff::decoder::{Decoder, DecodingResult};
     let mut d = Decoder::new(Cursor::new(bytes))?;
     let mut out = vec![];
+    let mut total = 0u64;
     loop {
         let (w, h) = d.dimensions()?;
+        check_pixels(w as u64, h as u64)?;
         let ct = d.colortype()?;
         let res = d.read_image()?;
         let img = match (res, ct) {
@@ -308,11 +325,17 @@ fn decode_tiff_pages(bytes: &[u8]) -> Result<Vec<Src>> {
             _ => None,
         };
         match img {
-            Some(i) => out.push(Src {
-                img: i,
-                jpeg: None,
-                size_pt: None,
-            }),
+            Some(i) => {
+                total += i.as_bytes().len() as u64;
+                if total > MAX_TIFF_BYTES {
+                    bail!("the pages of this TIFF file are too large together");
+                }
+                out.push(Src {
+                    img: i,
+                    jpeg: None,
+                    size_pt: None,
+                })
+            }
             None => bail!("unsupported TIFF page format"),
         }
         if !d.more_images() {
@@ -398,17 +421,20 @@ fn embedded_image(doc: &lopdf::Document, page: lopdf::ObjectId) -> Result<Src> {
     let imgs = doc.get_page_images(page)?;
     let best = imgs
         .iter()
-        .max_by_key(|i| i.width * i.height)
+        .max_by_key(|i| i.width.saturating_mul(i.height))
         .ok_or_else(|| anyhow!("page has no embedded image"))?;
     let filters = best.filters.clone().unwrap_or_default();
     if filters.last().map(String::as_str) == Some("DCTDecode") && filters.len() == 1 {
         return decode_image(best.content);
     }
     let stream = doc.get_object(best.id)?.as_stream()?;
+    let side = |n: i64| u32::try_from(n).map_err(|_| anyhow!("invalid image size"));
+    let (w, h) = (side(best.width)?, side(best.height)?);
+    check_pixels(w as u64, h as u64)?;
     let raw = stream
-        .decompressed_content()
+        // at most three bytes per pixel are used below, plus one per row for PNG predictors
+        .decompressed_content_with_limit((w as usize * 3 + 1) * h as usize + 1024)
         .map_err(|e| anyhow!("unsupported image encoding {filters:?}: {e}"))?;
-    let (w, h) = (best.width as u32, best.height as u32);
     if best.bits_per_component.unwrap_or(8) != 8 {
         bail!("unsupported bit depth in scanned PDF page");
     }
@@ -1193,6 +1219,31 @@ mod tests {
         assert_eq!(sniff_mime(b"%PDF-1.7", "x"), Some("application/pdf"));
         assert_eq!(sniff_mime(b"hello", "notes.md"), Some("text/plain"));
         assert_eq!(sniff_mime(b"\x00\x01", "x.bin"), None);
+    }
+    #[test]
+    fn huge_images_are_refused_before_they_are_unpacked() {
+        // a BMP header that announces 60000 x 60000 pixels
+        let mut b = b"BM".to_vec();
+        for v in [
+            54u32 + 3,
+            0,
+            54,
+            40,
+            60_000,
+            60_000,
+            1 | 24 << 16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend([0; 3]);
+        let err = decode_image(&b).err().unwrap().to_string();
+        assert!(err.contains("too large"), "{err}");
     }
     #[test]
     fn globs() {

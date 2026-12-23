@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// Highest page number accepted in a range, which is written out page by page.
+const MAX_PAGE: u32 = 100_000;
+
 struct DocFiles {
     id: i64,
     orig: std::path::PathBuf,
@@ -264,6 +267,14 @@ pub async fn run(
             if docs.len() < 2 {
                 return Err(ApiError::bad("merge needs at least two documents"));
             }
+            // only the merged documents were checked for permission
+            let meta_id = params["metadata_document_id"].as_i64().unwrap_or(docs[0]);
+            if !docs.contains(&meta_id) {
+                return Err(ApiError::field(
+                    "metadata_document_id",
+                    "must be one of the merged documents",
+                ));
+            }
             let mut paths = vec![];
             for id in docs {
                 paths.push(source_pdf(&files(st, *id).await?)?);
@@ -271,7 +282,6 @@ pub async fn run(
             let merged = tokio::task::spawn_blocking(move || merge_docs(&paths))
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))??;
-            let meta_id = params["metadata_document_id"].as_i64().unwrap_or(docs[0]);
             let mut ov = metadata_overrides(st, meta_id).await?;
             let first = files(st, docs[0]).await?;
             ov["title"] =
@@ -309,7 +319,9 @@ pub async fn run(
                             },
                         );
                         match (first, last) {
-                            (Some(f), Some(l)) if f >= 1 && f <= l => out.push((f..=l).collect()),
+                            (Some(f), Some(l)) if f >= 1 && f <= l && l <= MAX_PAGE => {
+                                out.push((f..=l).collect())
+                            }
                             _ => {
                                 return Err(ApiError::Fields(
                                     json!({"non_field_errors": ["invalid pages specified"]}),

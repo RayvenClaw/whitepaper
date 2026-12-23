@@ -5,7 +5,8 @@ an embedded Preact web UI, SQLite, and **local OCR** — no Redis, Celery, Postg
 It speaks the paperless-ngx REST API, so existing mobile apps, scanner scripts and integrations keep working.
 
 ```sh
-docker compose up -d        # http://localhost:8000  (admin / the password from compose.yaml)
+docker compose up -d                          # http://localhost:8000, user admin
+docker compose logs whitepaper | grep password   # the password made up on the first start (or set PAPERLESS_ADMIN_PASSWORD before)
 ```
 
 * **API**: `/api/...` is paperless-ngx compatible (token / basic auth, pagination envelope, filters, API versions 1–9,

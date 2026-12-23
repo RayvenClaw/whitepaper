@@ -335,6 +335,19 @@ impl Entity {
                 None => add("matching_algorithm", "A valid integer is required.".into()),
             }
         }
+        // every new document is compared with it; the same limit as upstream
+        if o.get("match")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| m.chars().count() > crate::matching::MAX_PATTERN)
+        {
+            add(
+                "match",
+                format!(
+                    "Ensure this field has no more than {} characters.",
+                    crate::matching::MAX_PATTERN
+                ),
+            );
+        }
         if o.get("matching_algorithm").and_then(|x| x.as_i64()) == Some(4)
             && let Some(re) = o.get("match").and_then(|m| m.as_str())
             && regex_lite_invalid(re)
@@ -504,6 +517,7 @@ impl Entity {
         if can == 0 {
             return Err(ApiError::forbidden());
         }
+        guard_sharing(&st.pool, u, self.kind, self.table, id, &body).await?;
         let cols = self.parse_body(&body, partial)?;
         let cur_owner: Option<i64> =
             crate::sql::scalar(format!("SELECT owner_id FROM {} WHERE id = ?", self.table))

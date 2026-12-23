@@ -206,6 +206,7 @@ pub fn to_fts_query(q: &str) -> Option<String> {
 
 pub async fn autocomplete(
     pool: &crate::sql::Pool,
+    u: &crate::auth::AuthUser,
     term: &str,
     limit: i64,
 ) -> anyhow::Result<Vec<String>> {
@@ -219,9 +220,18 @@ pub async fn autocomplete(
     }
     // range seek on the (sorted) vocabulary, then rank only that small candidate set by document frequency
     let upper = format!("{t}\u{10FFFF}");
-    crate::sql::scalar(
-        "SELECT term FROM (SELECT term, doc FROM documents_vocab WHERE term >= ?1 AND term < ?2 LIMIT 300) WHERE length(term) > 2 ORDER BY doc DESC, term LIMIT ?3",
-    )
+    // the vocabulary is that of all documents: a word is suggested only if a document the user may see has it
+    let seen = if u.is_superuser {
+        String::new()
+    } else {
+        format!(
+            " AND EXISTS (SELECT 1 FROM documents_fts JOIN documents d ON d.id = documents_fts.rowid WHERE documents_fts MATCH '\"' || v.term || '\"' AND {})",
+            u.visible("document", "d")
+        )
+    };
+    crate::sql::scalar(format!(
+        "SELECT term FROM (SELECT term, doc FROM documents_vocab WHERE term >= ?1 AND term < ?2 LIMIT 300) v WHERE length(term) > 2{seen} ORDER BY doc DESC, term LIMIT ?3"
+    ))
     .bind(&t)
     .bind(upper)
     .bind(limit.clamp(1, 100))

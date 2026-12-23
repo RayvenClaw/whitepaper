@@ -25,7 +25,15 @@ FROM debian:trixie-slim AS pdfium
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /pdfium
-RUN curl -fsSL "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-$(case "$TARGETARCH" in arm64) echo arm64;; *) echo x64;; esac).tgz" | tar xz lib/libpdfium.so
+# a pinned release checked against its SHA-256, the same one as in docker/mobile.Dockerfile
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      arm64) arch=arm64 sum=5acb4dcb2110d5e9fbaea2c8ce2b604418e3ad3a2ca56802a880ae47856d3f4a;; \
+      *) arch=x64 sum=56a043d7a70a28d990a6dad6a72c84f7587d41c5ed763c830da58e06e3fcbc3b;; \
+    esac; \
+    curl -fsSL --retry 3 -o p.tgz "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8218/pdfium-linux-$arch.tgz"; \
+    echo "$sum  p.tgz" | sha256sum -c --quiet -; \
+    tar xzf p.tgz lib/libpdfium.so; rm p.tgz
 
 # ---- runtime -------------------------------------------------------------------
 FROM debian:trixie-slim
