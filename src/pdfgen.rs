@@ -8,6 +8,7 @@ use lopdf::{
     dictionary,
 };
 
+#[derive(Clone)]
 pub struct PdfPage {
     pub img: DynamicImage,
     /// JPEG bytes that exactly encode `img` (enables lossless passthrough).

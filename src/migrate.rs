@@ -120,6 +120,10 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
             std::fs::copy(st.cfg.archive_dir().join(a), dir.join(&an))?;
             rec["__exported_archive_name__"] = an.into();
         }
+        let crops = crate::crops::export(&st.pool, id).await?;
+        if crops != json!([]) {
+            rec["__whitepaper_crops__"] = crops;
+        }
         let tp = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
         if tp.exists() {
             let tn = format!("files/{id:07}_thumbnail.webp");

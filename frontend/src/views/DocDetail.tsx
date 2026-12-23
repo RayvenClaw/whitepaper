@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, blobUrl, type Doc, download, fileChanged, fileUrl, type Page } from "../api";
 import { CfInput } from "../cf";
+import { CropProposals, CropTool } from "../crops";
 import { parsePages } from "../pages";
 import { navigate, setGuard } from "../router";
 import {
@@ -270,6 +271,7 @@ export default function DocDetail({ id }: { id: number }) {
         </section>
         <section class="meta">
           <h1>{doc.title}</h1>
+          {edit && !processing && <CropProposals id={id} onChanged={follow} />}
           {edit && (
             <Suggestions
               id={id}
@@ -751,6 +753,9 @@ function FileTools({ doc, processing, onChanged }: { doc: Doc; processing: boole
             </>
           )}
         </>
+      )}
+      {(pdf || doc.mime_type.startsWith("image/")) && (
+        <CropTool id={doc.id} pages={pages ?? 1} off={off} onChanged={onChanged} />
       )}
       <div class="row">
         <button disabled={off} onClick={again}>

@@ -35,6 +35,13 @@ The UI SHALL offer turning, deleting, splitting and merging pages and reading th
 - **WHEN** a user turns the pages of a scanned PDF
 - **THEN** the preview shows them turned and the text stays searchable
 
+### Requirement: Cutting pages to the paper
+Where the server proposes a cut, the UI SHALL show the page as it is with the outline of the cut next to the result, on the upload page and on the document's page, and offer to accept it, adjust it or leave the page as it is. The file tools SHALL offer cutting any scanned page by its four corners (by pointer and by keyboard), changing a cut and undoing it.
+
+#### Scenario: Just uploaded
+- **WHEN** a user uploads a photo of a sheet on a table and accepts the proposal
+- **THEN** the preview and the thumbnail show the sheet alone
+
 ### Requirement: Scanning with the camera
 The UI SHALL turn several photographed or chosen pictures into one PDF in the browser and upload it like any other file. Pages SHALL be reorderable, turnable, croppable (by pointer and by keyboard), replaceable and removable before saving. Leaving with unsaved pages SHALL ask first, and a failed upload SHALL keep them.
 

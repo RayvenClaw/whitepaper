@@ -493,6 +493,14 @@ pub fn router(st: AppState) -> Router {
             "/api/documents/{id}/suggestions/",
             get(documents::suggestions),
         )
+        .route(
+            "/api/documents/{id}/crops/",
+            get(crate::crops::get).post(crate::crops::post),
+        )
+        .route(
+            "/api/documents/{id}/crops/{page}/image/",
+            get(crate::crops::image),
+        )
         .route("/api/documents/{id}/history/", get(documents::history))
         .route("/api/documents/{id}/root/", get(doc_root))
         .route(
@@ -2298,5 +2306,277 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         panic!("never failed");
+    }
+
+    /// Work through the queue once, as the workers do.
+    async fn work(st: &AppState) {
+        while crate::ingest::work_once(st).await.unwrap() {}
+    }
+
+    async fn ingest(st: &AppState, name: &str, bytes: &[u8]) -> i64 {
+        let p = st.cfg.data_dir.join("tmp").join(name);
+        std::fs::write(&p, bytes).unwrap();
+        crate::ingest::enqueue_file(st, &p, name, None, json!({}), true, "api_upload")
+            .await
+            .unwrap();
+        work(st).await;
+        crate::sql::scalar("SELECT max(id) FROM documents")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap()
+    }
+
+    fn jpeg(img: image::RgbImage) -> Vec<u8> {
+        let mut b = vec![];
+        image::DynamicImage::ImageRgb8(img)
+            .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut b, 92,
+            ))
+            .unwrap();
+        b
+    }
+
+    /// Width divided by height of every page of the archive version; empty if there is none.
+    async fn shapes(st: &AppState, id: i64) -> Vec<f32> {
+        let a: Option<String> =
+            crate::sql::scalar("SELECT archive_filename FROM documents WHERE id = ?")
+                .bind(id)
+                .fetch_one(&st.pool)
+                .await
+                .unwrap();
+        let Some(a) = a else { return vec![] };
+        let d = lopdf::Document::load(st.cfg.archive_dir().join(a)).unwrap();
+        d.get_pages()
+            .values()
+            .map(|p| {
+                let (w, h) = crate::ingest::pdf_page_size(&d, *p).unwrap();
+                w / h
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_does_not_fit_is_cut_on_request_and_can_be_undone() {
+        use crate::sheet::tests::{TILTED, page, photo};
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let get = async |uri: String| call(&app, "GET", &uri, Some(&t), None, None).await;
+        let post = async |id: i64, body: Value| {
+            let uri = format!("/api/documents/{id}/crops/");
+            call(&app, "POST", &uri, Some(&t), Some(body), None).await
+        };
+        let cut = |s: f32| (s - 0.74).abs() < 0.05;
+        let whole = |s: f32| (s - 0.75).abs() < 0.001;
+
+        // a photo, and a page that fits
+        let good = ingest(&st, "good.jpg", &jpeg(page(0.0))).await;
+        let (_, _, j) = get(format!("/api/documents/{good}/crops/")).await;
+        assert_eq!(j, json!({"page_count": 1, "pages": []}));
+        let sent = jpeg(photo(TILTED, 80, false));
+        let id = ingest(&st, "photo.jpg", &sent).await;
+        let (_, _, j) = get(format!("/api/documents/{id}/crops/")).await;
+        let p = j["pages"][0].clone();
+        assert_eq!((&p["page"], &p["state"]), (&json!(1), &json!("suggested")));
+        assert!(whole(shapes(&st, id).await[0]), "nothing is cut unasked");
+
+        // looking at it
+        let flat: Vec<String> = p["corners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|c| [c[0].to_string(), c[1].to_string()])
+            .collect();
+        for (q, ok) in [
+            (String::new(), true),
+            (format!("?side=300&corners={}", flat.join(",")), true),
+            ("?corners=0,0,1".into(), false),
+        ] {
+            let (s, h, _) = get(format!("/api/documents/{id}/crops/1/image/{q}")).await;
+            assert_eq!(s == StatusCode::OK, ok, "{q}");
+            assert_eq!(h["content-type"] == "image/jpeg", ok);
+        }
+        let (s, _, _) = get(format!("/api/documents/{id}/crops/2/image/")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // nonsense is refused
+        for bad in [
+            json!({}),
+            json!({"pages": []}),
+            json!({"pages": [{"page": 2, "corners": p["corners"]}]}),
+            json!({"pages": [{"page": 1, "corners": [[0, 0], [1, 1]]}]}),
+            json!({"pages": [{"page": 1, "corners": [[0, 0], [0, 1], [1, 1], [1, 0]]}]}),
+        ] {
+            assert_eq!(
+                post(id, bad.clone()).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad}"
+            );
+        }
+
+        // accept, read again, undo
+        let accept = json!({"pages": [{"page": 1, "corners": p["corners"]}]});
+        let undo = json!({"pages": [{"page": 1, "corners": null}]});
+        let (s, _, j) = post(id, accept.clone()).await;
+        assert!(s == StatusCode::OK && j["task_id"].is_string(), "{j}");
+        work(&st).await;
+        assert!(cut(shapes(&st, id).await[0]), "{:?}", shapes(&st, id).await);
+        // the same once more changes nothing
+        assert_eq!(post(id, accept).await.2["task_id"], Value::Null);
+        crate::ingest::enqueue_reprocess(&st, id, None)
+            .await
+            .unwrap();
+        work(&st).await;
+        assert!(
+            cut(shapes(&st, id).await[0]),
+            "reading the text again keeps the cut"
+        );
+        let uri = format!("/api/documents/{id}/download/?original=true");
+        let req = Request::get(uri).header("authorization", format!("Token {t}"));
+        let r = app
+            .clone()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let b = axum::body::to_bytes(r.into_body(), 1 << 24).await.unwrap();
+        assert_eq!(b, sent, "the original is as it was sent");
+        assert!(post(id, undo.clone()).await.2["task_id"].is_string());
+        work(&st).await;
+        assert!(whole(shapes(&st, id).await[0]));
+        let (_, _, j) = get(format!("/api/documents/{id}/crops/")).await;
+        assert_eq!(
+            j["pages"][0]["state"], "dismissed",
+            "and it is not proposed again"
+        );
+
+        // a PDF: page 1 fits, page 2 does not
+        let pages: Vec<_> = [page(0.0), photo(TILTED, 80, false)]
+            .into_iter()
+            .map(|img| crate::pdfgen::PdfPage {
+                size_pt: Some((595.0, 595.0 * img.height() as f32 / img.width() as f32)),
+                img: image::DynamicImage::ImageRgb8(img),
+                jpeg: None,
+                words: vec![],
+                dpi: 72.0,
+            })
+            .collect();
+        let pdf = crate::pdfgen::build(&pages, "t").unwrap();
+        let id = ingest(&st, "scan.pdf", &pdf).await;
+        let (_, _, j) = get(format!("/api/documents/{id}/crops/")).await;
+        assert_eq!(j["pages"].as_array().unwrap().len(), 1);
+        let p = j["pages"][0].clone();
+        assert_eq!((&p["page"], &p["state"]), (&json!(2), &json!("suggested")));
+        let accept = json!({"pages": [{"page": 2, "corners": p["corners"]}]});
+        assert_eq!(post(id, accept).await.0, StatusCode::OK);
+        work(&st).await;
+        let s = shapes(&st, id).await;
+        assert!(
+            s.len() == 2 && (s[0] - 0.707).abs() < 0.01 && cut(s[1]),
+            "{s:?}"
+        );
+        // the cut goes with its page when the ones before it are deleted, and turns with it
+        let edit = async |method: &str, parameters: Value| {
+            let b = json!({"documents": [id], "method": method, "parameters": parameters});
+            let uri = "/api/documents/bulk_edit/";
+            let (s, _, j) = call(&app, "POST", uri, Some(&t), Some(b), None).await;
+            assert_eq!(s, StatusCode::OK, "{j}");
+        };
+        edit("delete_pages", json!({"pages": [1]})).await;
+        work(&st).await;
+        let s = shapes(&st, id).await;
+        assert!(s.len() == 1 && cut(s[0]), "{s:?}");
+        edit("rotate", json!({"degrees": 90})).await;
+        let turned = 1.0 / shapes(&st, id).await[0];
+        assert!(cut(turned));
+        let (_, _, j) = get(format!("/api/documents/{id}/crops/")).await;
+        assert_eq!(
+            (&j["pages"][0]["page"], &j["pages"][0]["state"]),
+            (&json!(1), &json!("applied"))
+        );
+
+        // somebody who may only look
+        crate::auth::create_user(&st.pool, "guest", "pw", false)
+            .await
+            .unwrap();
+        let (_, _, g) = call(
+            &app,
+            "POST",
+            "/api/token/",
+            None,
+            Some(json!({"username": "guest", "password": "pw"})),
+            None,
+        )
+        .await;
+        let uri = format!("/api/documents/{id}/crops/");
+        let (s, _, _) = call(&app, "POST", &uri, g["token"].as_str(), Some(undo), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    /// A scan with a text layer, as scanner apps make them, between pages of real text.
+    #[tokio::test]
+    async fn a_scan_that_brings_its_text_is_cut_without_touching_the_other_pages() {
+        use crate::sheet::tests::{TILTED, photo};
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let word = |i: usize| crate::ocr::Word {
+            text: format!("Schichtwort{i}"),
+            x: 300.0,
+            y: 300.0 + 40.0 * i as f32,
+            w: 200.0,
+            h: 20.0,
+            conf: 0.9,
+        };
+        let scan = crate::pdfgen::PdfPage {
+            img: image::DynamicImage::ImageRgb8(photo(TILTED, 80, false)),
+            jpeg: None,
+            words: (0..6).map(word).collect(),
+            size_pt: Some((600.0, 800.0)),
+            dpi: 72.0,
+        };
+        let mut pdf =
+            lopdf::Document::load_mem(&crate::pdfgen::build(&[scan.clone(), scan], "t").unwrap())
+                .unwrap();
+        let text = "BT /F1 12 Tf 50 700 Td (Diese Seite besteht aus echtem Text und bleibt.) Tj ET";
+        let c = pdf.add_object(lopdf::Stream::new(lopdf::dictionary! {}, text.into()));
+        let first = pdf.get_pages()[&1];
+        pdf.get_dictionary_mut(first).unwrap().set("Contents", c);
+        let mut b = vec![];
+        pdf.save_to(&mut b).unwrap();
+        let id = ingest(&st, "app.pdf", &b).await;
+        assert!(
+            shapes(&st, id).await.is_empty(),
+            "no archive version needed"
+        );
+        let uri = format!("/api/documents/{id}/crops/");
+        let (_, _, j) = call(&app, "GET", &uri, Some(&t), None, None).await;
+        assert_eq!(j["pages"].as_array().unwrap().len(), 1, "{j}");
+        assert_eq!(j["pages"][0]["page"], 2);
+        let post = async |body: Value| call(&app, "POST", &uri, Some(&t), Some(body), None).await;
+        let corners = j["pages"][0]["corners"].clone();
+        let (s, _, e) = post(json!({"pages": [{"page": 1, "corners": corners}]})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(e["detail"].as_str().unwrap().contains("is text"), "{e}");
+        let (s, _, _) = post(json!({"pages": [{"page": 2, "corners": corners}]})).await;
+        assert_eq!(s, StatusCode::OK);
+        work(&st).await;
+        let s = shapes(&st, id).await;
+        assert!(s.len() == 2 && s[0] == 0.75 && s[1] != 0.75, "{s:?}");
+        let a: String = crate::sql::scalar("SELECT archive_filename FROM documents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        let a = st.cfg.archive_dir().join(a);
+        let d = lopdf::Document::load(&a).unwrap();
+        assert!(d.extract_text(&[1]).unwrap().contains("echtem Text"));
+        // undone: the original is served again
+        post(json!({"pages": [{"page": 2, "corners": null}]})).await;
+        work(&st).await;
+        assert!(shapes(&st, id).await.is_empty() && !a.exists());
+        let c: String = crate::sql::scalar("SELECT content FROM documents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert!(c.contains("Schichtwort3"), "{c}");
     }
 }

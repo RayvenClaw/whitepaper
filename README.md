@@ -14,6 +14,9 @@ docker compose logs whitepaper | grep password   # the password made up on the f
 * **OCR**: every image and scanned PDF page is recognised by Tesseract (LSTM engine, German + English in the image, more languages
   via `--build-arg OCR_LANGS="deu eng fra"`) and turned into a searchable PDF; the original is kept. Rotated pages are fixed
   automatically. Fully offline.
+* **Cut to fit**: uploaded pictures and scanned PDF pages that show more than the paper (a photo of a letter on a table, black scanner
+  margins) or lie crooked are noticed, and a cut that straightens them is proposed after the upload and on the document's page. One
+  click accepts it; corners can be moved by hand, for any scanned page. The original file is never changed, so a cut can be undone.
 * **Accounts**: HttpOnly cookie sessions with CSRF protection, TOTP two-factor authentication with recovery codes, session management, login throttling, light/dark/system theme.
 * **Backup**: consistent database snapshot + media, to local `tar.zst` archives (optionally passphrase-encrypted, verified after writing, retention) and/or to a **Proxmox Backup Server** (certificate fingerprint pinned manually, optional Proxmox client-side encryption with key management). Scheduler, run history and admin page included; restore is an offline `whitepaper restore`.
 * **Web UI**: filters (dates, several tags, "without", custom field conditions) that save as views, a review mode for the inbox with suggestions, bulk editing, PDF tools (turn, delete pages, split, merge, read again), scanning with the phone camera (several photos, turned and cropped, become one PDF), custom fields, share links with an end date, per-document permissions, users and groups, system status; works on phones.

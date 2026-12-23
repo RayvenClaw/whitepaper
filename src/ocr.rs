@@ -12,6 +12,8 @@ pub struct Word {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// How sure Tesseract is of it, 0.0–1.0.
+    pub conf: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -20,6 +22,8 @@ pub struct PageOcr {
     pub text: String,
     /// Mean word confidence reported by Tesseract, 0.0–1.0.
     pub confidence: f32,
+    /// Clockwise quarter turns the page was given before it was read.
+    pub turns: u8,
 }
 
 pub struct Engine {
@@ -183,6 +187,7 @@ fn parse_tsv(tsv: &str) -> PageOcr {
             y: num(7),
             w: num(8),
             h: num(9),
+            conf: conf / 100.0,
         });
         conf_sum += conf;
         conf_n += 1;

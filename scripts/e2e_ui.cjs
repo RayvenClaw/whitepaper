@@ -142,6 +142,44 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   const scan = await (await ctx.request.get(`${base}/api/documents/${p.url().match(/documents\/(\d+)/)[1]}/`)).json();
   check("photographed pages become one searchable document", scan.title === "Zwei Seiten 1.2" && scan.page_count === 2 && /Stadtwerke/.test(scan.content), JSON.stringify([scan.title, scan.page_count, scan.content?.slice(0, 200)]));
 
+  // ---- a photo of a sheet lying askew on a table: proposed cut, adjusted by hand, undone; the same inside a PDF
+  const photo = Buffer.from((await p.evaluate(async (src) => {
+    const img = new Image(); img.src = src; await img.decode();
+    const c = document.createElement("canvas"); c.width = 1500; c.height = 2000; const g = c.getContext("2d");
+    for (let x = 0; x < 1500; x += 30) { g.fillStyle = (x / 30) % 2 ? "#6f4a2a" : "#7d5532"; g.fillRect(x, 0, 30, 2000); }
+    g.translate(750, 1000); g.rotate(0.07); const h = (1000 * img.height) / img.width; g.drawImage(img, -500, -h / 2, 1000, h);
+    return c.toDataURL("image/jpeg", 0.9);
+  }, "data:image/png;base64," + require("fs").readFileSync(`${fx}/rechnung_stadtwerke.png`).toString("base64"))).split(",")[1], "base64");
+  const docId = () => p.url().match(/documents\/(\d+)/)[1];
+  const thumbShape = async (id) => p.evaluate(async (u) => { const b = await createImageBitmap(await (await fetch(u, { cache: "no-store" })).blob()); return b.width / b.height; }, `${base}/api/documents/${id}/thumb/`);
+  const cropState = async (id) => (await (await ctx.request.get(`${base}/api/documents/${id}/crops/`)).json()).pages.map((c) => `${c.page}:${c.state}`).join();
+  const reread = async (id, before) => { for (let i = 0; i < 120; i++) { if ((await (await ctx.request.get(`${base}/api/documents/${id}/`)).json()).modified !== before) return; await p.waitForTimeout(500); } };
+  const modified = async (id) => (await (await ctx.request.get(`${base}/api/documents/${id}/`)).json()).modified;
+  await p.goto(base + "/upload"); await p.setInputFiles("input[type=file]", { name: "foto.jpg", mimeType: "image/jpeg", buffer: photo });
+  await p.waitForSelector(".proposal .pair img >> nth=1", { timeout: 120000 }); await p.waitForFunction(() => [...document.querySelectorAll(".proposal img")].every((i) => i.complete && i.naturalWidth));
+  await p.screenshot({ path: `${shots}/crop-proposal.png` });
+  await p.click(".uploads a:has-text('open document')"); await p.waitForSelector(".detail .proposal");
+  const cid = docId(); const whole = await thumbShape(cid); let was = await modified(cid);
+  check("a photo with a table around the sheet is stored whole, with a proposal", Math.abs(whole - 0.75) < 0.01 && (await cropState(cid)) === "1:suggested", `${whole}`);
+  await p.click(".proposal button:has-text('Adjust')"); await p.waitForSelector(".quad button");
+  const tl = await p.locator(".quad button[aria-label='Top left corner']").boundingBox();
+  await p.mouse.move(tl.x + tl.width / 2, tl.y + tl.height / 2); await p.mouse.down(); await p.mouse.move(tl.x + tl.width / 2 + 300, tl.y + 600, { steps: 4 });
+  await p.mouse.move(tl.x + tl.width / 2 + 2, tl.y + tl.height / 2 + 2, { steps: 4 }); await p.mouse.up(); await p.keyboard.press("ArrowUp");
+  await p.screenshot({ path: `${shots}/crop-adjust.png` });
+  await p.click(".modal button.primary"); await p.waitForSelector(".toast:has-text('Cut to fit')"); await reread(cid, was);
+  const cutShape = await thumbShape(cid); const cutDoc = await (await ctx.request.get(`${base}/api/documents/${cid}/`)).json();
+  check("accepting it cuts the document to the sheet and reads it", Math.abs(cutShape - 0.707) < 0.03 && /Stadtwerke/.test(cutDoc.content) && (await cropState(cid)) === "1:applied", `${cutShape}`);
+  check("the original is kept", (await (await ctx.request.get(`${base}/api/documents/${cid}/download/?original=true`)).body()).equals(photo));
+  await p.waitForFunction(() => !document.querySelector("details summary .badge"), null, { timeout: 60000 });
+  await p.screenshot({ path: `${shots}/crop-done.png` });
+  await p.click("summary:has-text('File tools')"); was = await modified(cid); await p.click("button:has-text('Undo cut')"); await reread(cid, was);
+  check("a cut can be undone and is not proposed again", Math.abs((await thumbShape(cid)) - whole) < 0.01 && (await cropState(cid)) === "1:dismissed");
+  await p.goto(base + "/upload/scan"); await p.setInputFiles("input[type=file][multiple]", [{ name: "a.png", mimeType: "image/png", buffer: require("fs").readFileSync(`${fx}/rechnung_stadtwerke.png`) }, { name: "b.jpg", mimeType: "image/jpeg", buffer: photo }]);
+  await p.waitForFunction(() => document.querySelectorAll(".scans img").length === 2); await p.click("button:has-text('as PDF')"); await p.waitForSelector(".proposal:has-text('Page 2 does')", { timeout: 120000 });
+  await p.click(".uploads a:has-text('open document')"); await p.waitForSelector(".detail .proposal"); const pid = docId(); was = await modified(pid);
+  await p.click(".proposal button:has-text('Cut to fit')"); await p.waitForSelector(".toast:has-text('Cut to fit')"); await reread(pid, was);
+  check("only the page of a PDF that does not fit is cut", (await cropState(pid)) === "2:applied");
+
   // ---- theme
   await p.click("button.themebtn"); await p.click("button.themebtn");
   check("dark theme applied and persisted", (await p.evaluate(() => document.documentElement.dataset.theme)) === "dark");

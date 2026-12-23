@@ -348,7 +348,7 @@ pub async fn load_row(
     .ok_or_else(ApiError::not_found)
 }
 
-async fn require_change(st: &AppState, u: &AuthUser, id: i64) -> ApiResult<()> {
+pub async fn require_change(st: &AppState, u: &AuthUser, id: i64) -> ApiResult<()> {
     let r = load_row(st, u, id, false).await?;
     let owner: Option<i64> = r.get("owner_id");
     let ok = u.is_superuser

@@ -949,6 +949,14 @@ pub async fn run(
                 .bind(*t),
             );
         }
+        for (page, corners, state) in
+            crate::crops::exported(&records[d.rec]["__whitepaper_crops__"])
+        {
+            batch.push(
+                sql::query("INSERT OR IGNORE INTO page_crops (document_id, page, corners, state) VALUES (?,?,?,?)")
+                    .bind(id).bind(page).bind(corners).bind(state),
+            );
+        }
         doc_ids.insert(pk, id);
         new_docs.insert(id);
         report.imported += 1;
@@ -1412,7 +1420,8 @@ mod tests {
             {"model": "documents.workflow", "pk": 1, "fields": {"name": "w"}},
         ]);
         let one = json!([
-            {"model": "documents.document", "pk": 1, "fields": {"title": "First", "content": "alpha", "mime_type": "text/plain", "checksum": sha(b"one"), "created": "2023-05-04", "added": "2024-01-02T00:00:00Z", "tags": [1, 2], "owner": 1, "archive_serial_number": 7}, "__exported_file_name__": "2023/one.txt"},
+            {"model": "documents.document", "pk": 1, "fields": {"title": "First", "content": "alpha", "mime_type": "text/plain", "checksum": sha(b"one"), "created": "2023-05-04", "added": "2024-01-02T00:00:00Z", "tags": [1, 2], "owner": 1, "archive_serial_number": 7}, "__exported_file_name__": "2023/one.txt",
+                "__whitepaper_crops__": [{"page": 1, "corners": [[0, 0], [0.5, 0], [0.5, 1], [0, 1]], "state": "applied"}, {"page": 2, "corners": [], "state": "applied"}]},
             {"model": "documents.note", "pk": 1, "fields": {"document": 1, "note": "n", "created": "", "user": 3}},
             {"model": "documents.customfieldinstance", "pk": 1, "fields": {"document": 1, "field": 2, "value_select": "x2"}},
             {"model": "documents.customfieldinstance", "pk": 2, "fields": {"document": 1, "field": 3, "value_document_ids": [2, 77]}},
@@ -1503,6 +1512,10 @@ mod tests {
         assert_eq!(
             text("SELECT display_fields FROM saved_views").await,
             r#"["title","created"]"#
+        );
+        assert_eq!(
+            text("SELECT group_concat(document_id || ' ' || page || ' ' || corners || ' ' || state) FROM page_crops").await,
+            "3 1 [[0.0,0.0],[0.5,0.0],[0.5,1.0],[0.0,1.0]] applied"
         );
         // nothing is left of the unpacked files
         assert_eq!(std::fs::read_dir(&st.cfg.media_root).unwrap().count(), 1);

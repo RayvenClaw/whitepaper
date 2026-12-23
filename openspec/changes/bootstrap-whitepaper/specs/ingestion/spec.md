@@ -66,6 +66,21 @@ The OCR pipeline SHALL correct page rotation (90/180/270 degrees) and moderate s
 - **WHEN** a scan is uploaded rotated 180 degrees
 - **THEN** the archive PDF is upright and the text is recognised correctly
 
+### Requirement: Pages that do not fit are proposed for cutting
+For every ingested image and every PDF page that is one picture, the server SHALL look for paper that does not fill the picture (a sheet on another background, black margins) and for lines of text that run crooked, and SHALL store the four corners of the part to keep as a proposal. It SHALL NOT cut anything unasked, SHALL NOT propose cutting along frames, tables or pictures on a page that fits, and SHALL leave pages of real text alone. `GET /api/documents/{id}/crops/` lists proposals and cuts; `POST` with corners cuts a page, with `null` it turns a proposal down or undoes a cut. A cut changes the archive version, its text and the thumbnail only: the original file stays as it was sent, other pages keep their content, and reading the text again keeps the cut. Cuts follow their pages when pages are turned or deleted, and are part of `export` and `import`.
+
+#### Scenario: Photo of a letter
+- **WHEN** a photo of a letter on a table is uploaded, as an image or inside a PDF
+- **THEN** the document is stored whole with a proposal; after accepting it the archive version shows the letter alone, upright and rectangular, and the text is recognised from it
+
+#### Scenario: Page that fits
+- **WHEN** a clean scan with a framed table is uploaded
+- **THEN** nothing is proposed
+
+#### Scenario: Undo
+- **WHEN** a cut is undone
+- **THEN** the archive version shows the whole page again, and the same cut is not proposed a second time
+
 ### Requirement: Duplicate detection
 The server SHALL reject a file whose SHA-256 matches an existing (non-trashed) document, failing the task with the existing document's identifier.
 

@@ -28,7 +28,8 @@
 - [x] 4.1 Job queue + tasks API + crash recovery
 - [x] 4.2 post_document streaming upload, hashing, duplicates
 - [x] 4.3a PDF text-layer extraction, thumbnails, page count — thumbnails are rendered with pdfium (bundled shared library, loaded at runtime); a drawn placeholder is used only when the library is missing
-- [ ] 4.3b OCR with Tesseract (`deu+eng`): word boxes, OSD-based rotation fix (90°/180° verified), confidence, startup language check — still open: skew correction and a benchmark corpus (CER, s/page) on real documents
+- [x] 4.3d Finding pages that do not fit (sheet on a background, black margins, crooked lines) and cutting them on request, with undo; the original is kept
+- [ ] 4.3b OCR with Tesseract (`deu+eng`): word boxes, OSD-based rotation fix (90°/180° verified), confidence, startup language check — skew is corrected on request (4.3d); still open: a benchmark corpus (CER, s/page) on real documents
 - [x] 4.3c Searchable-PDF writer (image + invisible text layer via lopdf); scanned-PDF embedded-image reuse; pdfium fallback for non-image pages — writer, embedded-image reuse and pdfium rasterising for pages without an embedded image (verified with `PAPERLESS_OCR_MODE=force` on a text PDF)
 - [x] 4.4 Consume-dir watcher — polling watcher (3 s, size/mtime stable check) instead of inotify
 - [x] 4.5 Matching engine incl. pure-Rust auto classifier (TF-IDF + linear/NB, persisted, background retrain)
@@ -42,6 +43,7 @@
 - [x] 6.2 Dashboard, list, detail (incl. custom fields), upload, entities, saved views (sidebar), trash, settings, admin
 - [x] 6.3 a11y, themes, bundle budget — semantic markup, labels, focus styles, light/dark; initial JS 11.9 KB gz. No automated a11y audit yet
 - [x] 6.4 Scanning with the camera: several photos, turned and cropped in the browser, uploaded as one PDF
+- [x] 6.5 Proposed cuts after an upload and on the document's page, corners set by hand, undo
 
 ## 7. Migration
 - [x] 7.1 `export` / `import` commands; 7.2 token + password continuity

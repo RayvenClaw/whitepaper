@@ -231,6 +231,7 @@ pub async fn run(
                 if let Some(a) = &f.archive {
                     rotate_doc(a, deg)?;
                 }
+                crate::crops::pages_turned(&st.pool, *id, deg / 90).await?;
                 rotate_thumb(st, *id, deg);
                 // The text layer turns with its page, so nothing has to be read again. (Doing so would
                 // also turn a page back that Tesseract finds upright the other way.)
@@ -256,6 +257,7 @@ pub async fn run(
                     ));
                 }
                 delete_pages_doc(&f.orig, &pages)?;
+                crate::crops::pages_deleted(&st.pool, *id, &pages).await?;
                 if let Some(a) = &f.archive {
                     let _ = std::fs::remove_file(a);
                     crate::sql::query("UPDATE documents SET archive_filename = NULL, archive_checksum = NULL WHERE id = ?").bind(id).execute(&st.pool).await?;
@@ -415,6 +417,8 @@ pub async fn run(
                     .map_err(|e| anyhow::anyhow!("{e}"))??;
                 if update {
                     std::fs::write(&f.orig, &bytes)?;
+                    // made from the archive version, which is cut already
+                    crate::crops::forget(&st.pool, id).await?;
                     if let Some(a) = &f.archive {
                         let _ = std::fs::remove_file(a);
                         crate::sql::query("UPDATE documents SET archive_filename = NULL, archive_checksum = NULL WHERE id = ?").bind(id).execute(&st.pool).await?;
