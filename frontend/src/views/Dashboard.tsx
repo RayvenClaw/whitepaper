@@ -19,9 +19,10 @@ interface Stats {
 
 export default function Dashboard() {
   const [stats, setStats] = useState<Stats>();
-  const [inbox, setInbox] = useState<Doc[]>([]);
+  // undefined until the server answered: only then it is known that there is nothing
+  const [inbox, setInbox] = useState<Doc[]>();
   const [inboxIds, setInboxIds] = useState<number[]>([]);
-  const [recent, setRecent] = useState<Doc[]>([]);
+  const [recent, setRecent] = useState<Doc[]>();
   useEffect(() => {
     api<Stats>("/api/statistics/")
       .then(setStats)
@@ -82,7 +83,7 @@ export default function Dashboard() {
         <section>
           <div class="row heading">
             <h2>Inbox</h2>
-            {inbox.length > 0 && (
+            {!!inbox?.length && (
               <button
                 onClick={() => {
                   openInbox();
@@ -94,11 +95,10 @@ export default function Dashboard() {
             )}
           </div>
           <ul class="cards">
-            {inbox.length ? (
-              inbox.map((d) => <Card key={d.id} d={d} onFollow={openInbox} />)
-            ) : (
-              <li class="muted">Nothing in the inbox.</li>
-            )}
+            {inbox?.map((d) => (
+              <Card key={d.id} d={d} onFollow={openInbox} />
+            ))}
+            {inbox && !inbox.length && <li class="muted">Nothing in the inbox.</li>}
           </ul>
         </section>
       )}
@@ -112,9 +112,10 @@ export default function Dashboard() {
         <section>
           <h2>Recently added</h2>
           <ul class="cards">
-            {recent.length ? (
-              recent.map((d) => <Card key={d.id} d={d} onFollow={() => (queue.value = null)} />)
-            ) : (
+            {recent?.map((d) => (
+              <Card key={d.id} d={d} onFollow={() => (queue.value = null)} />
+            ))}
+            {recent && !recent.length && (
               <li class="muted">
                 No documents yet.
                 {can("add_document") && (

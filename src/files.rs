@@ -345,6 +345,27 @@ pub async fn initial_names(
     Ok((orig, arch))
 }
 
+/// Put `data` in the place of the file `path` in one go: a reader gets the old or the new one, and a
+/// crash or a full disk leaves the old one as it was.
+pub async fn replace(path: PathBuf, data: Vec<u8>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+        let tmp = PathBuf::from(tmp);
+        let done = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(&data)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)
+        });
+        if done.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        Ok(done?)
+    })
+    .await?
+}
+
 pub async fn purge_document(st: &AppState, id: i64) -> Result<()> {
     if let Some(r) =
         crate::sql::query("SELECT filename, archive_filename FROM documents WHERE id = ?")

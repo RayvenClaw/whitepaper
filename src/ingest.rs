@@ -1224,7 +1224,13 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
     let id = payload["reprocess"]
         .as_i64()
         .ok_or_else(|| anyhow!("no document"))?;
-    let r = crate::sql::query("SELECT filename, mime_type, original_filename, archive_filename FROM documents WHERE id = ?").bind(id).fetch_optional(&st.pool).await?.ok_or_else(|| anyhow!("document {id} not found"))?;
+    let r = crate::sql::query(
+        "SELECT filename, mime_type, original_filename FROM documents WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&st.pool)
+    .await?
+    .ok_or_else(|| anyhow!("document {id} not found"))?;
     let path = st.cfg.originals_dir().join(r.get::<String, _>("filename"));
     let bytes = tokio::fs::read(&path).await?;
     let mime: String = r.get("mime_type");
@@ -1235,11 +1241,18 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
     let (st2, b2, n2, m2) = (st.clone(), bytes.clone(), name.clone(), mime.clone());
     let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, &m2, &n2, &known)).await??;
     crops::suggest(&st.pool, id, &ex.crops).await?;
-    let checksum = crate::enc::hex(Sha256::digest(&bytes));
-    crate::sql::query("UPDATE documents SET content = ?, page_count = ?, ocr_confidence = ?, checksum = ?, modified = ? WHERE id = ?")
-        .bind(&ex.content).bind(ex.pages).bind(ex.confidence).bind(&checksum).bind(chrono::Utc::now().to_rfc3339()).bind(id).execute(&st.pool).await?;
+    // Reading can take minutes: the document may have been renamed or deleted meanwhile.
+    let old: Option<String> =
+        crate::sql::scalar("SELECT archive_filename FROM documents WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&st.pool)
+            .await?
+            .ok_or_else(|| anyhow!("document {id} was deleted meanwhile"))?;
+    // The files come first and `modified` last: whoever sees the new time, like a phone that keeps
+    // copies, must get the new files.
+    let mut archive = old.clone();
     if let Some(data) = &ex.archive {
-        let an = match r.get::<Option<String>, _>("archive_filename") {
+        let an = match old.clone() {
             Some(a) => a,
             None => {
                 let (_, a) = crate::files::initial_names(st, id, ".pdf", true).await?;
@@ -1250,26 +1263,11 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
         if let Some(d) = ap.parent() {
             tokio::fs::create_dir_all(d).await?;
         }
-        tokio::fs::write(&ap, data).await?;
-        crate::sql::query(
-            "UPDATE documents SET archive_filename = ?, archive_checksum = ? WHERE id = ?",
-        )
-        .bind(&an)
-        .bind(crate::enc::hex(Sha256::digest(data)))
-        .bind(id)
-        .execute(&st.pool)
-        .await?;
-    } else if payload["recrop"] == true
-        && let Some(a) = r.get::<Option<String>, _>("archive_filename")
-    {
+        crate::files::replace(ap, data.clone()).await?;
+        archive = Some(an);
+    } else if payload["recrop"] == true {
         // the last cut was undone: the original is all there is again
-        crate::sql::query(
-            "UPDATE documents SET archive_filename = NULL, archive_checksum = NULL WHERE id = ?",
-        )
-        .bind(id)
-        .execute(&st.pool)
-        .await?;
-        let _ = tokio::fs::remove_file(st.cfg.archive_dir().join(a)).await;
+        archive = None;
     }
     if let Some(t) = &ex.thumb {
         let img = t.to_rgb8();
@@ -1281,7 +1279,17 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
             image::ExtendedColorType::Rgb8,
         )?;
         tokio::fs::create_dir_all(st.cfg.thumbs_dir()).await?;
-        tokio::fs::write(st.cfg.thumbs_dir().join(format!("{id:07}.webp")), buf).await?;
+        crate::files::replace(st.cfg.thumbs_dir().join(format!("{id:07}.webp")), buf).await?;
+    }
+    let sum = |b: &[u8]| crate::enc::hex(Sha256::digest(b));
+    let archive_sum = ex.archive.as_deref().map(sum);
+    crate::sql::query("UPDATE documents SET content = ?, page_count = ?, ocr_confidence = ?, checksum = ?, archive_filename = ?, archive_checksum = CASE WHEN ? IS NULL THEN NULL ELSE coalesce(?, archive_checksum) END, modified = ? WHERE id = ?")
+        .bind(&ex.content).bind(ex.pages).bind(ex.confidence).bind(sum(&bytes)).bind(&archive).bind(&archive).bind(archive_sum)
+        .bind(chrono::Utc::now().to_rfc3339()).bind(id).execute(&st.pool).await?;
+    if archive.is_none()
+        && let Some(a) = old
+    {
+        let _ = tokio::fs::remove_file(st.cfg.archive_dir().join(a)).await;
     }
     crate::search::reindex_document(&st.pool, id).await?;
     Ok((format!("Success. Document {id} reprocessed"), Some(id)))

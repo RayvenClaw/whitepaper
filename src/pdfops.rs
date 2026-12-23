@@ -416,7 +416,7 @@ pub async fn run(
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))??;
                 if update {
-                    std::fs::write(&f.orig, &bytes)?;
+                    crate::files::replace(f.orig.clone(), bytes).await?;
                     // made from the archive version, which is cut already
                     crate::crops::forget(&st.pool, id).await?;
                     if let Some(a) = &f.archive {
@@ -469,7 +469,7 @@ pub async fn run(
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))??;
                 if params["update_document"].as_bool().unwrap_or(false) {
-                    std::fs::write(&f.orig, &bytes)?;
+                    crate::files::replace(f.orig.clone(), bytes).await?;
                     crate::ingest::enqueue_reprocess(st, *id, Some(u.id)).await?;
                 } else {
                     let ov = if params["include_metadata"].as_bool().unwrap_or(true) {

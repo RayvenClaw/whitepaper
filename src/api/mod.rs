@@ -2342,6 +2342,52 @@ mod tests {
         b
     }
 
+    #[tokio::test]
+    async fn a_new_time_of_change_comes_with_the_new_file() {
+        use crate::sheet::tests::{TILTED, photo};
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let id = ingest(&st, "photo.jpg", &jpeg(photo(TILTED, 80, false))).await;
+        let state = async || -> (String, String, Option<String>, Option<String>) {
+            let r = crate::sql::query("SELECT modified, checksum, archive_checksum, archive_filename FROM documents WHERE id = ?")
+                .bind(id).fetch_one(&st.pool).await.unwrap();
+            (
+                r.get("modified"),
+                r.get("checksum"),
+                r.get("archive_checksum"),
+                r.get("archive_filename"),
+            )
+        };
+        let uri = format!("/api/documents/{id}/crops/");
+        let (_, _, j) = call(&app, "GET", &uri, Some(&t), None, None).await;
+        let corners = j["pages"][0]["corners"].clone();
+        for (c, want) in [(corners, 0.728), (Value::Null, 0.75)] {
+            let before = state().await;
+            let b = json!({"pages": [{"page": 1, "corners": c}]});
+            call(&app, "POST", &uri, Some(&t), Some(b), None).await;
+            // as a phone does that looks at the wrong moment
+            let watch = async {
+                loop {
+                    let now = state().await;
+                    if now.0 != before.0 {
+                        let w = shapes(&st, id).await[0];
+                        assert!((w - want).abs() < 0.004, "{w} instead of {want}");
+                        let a = st.cfg.archive_dir().join(now.3.unwrap());
+                        let sum = crate::enc::hex(<sha2::Sha256 as sha2::Digest>::digest(
+                            std::fs::read(a).unwrap(),
+                        ));
+                        assert_eq!(now.2.as_ref(), Some(&sum));
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+                }
+            };
+            tokio::join!(work(&st), watch);
+        }
+        let left = std::fs::read_dir(st.cfg.archive_dir()).unwrap().count();
+        assert_eq!(left, 1, "no temporary files stay");
+    }
+
     /// Width divided by height of every page of the archive version; empty if there is none.
     async fn shapes(st: &AppState, id: i64) -> Vec<f32> {
         let a: Option<String> =

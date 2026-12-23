@@ -6,7 +6,8 @@ import { errMsg, fmtDate, toast } from "../ui";
 type Trashed = Doc & { deleted_at: string };
 
 export default function Trash() {
-  const [docs, setDocs] = useState<Trashed[]>([]);
+  const [list, setDocs] = useState<Trashed[]>();
+  const docs = list ?? [];
   const [sel, setSel] = useState<Set<number>>(new Set());
   const load = () =>
     api<Page<Trashed>>("/api/trash/?page_size=200")
@@ -86,7 +87,7 @@ export default function Trash() {
                 <td class="nowrap">{fmtDate(d.deleted_at)}</td>
               </tr>
             ))}
-            {!docs.length && (
+            {list && !docs.length && (
               <tr>
                 <td colspan={3} class="muted">
                   The trash is empty.

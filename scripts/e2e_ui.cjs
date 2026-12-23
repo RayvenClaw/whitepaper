@@ -106,10 +106,10 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   // ---- bulk edit, trash, restore
   await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
   await p.check("thead input[type=checkbox]"); await p.waitForSelector(".bulk");
-  await p.click(".bulk button:has-text('Delete')"); await p.waitForTimeout(800);
+  await p.click(".bulk button:has-text('Delete')"); await p.waitForSelector("td:has-text('No documents match')");
   await p.goto(base + "/trash"); await p.waitForSelector("table tbody tr");
   check("bulk delete moves documents to the trash", (await p.locator("table tbody tr").count()) === 3);
-  await p.locator("tbody input[type=checkbox]").first().check(); await p.click("button:has-text('Restore selected')"); await p.waitForTimeout(800);
+  await p.locator("tbody input[type=checkbox]").first().check(); await p.click("button:has-text('Restore selected')"); await p.waitForSelector(".toast:has-text('Restored')");
   await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
   check("restore brings a document back", (await p.locator("table.docs tbody tr").count()) === 1);
 
