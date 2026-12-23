@@ -486,6 +486,7 @@ impl Store {
     /// Remove what an interruption left behind. Only while nothing else is running.
     pub fn sweep(&self) -> Result<()> {
         self.keep_reserve();
+        let _ = std::fs::remove_file(self.dir.join("preview.pdf"));
         let root = self.root();
         for e in std::fs::read_dir(&self.dir)?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -1199,6 +1200,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        let _ = std::fs::remove_file(self.dir.join("preview.pdf"));
         for e in std::fs::read_dir(&self.dir)?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             if e.path().is_dir()

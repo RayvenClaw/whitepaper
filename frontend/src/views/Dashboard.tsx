@@ -148,7 +148,7 @@ function Deadlines({ field }: { field: number }) {
     const from = isoDay(new Date(Date.now() - 14 * 86_400_000));
     const query = {
       custom_field_query: JSON.stringify([field, "gte", from]),
-      page_size: 500,
+      page_size: 100000,
       fields: "id,title,custom_fields",
     };
     api<Page<Doc>>(`/api/documents/?${qs(query)}`)

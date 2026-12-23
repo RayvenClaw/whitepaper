@@ -449,11 +449,21 @@ impl Paper {
                 continue;
             }
             let indent = (t.len() - rest.len()).min(12) as f32 * size * 0.35;
-            let item = ["- ", "* ", "• "].iter().find_map(|m| rest.strip_prefix(m));
-            let boxed = item.unwrap_or(rest);
-            let tick = [("[ ] ", false), ("[x] ", true), ("[X] ", true)]
+            // the mark alone counts, too: an empty box to be filled in by hand
+            let after = |s: &'_ str, m: &str| match s.strip_prefix(m) {
+                Some(r) if r.is_empty() || r.starts_with(' ') => {
+                    Some(s.len() - r.trim_start().len())
+                }
+                _ => None,
+            };
+            let item = ["-", "*", "•"]
                 .iter()
-                .find_map(|(m, on)| boxed.strip_prefix(m).map(|r| (r, *on)));
+                .find_map(|m| after(rest, m))
+                .map(|n| &rest[n..]);
+            let boxed = item.unwrap_or(rest);
+            let tick = [("[ ]", false), ("[x]", true), ("[X]", true)]
+                .iter()
+                .find_map(|(m, on)| after(boxed, m).map(|n| (&boxed[n..], *on)));
             // `12. ` or `12) `
             let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
             let number = (1..=3).contains(&digits)
@@ -511,9 +521,10 @@ impl Paper {
                 }];
                 let x = self.right - width(&l, self.look.font, 9.0);
                 let y = self.page.1 - 13.0 * MM;
-                let last = self.pages.split_off(i + 1);
+                // `text` writes on the last page
+                self.pages.swap(i, n - 1);
                 self.text(x, y, 9.0, &l);
-                self.pages.extend(last);
+                self.pages.swap(i, n - 1);
             }
         }
         let (plain, bold) = match self.look.font {
@@ -769,6 +780,24 @@ mod tests {
             assert!(pdf[at..].starts_with(format!("{} 0 obj", i + 1).as_bytes()));
         }
         assert!(memo(&Memo::default()).is_err());
+    }
+
+    #[test]
+    fn empty_boxes_and_items_are_drawn() {
+        let of = |t: &str| {
+            let m = Memo {
+                text: t.into(),
+                ..Default::default()
+            };
+            String::from_utf8_lossy(&memo(&m).unwrap()).to_string()
+        };
+        // as the checklist template leaves them
+        let s = of("- [ ] \n- [ ]\n- [x]\n[ ]");
+        assert_eq!(s.matches(" re S").count(), 4);
+        assert!(!s.contains("<5B"), "no bracket is printed");
+        assert!(of("-").contains("<95>"));
+        // a minus is no list
+        assert!(of("-5 degrees").contains("<2D35"));
     }
 
     #[test]

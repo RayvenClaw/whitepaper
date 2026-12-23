@@ -331,6 +331,13 @@ impl Ctl {
     }
 
     fn desk_set(self: &Rc<Self>, k: &str, v: &str) {
+        // comes with every letter typed: nothing else depends on it
+        if k == "emergency_note" {
+            if let Err(e) = self.engine.store().and_then(|s| s.set(k, v)) {
+                self.toast(&util::say(&e));
+            }
+            return;
+        }
         self.setting(k, v);
         match k {
             "secure" => self.phone.secure(on(v)),
@@ -916,9 +923,56 @@ impl Ctl {
         self.desk.about.replace(about);
         *self.desk.pending.borrow_mut() = Some(what);
         if ask {
+            self.keep_pending();
             self.show_file_about();
             self.go(Page::File);
         } else {
+            self.file_now();
+        }
+    }
+
+    /// Files that wait for an answer are remembered, as Android may end the app meanwhile.
+    fn keep_pending(&self) {
+        let l: Vec<[String; 3]> = match &*self.desk.pending.borrow() {
+            Some(Pending::Files(l)) => l
+                .iter()
+                .map(|f| [f.path.display().to_string(), f.name.clone(), f.mime.clone()])
+                .collect(),
+            _ => vec![],
+        };
+        let _ = self.engine.store().and_then(|s| {
+            if l.is_empty() {
+                s.unset("pending_files")
+            } else {
+                s.set_json("pending_files", &l)
+            }
+        });
+    }
+
+    /// Those of the last time: ask again.
+    pub(super) fn take_up_pending(self: &Rc<Self>) {
+        let l: Vec<[String; 3]> = self
+            .engine
+            .store()
+            .map(|s| s.json("pending_files"))
+            .unwrap_or_default();
+        let l: Vec<Incoming> = l
+            .into_iter()
+            .map(|[path, name, mime]| Incoming {
+                path: path.into(),
+                name,
+                mime,
+            })
+            .filter(|f| f.path.is_file())
+            .collect();
+        if !l.is_empty() {
+            self.file_files(l);
+        }
+    }
+
+    /// The page with the question is left for something else: what it was about is filed as it is.
+    pub(super) fn settle_pending(self: &Rc<Self>) {
+        if self.ui().get_page() == Page::File {
             self.file_now();
         }
     }
@@ -949,7 +1003,11 @@ impl Ctl {
             move |s| {
                 let title = Some(title).filter(|t| !t.is_empty());
                 Ok(match what {
-                    Pending::Files(l) => enqueue(s, l, title.as_deref(), &about),
+                    Pending::Files(l) => {
+                        let done = enqueue(s, l, title.as_deref(), &about);
+                        s.unset("pending_files")?;
+                        done
+                    }
                     Pending::Memo(mut m) | Pending::Receipt(mut m) => {
                         m.title = title.unwrap_or(m.title);
                         s.file_memo(&m, &about)?;
@@ -1015,6 +1073,7 @@ impl Ctl {
                         let _ = std::fs::remove_file(f.path);
                     }
                 }
+                c.keep_pending();
                 c.go(c.tab.get());
             },
         );
@@ -1533,14 +1592,17 @@ impl Ctl {
     }
 
     fn lock_now(self: &Rc<Self>) {
-        self.desk_ui().set_locked(true);
-        if let Err(e) = self.phone.unlock() {
-            // the phone has no lock of its own any more: then there is nothing to ask for
-            self.desk_ui().set_locked(false);
+        if !self.phone.can_unlock() {
+            // nothing to ask for: whoever removed the phone's own lock could open it
             let _ = self.engine.store().and_then(|s| s.set("lock", "0"));
             self.desk_ui().set_lock(false);
-            self.toast(&format!("The app lock was switched off. {}", util::say(&e)));
+            return self.toast(
+                "The app lock was switched off, because the phone has no PIN, pattern or password itself any more.",
+            );
         }
+        self.desk_ui().set_locked(true);
+        // if it cannot ask now, the button on the page can
+        let _ = self.phone.unlock();
     }
 
     pub(super) fn went_away(self: &Rc<Self>) {

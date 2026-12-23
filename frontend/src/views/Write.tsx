@@ -13,6 +13,9 @@ interface Draft {
   text: string;
   recipient: string;
   placeDate: string;
+  /** Undefined until changed: then that of the last letter. */
+  sender?: string;
+  contact?: string;
 }
 const EMPTY: Draft = { title: "", text: "", recipient: "", placeDate: "" };
 const key = (k: Kind) => `whitepaper-draft-${k}`;
@@ -59,8 +62,8 @@ function Editor({ kind }: { kind: Kind }) {
   const p = prefs();
   const letter = kind === "letter";
   const [d, setD] = useState(() => readDraft(kind));
-  const [sender, setSender] = useState(p.sender);
-  const [contact, setContact] = useState(p.senderContact);
+  const sender = d.sender ?? p.sender;
+  const contact = d.contact ?? p.senderContact;
   const [look, setLook] = useState<Look>(p.look);
   const [about, setAbout] = useState<About>({ ...p.upload, created: isoDay() });
   const [preview, setPreview] = useState("");
@@ -174,7 +177,7 @@ function Editor({ kind }: { kind: Kind }) {
                   rows={4}
                   placeholder="Your name and address"
                   value={sender}
-                  onInput={(e) => setSender(e.currentTarget.value)}
+                  onInput={(e) => change({ sender: e.currentTarget.value })}
                 />
               </label>
             </div>
@@ -186,7 +189,7 @@ function Editor({ kind }: { kind: Kind }) {
               </label>
               <label>
                 Phone, e-mail
-                <textarea rows={1} value={contact} onInput={(e) => setContact(e.currentTarget.value)} />
+                <textarea rows={1} value={contact} onInput={(e) => change({ contact: e.currentTarget.value })} />
               </label>
             </div>
           </>

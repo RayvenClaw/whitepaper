@@ -158,6 +158,40 @@ fn everything_beside_the_library() {
         .set("upload_details", "0")
         .unwrap();
 
+    // ---- files that wait for an answer are not lost ----
+    s.engine
+        .store()
+        .unwrap()
+        .set("upload_details", "1")
+        .unwrap();
+    *s.phone.files.lock().unwrap() = vec![("shared.pdf".into(), b"%PDF-1.4 hello".to_vec())];
+    s.tap("Add");
+    s.pump(300);
+    s.tap("Add files");
+    s.wait("Before it is filed");
+    drop(s);
+    let s = Screen::start(&queue, &dir);
+    let ui = || s.ctl.app.global::<Ui>();
+    let desk = || s.ctl.app.global::<Desk>();
+    s.wait("Before it is filed");
+    *s.phone.net.lock().unwrap() = None;
+    s.ctl.event(Event::Shortcut("memo".into()));
+    s.until("filed as it is", |s| {
+        let s = s.engine.store().unwrap();
+        s.uploads().unwrap().iter().any(|u| u.name == "shared.pdf")
+            && s.get("pending_files").is_none()
+    });
+    s.pump(200);
+    while ui().get_page() != Page::Home {
+        s.ctl.back();
+        s.pump(50);
+    }
+    s.engine
+        .store()
+        .unwrap()
+        .set("upload_details", "0")
+        .unwrap();
+
     // ---- notes from elsewhere ----
     s.tap("Settings");
     s.scroll_tap("Memos and letters");

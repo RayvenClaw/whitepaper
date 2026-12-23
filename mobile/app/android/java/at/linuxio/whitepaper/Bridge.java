@@ -142,6 +142,8 @@ final class Bridge {
             case "link":
                 return ask(new Intent(Intent.ACTION_VIEW, Uri.parse(a)).addCategory(Intent.CATEGORY_BROWSABLE), 0,
                         "No app on this phone can open this address.");
+            case "can-unlock":
+                return app.getSystemService(KeyguardManager.class).isDeviceSecure() ? "1" : "";
             case "unlock": {
                 if (!app.getSystemService(KeyguardManager.class).isDeviceSecure()) {
                     return "!This phone has no PIN, pattern or password itself. Set one in the phone's settings first.";

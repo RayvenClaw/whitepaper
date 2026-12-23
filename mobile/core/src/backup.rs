@@ -752,6 +752,17 @@ pub trait Folder {
     fn delete(&self, name: &str) -> Result<()>;
 }
 
+/// What the names of this library's backups start with. Several servers may use one folder, and
+/// cleaning up after one must not remove the backups of another.
+fn prefix(store: &Store) -> String {
+    if crate::places::base(&store.dir) == store.dir {
+        return PREFIX.into();
+    }
+    let who = [store.get("server"), store.get("user")].map(Option::unwrap_or_default);
+    let id = util::hex(&Sha256::digest(who.join("\n"))[..4]);
+    format!("{PREFIX}s{id}-")
+}
+
 /// Write a backup into the folder, read it back, then remove the oldest of ours beyond `keep`.
 pub fn to_folder(
     store: &mut Store,
@@ -762,7 +773,8 @@ pub fn to_folder(
     report: &dyn Fn(usize, usize),
 ) -> Result<Summary> {
     let encrypted = passphrase.is_some_and(|p| !p.is_empty());
-    let name = file_name(encrypted);
+    let prefix = prefix(store);
+    let name = file_name(encrypted).replacen(PREFIX, &prefix, 1);
     let mut run = || -> Result<Summary> {
         let (sum, f) = write(store, folder.create(&name)?, passphrase, cancel, report)?;
         // some storage providers do not support it; the check below reads the file anyway
@@ -786,7 +798,9 @@ pub fn to_folder(
                 .list()?
                 .into_iter()
                 .filter(|n| {
-                    n.starts_with(PREFIX)
+                    // the time follows, not the mark of another server
+                    n.strip_prefix(&prefix)
+                        .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
                         && (n.ends_with(".tar.zst") || n.ends_with(".tar.zst.age"))
                 })
                 .collect();
@@ -1103,5 +1117,31 @@ mod tests {
             .is_err()
         );
         assert!(s.get("backup_ok").is_some());
+    }
+
+    #[test]
+    fn servers_sharing_a_folder_keep_their_backups_apart() {
+        let d = TempDir::new();
+        let (folder, base) = (d.0.join("out"), d.0.join("app"));
+        for p in [&folder, &base] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let id = crate::places::add(&base).unwrap();
+        let mut one = Store::open(&base).unwrap();
+        let mut two = Store::open(&crate::places::dir_of(&base, &id)).unwrap();
+        two.set("server", "https://b").unwrap();
+        let folder = Dir(folder);
+        for s in [&one, &two] {
+            put_doc(&s.db, &server_doc(1, "x")).unwrap();
+            for old in ["2026-01-01-000000", "2026-01-02-000000"] {
+                let n = format!("{}{old}.tar.zst", prefix(s));
+                folder.create(&n).unwrap();
+            }
+        }
+        let never = AtomicBool::new(false);
+        to_folder(&mut one, &folder, None, 1, &never, &|_, _| {}).unwrap();
+        assert_eq!(folder.list().unwrap().len(), 3, "{:?}", folder.list());
+        to_folder(&mut two, &folder, None, 1, &never, &|_, _| {}).unwrap();
+        assert_eq!(folder.list().unwrap().len(), 2);
     }
 }

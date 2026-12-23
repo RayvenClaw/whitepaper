@@ -71,6 +71,10 @@ pub trait Phone: Send + Sync {
     fn refresh_every(&self, _hours: u32) {}
     fn pick_notes(&self) -> Result<()>;
     fn pick_save(&self, name: &str) -> Result<()>;
+    /// Whether the phone has a PIN or the like that `unlock` can ask for.
+    fn can_unlock(&self) -> bool {
+        true
+    }
     /// Ask for finger, face or PIN; the answer is `Unlocked`. An error if the phone has no lock itself.
     fn unlock(&self) -> Result<()>;
     /// Forbid screenshots and the picture among the recent apps.

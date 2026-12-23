@@ -20,7 +20,7 @@ export default function Emergency() {
       const query = {
         tags__id__all: tag,
         ordering: "title",
-        page_size: 1000,
+        page_size: 100000,
         fields: "id,title,created,correspondent",
       };
       const r = await api<Page<Doc>>(`/api/documents/?${qs(query)}`);
@@ -43,7 +43,10 @@ export default function Emergency() {
     });
   const list = async () => {
     const rows = docs?.map((d) => {
-      const more = [longDate(new Date(d.created)), nameOf(correspondents.value, d.correspondent)]
+      const more = [
+        longDate(new Date(`${d.created.slice(0, 10)}T12:00`)),
+        nameOf(correspondents.value, d.correspondent),
+      ]
         .filter(Boolean)
         .join(" · ");
       return `- **${d.title.replaceAll("**", "* *")}**\n    ${more}\n`;

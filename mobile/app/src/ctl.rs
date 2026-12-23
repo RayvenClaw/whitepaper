@@ -475,6 +475,7 @@ impl Ctl {
         c.take_over_photo();
         c.load_scan();
         c.reschedule();
+        c.take_up_pending();
         let early = EARLY.lock().unwrap_or_else(|e| e.into_inner()).take();
         for e in early.into_iter().flatten() {
             c.event(e);
@@ -954,6 +955,7 @@ impl Ctl {
                     return;
                 }
                 ui.set_calendar_open(false);
+                self.settle_pending();
                 if ui.get_pick_open() {
                     self.close_pick(false);
                 }
@@ -2693,6 +2695,8 @@ impl Ctl {
                 if let Ok(s) = c.engine.store() {
                     c.load_settings(&s);
                 }
+                // their labels are gone
+                c.scan_about.take();
                 c.load_scan();
                 c.refresh();
                 c.reschedule();

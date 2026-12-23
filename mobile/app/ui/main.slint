@@ -912,13 +912,20 @@ component SheetRow inherits Rectangle {
 component AddSheet inherits BottomSheet {
     title: "Add to your archive";
     close => { Ui.sheet = Sheet.none; }
+    Flickable {
+    // more than fits on a phone lying on its side
+    height: min(root.height - 140px, 6 * 60px + 16px);
+    content-height: 6 * 60px + 16px;
+    VerticalLayout {
+    alignment: start;
     SheetRow { icon: Icons.scan; text: "Scan document"; hint: "With the camera, several pages become one PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); } }
     SheetRow { icon: Icons.image; text: "Scan from pictures"; hint: "Photos you have already taken"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); Ui.scan-pictures(); } }
     SheetRow { icon: Icons.upload; text: "Add files"; hint: "PDF, pictures or text from this phone"; clicked => { Ui.sheet = Sheet.none; Ui.add-files(); } }
     SheetRow { icon: Icons.qr; text: "Scan receipt"; hint: "Get it from the QR code on the till or the slip"; clicked => { Ui.sheet = Sheet.none; Ui.scan-receipt(); } }
     SheetRow { icon: Icons.note; text: "Write a memo"; hint: "Text that is filed as a PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.memo); } }
     SheetRow { icon: Icons.mail; text: "Write a letter"; hint: "With an address book, ready for the envelope"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.letter); } }
-    Rectangle { height: 16px; }
+    }
+    }
 }
 
 component SortSheet inherits BottomSheet {

@@ -161,6 +161,10 @@ impl Phone for Android {
     fn pick_save(&self, name: &str) -> Result<()> {
         call("save-to", [name, "", ""]).map(|_| ())
     }
+    fn can_unlock(&self) -> bool {
+        // in doubt it stays locked
+        !call("can-unlock", [""; 3]).is_ok_and(|v| v.is_empty())
+    }
     fn unlock(&self) -> Result<()> {
         call("unlock", [""; 3]).map(|_| ())
     }

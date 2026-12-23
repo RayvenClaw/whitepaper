@@ -149,7 +149,9 @@ export default function DocDetail({ id }: { id: number }) {
   const save = async (patch: Partial<Doc> = {}) => {
     setBusy(true);
     // a document the user went through and saved counts as checked, if that is wanted
-    const checked = prefs().saveReviews ? { tags: form.tags?.filter((t) => !inboxTags.includes(t)) } : {};
+    // (an inbox tag that was only just added is meant to stay)
+    const old = inboxTags.filter((t) => doc.tags.includes(t));
+    const checked = prefs().saveReviews ? { tags: form.tags?.filter((t) => !old.includes(t)) } : {};
     try {
       adopt(await api<Doc>(`/api/documents/${id}/`, { method: "PATCH", json: { ...form, ...checked, ...patch } }));
       toast("Saved");
