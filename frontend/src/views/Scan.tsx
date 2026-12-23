@@ -16,7 +16,7 @@ import {
   scanFileName,
   turnCrop,
 } from "../scan";
-import { errMsg, Link, Modal, toast } from "../ui";
+import { errMsg, Head, Modal, toast } from "../ui";
 import { upload } from "../uploads";
 
 interface PageItem extends Photo {
@@ -114,7 +114,7 @@ export default function Scan() {
   const busy = saving || reading > 0;
   return (
     <>
-      <h1>Scan pages</h1>
+      <Head title="Scan pages" />
       <p class="muted">Take one photo per page. They are saved together as one searchable PDF.</p>
       <div class="row">
         <button class={pages.length ? "" : "primary"} disabled={saving} onClick={() => take(null)}>
@@ -129,7 +129,6 @@ export default function Scan() {
         >
           Add pictures
         </button>
-        {!pages.length && <Link href="/upload">Back to upload</Link>}
       </div>
       <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={picked} />
       <input ref={files} type="file" accept="image/*" multiple hidden onChange={picked} />

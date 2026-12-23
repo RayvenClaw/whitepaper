@@ -1,4 +1,5 @@
 import { signal } from "@preact/signals";
+import { type Appearance, DEFAULTS, prefs, setPrefs } from "./prefs";
 import { me, saveSettings } from "./session";
 
 export type Theme = "system" | "light" | "dark";
@@ -29,8 +30,10 @@ function apply(t: Theme) {
 export function setTheme(t: Theme) {
   theme.value = t;
   apply(t);
-  const dark_mode = me.value?.settings.dark_mode as object | undefined;
-  void saveSettings({ dark_mode: { ...dark_mode, use_system: t === "system", enabled: t === "dark" } }).catch(() => {});
+  void saveSettings((s) => ({
+    ...s,
+    dark_mode: { ...(s.dark_mode as object | undefined), use_system: t === "system", enabled: t === "dark" },
+  })).catch(() => {});
 }
 
 /** First visit on this browser: adopt the choice stored with the account. */
@@ -42,3 +45,24 @@ export function adoptServerTheme(settings: Record<string, unknown>) {
     apply(theme.value);
   }
 }
+
+/** Colour, sizes and so on: what differs from the usual stands on <html>, and here for the next visit (theme.js). */
+export function applyAppearance() {
+  if (!me.value) return;
+  const a = prefs().appearance;
+  const special: Partial<Record<keyof Appearance, string>> = {};
+  for (const k of Object.keys(DEFAULTS.appearance) as (keyof Appearance)[]) {
+    if (a[k] === DEFAULTS.appearance[k]) document.documentElement.removeAttribute(`data-${k}`);
+    else {
+      document.documentElement.setAttribute(`data-${k}`, a[k]);
+      special[k] = a[k];
+    }
+  }
+  try {
+    localStorage.setItem("wp_appearance", JSON.stringify(special));
+  } catch {
+    /* the page then changes its look once the account is known */
+  }
+}
+export const setAppearance = (patch: Partial<Appearance>) =>
+  setPrefs({ appearance: { ...prefs().appearance, ...patch } });

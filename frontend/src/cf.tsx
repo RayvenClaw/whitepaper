@@ -125,15 +125,30 @@ export function cfOps(type: string | undefined): [string, string, boolean][] {
   }
 }
 
+/** A value as it is read, not edited. */
+export function showCf(def: CustomField | undefined, value: unknown): string {
+  if (value == null || value === "") return "";
+  switch (def?.data_type) {
+    case "boolean":
+      return value ? "yes" : "no";
+    case "date":
+      return fmtDate(String(value));
+    case "select":
+      return def.extra_data?.select_options?.find((o) => o.id === value)?.label ?? String(value);
+    case "documentlink":
+      return Array.isArray(value) ? value.map((id) => `#${id}`).join(", ") : "";
+    case "monetary":
+      // stored as "EUR12.50"
+      return String(value).replace(/^([A-Z]{3})(?=[\d-])/, "$1 ");
+    default:
+      return String(value);
+  }
+}
+
 export function describeCf([id, op, value]: CfCondition, fields: CustomField[]): string {
   const def = fields.find((f) => f.id === id);
   const name = def?.name ?? `Field #${id}`;
   if (op === "exists") return `${name} is ${value === false ? "not " : ""}on the document`;
   const label = cfOps(def?.data_type).find(([o]) => o === op)?.[1] ?? op;
-  let shown = String(value);
-  if (def?.data_type === "boolean") shown = value ? "yes" : "no";
-  else if (def?.data_type === "date") shown = fmtDate(shown);
-  else if (def?.data_type === "select")
-    shown = def.extra_data?.select_options?.find((o) => o.id === value)?.label ?? shown;
-  return `${name} ${label} ${shown}`;
+  return `${name} ${label} ${def ? showCf(def, value) : value}`;
 }

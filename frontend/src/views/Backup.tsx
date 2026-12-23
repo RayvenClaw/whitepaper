@@ -1,6 +1,7 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { api, download, saveBlob } from "../api";
-import { attempt, copyText, errMsg, fmtDate, fmtDateTime, Modal, toast } from "../ui";
+import { navigate, setGuard } from "../router";
+import { attempt, copyText, errMsg, fmtBytes, fmtDate, fmtDateTime, Head, Link, Modal, Tabs, toast } from "../ui";
 
 interface Retention {
   enabled: boolean;
@@ -73,19 +74,18 @@ interface Snapshot {
 }
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const size = (n?: number) =>
-  n == null
-    ? ""
-    : n > 1e9
-      ? `${(n / 1e9).toFixed(2)} GB`
-      : n > 1e6
-        ? `${(n / 1e6).toFixed(1)} MB`
-        : `${Math.max(1, Math.round(n / 1e3))} KB`;
+const TABS = [
+  ["overview", "Overview"],
+  ["settings", "Settings"],
+  ["restore", "Restore"],
+] as const;
 
 const runClass = (status: string) =>
   `st ${({ success: "success", running: "started", partial: "partial" } as Record<string, string>)[status] ?? "failure"}`;
 
-export default function Backup() {
+/** `part`: the tab, from the address (/backup/settings). */
+export default function Backup({ part }: { part?: string }) {
+  const tab = TABS.find(([k]) => k === part)?.[0] ?? "overview";
   const [ov, setOv] = useState<Overview>();
   const [runs, setRuns] = useState<Run[]>([]);
   const [files, setFiles] = useState<Archive[]>([]);
@@ -116,6 +116,22 @@ export default function Backup() {
     const t = setInterval(() => load().catch(() => {}), 2500);
     return () => clearInterval(t);
   }, [ov?.running, runs[0]?.status]);
+
+  const dirty = useRef(false);
+  dirty.current =
+    !!ov && !!draft && (JSON.stringify(draft) !== JSON.stringify(ov.settings) || Object.values(secrets).some(Boolean));
+  useEffect(() => {
+    // the tabs of this page keep what was entered
+    setGuard((to) => !dirty.current || !!to?.startsWith("/backup") || confirm("Leave without saving the settings?"));
+    const unload = (e: BeforeUnloadEvent) => {
+      if (dirty.current) e.preventDefault();
+    };
+    addEventListener("beforeunload", unload);
+    return () => {
+      setGuard(null);
+      removeEventListener("beforeunload", unload);
+    };
+  }, []);
 
   if (!ov || !draft) return <p class="muted">Loading…</p>;
   const s = draft;
@@ -218,434 +234,477 @@ export default function Backup() {
 
   return (
     <>
-      <h1>Backup</h1>
-      <div class="note-box">
-        A backup contains a consistent snapshot of the database and all document files.{" "}
-        <b>Restoring is an offline step</b> (see the bottom of this page), so a backup can never overwrite a running
-        system.
-      </div>
+      <Head title="Backup">
+        <button class="primary" disabled={ov.running} onClick={() => runNow()}>
+          {ov.running ? "Backup running…" : "Back up now"}
+        </button>
+        <button disabled={ov.running || !ov.settings.local.enabled} onClick={() => runNow("local")}>
+          Local only
+        </button>
+        <button disabled={ov.running || !ov.settings.pbs.enabled} onClick={() => runNow("pbs")}>
+          Proxmox only
+        </button>
+      </Head>
+      <Tabs label="Parts of this page" tabs={TABS} value={tab} onChange={(k) => navigate(`/backup/${k}`)} />
 
-      <section>
-        <h2>Status</h2>
-        <div class="row">
-          <button class="primary" disabled={ov.running} onClick={() => runNow()}>
-            {ov.running ? "Backup running…" : "Back up now"}
-          </button>
-          <button disabled={ov.running || !ov.settings.local.enabled} onClick={() => runNow("local")}>
-            Local only
-          </button>
-          <button disabled={ov.running || !ov.settings.pbs.enabled} onClick={() => runNow("pbs")}>
-            Proxmox only
-          </button>
-        </div>
-        {ov.last_run ? (
-          <p>
-            Last run: <span class={runClass(ov.last_run.status)}>{ov.last_run.status}</span>{" "}
-            {fmtDateTime(ov.last_run.started)} {ov.last_run.error && <span class="err">{ov.last_run.error}</span>}
+      {tab === "overview" && (
+        <>
+          <p class="muted">
+            A backup is a consistent snapshot of the database and all document files.{" "}
+            {ov.settings.schedule.enabled
+              ? `It runs at ${ov.settings.schedule.time}${
+                  ov.settings.schedule.weekdays.length
+                    ? ` on ${ov.settings.schedule.weekdays.map((d) => DAYS[d]).join(", ")}`
+                    : " every day"
+                }.`
+              : "It does not run by itself yet."}{" "}
+            <Link href="/backup/settings">Change</Link>
           </p>
-        ) : (
-          <p class="muted">No backup has run yet.</p>
-        )}
-        {runs.length > 0 && (
-          <div class="table">
-            <table>
-              <thead>
-                <tr>
-                  <th>Started</th>
-                  <th>Trigger</th>
-                  <th>Status</th>
-                  <th>Details</th>
-                </tr>
-              </thead>
-              <tbody>
-                {runs.slice(0, 8).map((r) => (
-                  <tr key={r.id}>
-                    <td class="nowrap">{fmtDateTime(r.started)}</td>
-                    <td>{r.trigger}</td>
-                    <td>
-                      <span class={runClass(r.status)}>{r.status}</span>
-                    </td>
-                    <td>
-                      {r.targets.map((t) => (
-                        <div key={t.target}>
-                          <b>{t.target === "pbs" ? "Proxmox" : "Local"}</b>:{" "}
-                          {t.ok ? (t.file ?? t.snapshot) : <span class="err">{t.error}</span>}
-                          {t.ok && t.size ? ` (${size(t.size)})` : ""}
-                          {t.encrypted && <span class="badge ok">encrypted</span>}
-                          {t.verified && <span class="badge ok">verified</span>}
-                          {t.prune_error && <div class="err">{t.prune_error}</div>}
-                        </div>
-                      ))}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
-      <section>
-        <h2>Schedule</h2>
-        <label class="inline">
-          <input
-            type="checkbox"
-            checked={s.schedule.enabled}
-            onChange={(e) => set({ schedule: { ...s.schedule, enabled: (e.target as HTMLInputElement).checked } })}
-          />
-          Run automatically
-        </label>
-        <div class="row">
-          <label>
-            Time (server time)
-            <input
-              type="time"
-              value={s.schedule.time}
-              onInput={(e) => set({ schedule: { ...s.schedule, time: (e.target as HTMLInputElement).value } })}
-            />
-          </label>
-          <div class="seg" role="group" aria-label="Days">
-            {DAYS.map((d, i) => (
-              <button
-                type="button"
-                key={d}
-                aria-pressed={s.schedule.weekdays.length === 0 || s.schedule.weekdays.includes(i)}
-                onClick={() => {
-                  const cur = s.schedule.weekdays.length ? s.schedule.weekdays : [0, 1, 2, 3, 4, 5, 6];
-                  const next = cur.includes(i) ? cur.filter((x) => x !== i) : [...cur, i];
-                  // an empty list means every day, so the last day cannot be switched off
-                  if (!next.length) return toast("Choose at least one day, or turn off “Run automatically”.", true);
-                  set({ schedule: { ...s.schedule, weekdays: next.length === 7 ? [] : next } });
-                }}
-              >
-                {d}
-              </button>
-            ))}
-          </div>
-        </div>
-      </section>
-
-      <section>
-        <h2>Local archives</h2>
-        <label class="inline">
-          <input
-            type="checkbox"
-            checked={s.local.enabled}
-            onChange={(e) => setLocal({ enabled: (e.target as HTMLInputElement).checked })}
-          />
-          Write archives to a directory
-        </label>
-        <label>
-          Directory
-          <input value={s.local.dir} onInput={(e) => setLocal({ dir: (e.target as HTMLInputElement).value })} />
-        </label>
-        <div class="row">
-          <label>
-            Keep the newest
-            <input
-              type="number"
-              min={1}
-              value={s.local.keep_last}
-              onInput={(e) => setLocal({ keep_last: Number((e.target as HTMLInputElement).value) })}
-            />
-          </label>
-          <label class="inline">
-            <input
-              type="checkbox"
-              checked={s.local.include_thumbnails}
-              onChange={(e) => setLocal({ include_thumbnails: (e.target as HTMLInputElement).checked })}
-            />
-            Include thumbnails
-          </label>
-        </div>
-        <label>
-          Encryption passphrase {ov.secrets.local_passphrase_set && <span class="badge ok">set</span>}
-          <span class="row">
-            <input
-              type="password"
-              autocomplete="new-password"
-              placeholder={ov.secrets.local_passphrase_set ? "(unchanged)" : "leave empty for unencrypted archives"}
-              value={secrets.local_passphrase}
-              onInput={(e) => setSecrets({ ...secrets, local_passphrase: (e.target as HTMLInputElement).value })}
-            />
-            {ov.secrets.local_passphrase_set && (
-              <button type="button" onClick={() => clearSecret("local_passphrase")}>
-                Remove
-              </button>
+          <section class="part">
+            <header>
+              <h2>Last runs</h2>
+            </header>
+            {!runs.length && <p class="muted">No backup has run yet.</p>}
+            {runs.length > 0 && (
+              <div class="table">
+                <table class="stack">
+                  <thead>
+                    <tr>
+                      <th>Started</th>
+                      <th>Trigger</th>
+                      <th>Status</th>
+                      <th>Details</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {runs.slice(0, 8).map((r) => (
+                      <tr key={r.id}>
+                        <td class="nowrap">{fmtDateTime(r.started)}</td>
+                        <td data-label="Trigger">{r.trigger}</td>
+                        <td data-label="Status">
+                          <span class={runClass(r.status)}>{r.status}</span>
+                        </td>
+                        <td>
+                          {r.error && <div class="err">{r.error}</div>}
+                          {r.targets.map((t) => (
+                            <div key={t.target}>
+                              <b>{t.target === "pbs" ? "Proxmox" : "Local"}</b>:{" "}
+                              {t.ok ? (t.file ?? t.snapshot) : <span class="err">{t.error}</span>}
+                              {t.ok && t.size ? ` (${fmtBytes(t.size)})` : ""}
+                              {t.encrypted && <span class="badge ok">encrypted</span>}
+                              {t.verified && <span class="badge ok">verified</span>}
+                              {t.prune_error && <div class="err">{t.prune_error}</div>}
+                            </div>
+                          ))}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
-          </span>
-        </label>
-        <p class="muted">
-          Archives are <code>tar.zst</code>; with a passphrase they are encrypted (age, scrypt) and named{" "}
-          <code>.age</code>. Every archive is read back and verified after it is written.
-        </p>
-        <div class="table">
-          <table>
-            <thead>
-              <tr>
-                <th>Archive</th>
-                <th>Size</th>
-                <th>Created</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {files.map((f) => (
-                <tr key={f.name}>
-                  <td>
-                    {f.name}
-                    {f.encrypted && <span class="badge ok">encrypted</span>}
-                  </td>
-                  <td class="nowrap">{size(f.size)}</td>
-                  <td class="nowrap">{fmtDateTime(f.modified)}</td>
-                  <td class="right">
-                    <button onClick={() => verify(f.name)}>Verify</button>{" "}
-                    <button
-                      onClick={() =>
-                        attempt(() => download(`/api/backup/local/${encodeURIComponent(f.name)}/download/`, f.name))
-                      }
-                    >
-                      Download
-                    </button>{" "}
-                    <button class="danger" onClick={() => del(f.name)}>
-                      Delete
-                    </button>
-                  </td>
-                </tr>
-              ))}
-              {!files.length && (
-                <tr>
-                  <td colspan={4} class="muted">
-                    No archives yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
+          </section>
 
-      <section>
-        <h2>Proxmox Backup Server</h2>
-        {!ov.pbs_client && (
-          <p class="err">proxmox-backup-client is not installed in this container, so this target cannot run.</p>
-        )}
-        <label class="inline">
-          <input
-            type="checkbox"
-            checked={s.pbs.enabled}
-            onChange={(e) => setPbs({ enabled: (e.target as HTMLInputElement).checked })}
-          />
-          Back up to a Proxmox Backup Server
-        </label>
-        <label>
-          Repository
-          <input
-            value={s.pbs.repository}
-            placeholder="backup@pbs@pbs.example.org:8007:datastore"
-            onInput={(e) => setPbs({ repository: (e.target as HTMLInputElement).value })}
-          />
-        </label>
-        <label>
-          Certificate fingerprint (SHA-256)
-          <input
-            value={s.pbs.fingerprint}
-            placeholder="aa:bb:cc:… (32 bytes)"
-            spellcheck={false}
-            onInput={(e) => setPbs({ fingerprint: (e.target as HTMLInputElement).value.trim() })}
-          />
-        </label>
-        <p class="muted">
-          Copy the fingerprint from the Proxmox Backup Server dashboard (<i>Show Fingerprint</i>). It is pinned:
-          whitepaper refuses to talk to a server presenting any other certificate and never trusts one automatically.
-        </p>
-        <label>
-          Password or API-token secret {ov.secrets.pbs_password_set && <span class="badge ok">set</span>}
-          <span class="row">
-            <input
-              type="password"
-              autocomplete="new-password"
-              placeholder={
-                ov.secrets.pbs_password_set ? "(unchanged)" : "password of the user, or the secret of user@realm!token"
-              }
-              value={secrets.pbs_password}
-              onInput={(e) => setSecrets({ ...secrets, pbs_password: (e.target as HTMLInputElement).value })}
-            />
-            {ov.secrets.pbs_password_set && (
-              <button type="button" onClick={() => clearSecret("pbs_password")}>
-                Remove
-              </button>
-            )}
-          </span>
-        </label>
-        <div class="row">
-          <label>
-            Backup ID
-            <input
-              value={s.pbs.backup_id}
-              onInput={(e) => setPbs({ backup_id: (e.target as HTMLInputElement).value })}
-            />
-          </label>
-          <label>
-            Namespace (optional)
-            <input
-              value={s.pbs.namespace}
-              onInput={(e) => setPbs({ namespace: (e.target as HTMLInputElement).value })}
-            />
-          </label>
-        </div>
-        <label class="inline">
-          <input
-            type="checkbox"
-            checked={s.pbs.change_detection}
-            onChange={(e) => setPbs({ change_detection: (e.target as HTMLInputElement).checked })}
-          />
-          Fast incremental backups (skip unchanged files by metadata)
-        </label>
-        <div class="row">
-          <button type="button" onClick={testPbs}>
-            Test connection
-          </button>
-          <button type="button" onClick={listSnaps}>
-            List snapshots
-          </button>
-        </div>
-        {test && (
-          <p class={test.ok ? "" : "err"}>
-            {test.ok
-              ? `Connected (${test.details?.client}); ${test.details?.snapshots} snapshots under this backup ID.`
-              : test.error}
-          </p>
-        )}
-        {snaps && (
-          <div class="table">
-            <table>
-              <thead>
-                <tr>
-                  <th>Snapshot</th>
-                  <th>Size</th>
-                  <th></th>
-                </tr>
-              </thead>
-              <tbody>
-                {snaps.map((x) => (
-                  <tr key={x.snapshot}>
-                    <td>{x.snapshot}</td>
-                    <td>{size(x.size)}</td>
-                    <td>
-                      {x.encrypted ? <span class="badge ok">encrypted</span> : <span class="badge">not encrypted</span>}
-                    </td>
-                  </tr>
-                ))}
-                {!snaps.length && (
+          <section class="part">
+            <header>
+              <h2>Local archives</h2>
+            </header>
+            <div class="table">
+              <table class="stack">
+                <thead>
                   <tr>
-                    <td colspan={3} class="muted">
-                      No snapshots.
-                    </td>
+                    <th>Archive</th>
+                    <th>Size</th>
+                    <th>Created</th>
+                    <th></th>
                   </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
-
-        <h3>Client-side encryption</h3>
-        <label class="inline">
-          <input
-            type="checkbox"
-            checked={s.pbs.encrypt}
-            onChange={(e) => setPbs({ encrypt: (e.target as HTMLInputElement).checked })}
-          />
-          Encrypt backups before they leave this server (Proxmox key)
-        </label>
-        {ov.pbs_key.exists ? (
-          <div class="note-box">
-            Key fingerprint <code>{ov.pbs_key.fingerprint?.slice(0, 23)}…</code> · created {fmtDate(ov.pbs_key.created)}
-            <div class="row">
-              <button
-                onClick={() =>
-                  attempt(() => download("/api/backup/pbs/key/download/", "whitepaper-pbs-encryption-key.json"))
-                }
-              >
-                Download key
-              </button>
-              <button
-                class="danger"
-                onClick={() =>
-                  confirm(
-                    "Delete the key from this server? Encrypted snapshots can only be restored if you saved the key elsewhere.",
-                  ) && keyAction("delete")
-                }
-              >
-                Delete key
-              </button>
+                </thead>
+                <tbody>
+                  {files.map((f) => (
+                    <tr key={f.name}>
+                      <td>
+                        {f.name}
+                        {f.encrypted && <span class="badge ok">encrypted</span>}
+                      </td>
+                      <td class="nowrap" data-label="Size">
+                        {fmtBytes(f.size)}
+                      </td>
+                      <td class="nowrap" data-label="Created">
+                        {fmtDateTime(f.modified)}
+                      </td>
+                      <td class="right">
+                        <button onClick={() => verify(f.name)}>Verify</button>{" "}
+                        <button
+                          onClick={() =>
+                            attempt(() => download(`/api/backup/local/${encodeURIComponent(f.name)}/download/`, f.name))
+                          }
+                        >
+                          Download
+                        </button>{" "}
+                        <button class="danger" onClick={() => del(f.name)}>
+                          Delete
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                  {!files.length && (
+                    <tr>
+                      <td colspan={4} class="muted">
+                        No archives yet.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
             </div>
-          </div>
-        ) : (
-          <div class="row">
-            <button onClick={() => keyAction("create")}>Create encryption key</button>
-            <button onClick={() => setImporting(importing ? "" : " ")}>Import existing key…</button>
-          </div>
-        )}
-        {importing !== "" && !ov.pbs_key.exists && (
-          <div class="row">
-            <textarea
-              rows={5}
-              aria-label="Encryption key"
-              placeholder='{"kdf": null, "data": "…", "fingerprint": "…"}'
-              value={importing.trim() === "" ? "" : importing}
-              onInput={(e) => setImporting((e.target as HTMLTextAreaElement).value || " ")}
-            />
-            <button onClick={() => keyAction("import", importing)}>Import</button>
-          </div>
-        )}
-        <p class="muted">
-          <b>Without this key, encrypted snapshots are unreadable — even for you.</b> Keep a copy outside this server
-          (password manager, printed paper key).
-        </p>
-
-        <h3>Retention on the server</h3>
-        <label class="inline">
-          <input
-            type="checkbox"
-            checked={s.pbs.prune.enabled}
-            onChange={(e) => setPbs({ prune: { ...s.pbs.prune, enabled: (e.target as HTMLInputElement).checked } })}
-          />
-          Prune old snapshots after each backup
-        </label>
-        {s.pbs.prune.enabled && (
-          <div class="row">
-            {(["keep_last", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"] as const).map((k) => (
-              <label key={k}>
-                {k.replace("keep_", "Keep ")}
+          </section>
+        </>
+      )}
+      {tab === "settings" && (
+        <>
+          <section class="card">
+            <h2>Schedule</h2>
+            <label class="inline">
+              <input
+                type="checkbox"
+                checked={s.schedule.enabled}
+                onChange={(e) => set({ schedule: { ...s.schedule, enabled: (e.target as HTMLInputElement).checked } })}
+              />
+              Run automatically
+            </label>
+            <div class="row">
+              <label>
+                Time (server time)
                 <input
-                  type="number"
-                  min={0}
-                  value={s.pbs.prune[k]}
-                  onInput={(e) =>
-                    setPbs({ prune: { ...s.pbs.prune, [k]: Number((e.target as HTMLInputElement).value) } })
-                  }
+                  type="time"
+                  value={s.schedule.time}
+                  onInput={(e) => set({ schedule: { ...s.schedule, time: (e.target as HTMLInputElement).value } })}
                 />
               </label>
-            ))}
-          </div>
-        )}
-        <p class="muted">
-          Pruning needs the <i>Datastore.Prune</i> privilege (role DatastorePowerUser). With the plain DatastoreBackup
-          role use a prune job on the server instead.
-        </p>
-      </section>
+              <div class="seg" role="group" aria-label="Days">
+                {DAYS.map((d, i) => (
+                  <button
+                    type="button"
+                    key={d}
+                    aria-pressed={s.schedule.weekdays.length === 0 || s.schedule.weekdays.includes(i)}
+                    onClick={() => {
+                      const cur = s.schedule.weekdays.length ? s.schedule.weekdays : [0, 1, 2, 3, 4, 5, 6];
+                      const next = cur.includes(i) ? cur.filter((x) => x !== i) : [...cur, i];
+                      // an empty list means every day, so the last day cannot be switched off
+                      if (!next.length) return toast("Choose at least one day, or turn off “Run automatically”.", true);
+                      set({ schedule: { ...s.schedule, weekdays: next.length === 7 ? [] : next } });
+                    }}
+                  >
+                    {d}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
 
-      <div class="row">
-        <button class="primary" onClick={save}>
-          Save settings
-        </button>
-      </div>
+          <section class="card">
+            <h2>Local archives</h2>
+            <label class="inline">
+              <input
+                type="checkbox"
+                checked={s.local.enabled}
+                onChange={(e) => setLocal({ enabled: (e.target as HTMLInputElement).checked })}
+              />
+              Write archives to a directory
+            </label>
+            <label>
+              Directory
+              <input value={s.local.dir} onInput={(e) => setLocal({ dir: (e.target as HTMLInputElement).value })} />
+            </label>
+            <div class="row">
+              <label>
+                Keep the newest
+                <input
+                  type="number"
+                  min={1}
+                  value={s.local.keep_last}
+                  onInput={(e) => setLocal({ keep_last: Number((e.target as HTMLInputElement).value) })}
+                />
+              </label>
+              <label class="inline">
+                <input
+                  type="checkbox"
+                  checked={s.local.include_thumbnails}
+                  onChange={(e) => setLocal({ include_thumbnails: (e.target as HTMLInputElement).checked })}
+                />
+                Include thumbnails
+              </label>
+            </div>
+            <label>
+              Encryption passphrase {ov.secrets.local_passphrase_set && <span class="badge ok">set</span>}
+              <span class="row">
+                <input
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder={ov.secrets.local_passphrase_set ? "(unchanged)" : "leave empty for unencrypted archives"}
+                  value={secrets.local_passphrase}
+                  onInput={(e) => setSecrets({ ...secrets, local_passphrase: (e.target as HTMLInputElement).value })}
+                />
+                {ov.secrets.local_passphrase_set && (
+                  <button type="button" onClick={() => clearSecret("local_passphrase")}>
+                    Remove
+                  </button>
+                )}
+              </span>
+            </label>
+            <p class="muted">
+              Archives are <code>tar.zst</code>; with a passphrase they are encrypted (age, scrypt) and named{" "}
+              <code>.age</code>. Every archive is read back and verified after it is written.
+            </p>
+          </section>
 
-      <section>
-        <h2>Restore</h2>
-        <p>Stop whitepaper, restore into an empty directory, then start it pointing there:</p>
-        <pre class="content">{`# from a local archive
+          <section class="card">
+            <h2>Proxmox Backup Server</h2>
+            {!ov.pbs_client && (
+              <p class="err">proxmox-backup-client is not installed in this container, so this target cannot run.</p>
+            )}
+            <label class="inline">
+              <input
+                type="checkbox"
+                checked={s.pbs.enabled}
+                onChange={(e) => setPbs({ enabled: (e.target as HTMLInputElement).checked })}
+              />
+              Back up to a Proxmox Backup Server
+            </label>
+            <label>
+              Repository
+              <input
+                value={s.pbs.repository}
+                placeholder="backup@pbs@pbs.example.org:8007:datastore"
+                onInput={(e) => setPbs({ repository: (e.target as HTMLInputElement).value })}
+              />
+            </label>
+            <label>
+              Certificate fingerprint (SHA-256)
+              <input
+                value={s.pbs.fingerprint}
+                placeholder="aa:bb:cc:… (32 bytes)"
+                spellcheck={false}
+                onInput={(e) => setPbs({ fingerprint: (e.target as HTMLInputElement).value.trim() })}
+              />
+            </label>
+            <p class="muted">
+              Copy the fingerprint from the Proxmox Backup Server dashboard (<i>Show Fingerprint</i>). It is pinned:
+              whitepaper refuses to talk to a server presenting any other certificate and never trusts one
+              automatically.
+            </p>
+            <label>
+              Password or API-token secret {ov.secrets.pbs_password_set && <span class="badge ok">set</span>}
+              <span class="row">
+                <input
+                  type="password"
+                  autocomplete="new-password"
+                  placeholder={
+                    ov.secrets.pbs_password_set
+                      ? "(unchanged)"
+                      : "password of the user, or the secret of user@realm!token"
+                  }
+                  value={secrets.pbs_password}
+                  onInput={(e) => setSecrets({ ...secrets, pbs_password: (e.target as HTMLInputElement).value })}
+                />
+                {ov.secrets.pbs_password_set && (
+                  <button type="button" onClick={() => clearSecret("pbs_password")}>
+                    Remove
+                  </button>
+                )}
+              </span>
+            </label>
+            <div class="row">
+              <label>
+                Backup ID
+                <input
+                  value={s.pbs.backup_id}
+                  onInput={(e) => setPbs({ backup_id: (e.target as HTMLInputElement).value })}
+                />
+              </label>
+              <label>
+                Namespace (optional)
+                <input
+                  value={s.pbs.namespace}
+                  onInput={(e) => setPbs({ namespace: (e.target as HTMLInputElement).value })}
+                />
+              </label>
+            </div>
+            <label class="inline">
+              <input
+                type="checkbox"
+                checked={s.pbs.change_detection}
+                onChange={(e) => setPbs({ change_detection: (e.target as HTMLInputElement).checked })}
+              />
+              Fast incremental backups (skip unchanged files by metadata)
+            </label>
+            <div class="row">
+              <button type="button" onClick={testPbs}>
+                Test connection
+              </button>
+              <button type="button" onClick={listSnaps}>
+                List snapshots
+              </button>
+            </div>
+            {test && (
+              <p class={test.ok ? "" : "err"}>
+                {test.ok
+                  ? `Connected (${test.details?.client}); ${test.details?.snapshots} snapshots under this backup ID.`
+                  : test.error}
+              </p>
+            )}
+            {snaps && (
+              <div class="table">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Snapshot</th>
+                      <th>Size</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {snaps.map((x) => (
+                      <tr key={x.snapshot}>
+                        <td>{x.snapshot}</td>
+                        <td>{fmtBytes(x.size)}</td>
+                        <td>
+                          {x.encrypted ? (
+                            <span class="badge ok">encrypted</span>
+                          ) : (
+                            <span class="badge">not encrypted</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                    {!snaps.length && (
+                      <tr>
+                        <td colspan={3} class="muted">
+                          No snapshots.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+          <section class="card">
+            <h2>Client-side encryption</h2>
+            <label class="inline">
+              <input
+                type="checkbox"
+                checked={s.pbs.encrypt}
+                onChange={(e) => setPbs({ encrypt: (e.target as HTMLInputElement).checked })}
+              />
+              Encrypt backups before they leave this server (Proxmox key)
+            </label>
+            {ov.pbs_key.exists ? (
+              <div class="note-box">
+                Key fingerprint <code>{ov.pbs_key.fingerprint?.slice(0, 23)}…</code> · created{" "}
+                {fmtDate(ov.pbs_key.created)}
+                <div class="row">
+                  <button
+                    onClick={() =>
+                      attempt(() => download("/api/backup/pbs/key/download/", "whitepaper-pbs-encryption-key.json"))
+                    }
+                  >
+                    Download key
+                  </button>
+                  <button
+                    class="danger"
+                    onClick={() =>
+                      confirm(
+                        "Delete the key from this server? Encrypted snapshots can only be restored if you saved the key elsewhere.",
+                      ) && keyAction("delete")
+                    }
+                  >
+                    Delete key
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div class="row">
+                <button onClick={() => keyAction("create")}>Create encryption key</button>
+                <button onClick={() => setImporting(importing ? "" : " ")}>Import existing key…</button>
+              </div>
+            )}
+            {importing !== "" && !ov.pbs_key.exists && (
+              <div class="row">
+                <textarea
+                  rows={5}
+                  aria-label="Encryption key"
+                  placeholder='{"kdf": null, "data": "…", "fingerprint": "…"}'
+                  value={importing.trim() === "" ? "" : importing}
+                  onInput={(e) => setImporting((e.target as HTMLTextAreaElement).value || " ")}
+                />
+                <button onClick={() => keyAction("import", importing)}>Import</button>
+              </div>
+            )}
+            <p class="muted">
+              <b>Without this key, encrypted snapshots are unreadable — even for you.</b> Keep a copy outside this
+              server (password manager, printed paper key).
+            </p>
+          </section>
+          <section class="card">
+            <h2>Retention on the server</h2>
+            <label class="inline">
+              <input
+                type="checkbox"
+                checked={s.pbs.prune.enabled}
+                onChange={(e) => setPbs({ prune: { ...s.pbs.prune, enabled: (e.target as HTMLInputElement).checked } })}
+              />
+              Prune old snapshots after each backup
+            </label>
+            {s.pbs.prune.enabled && (
+              <div class="row">
+                {(["keep_last", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"] as const).map((k) => (
+                  <label key={k}>
+                    {k.replace("keep_", "Keep ")}
+                    <input
+                      type="number"
+                      min={0}
+                      value={s.pbs.prune[k]}
+                      onInput={(e) =>
+                        setPbs({ prune: { ...s.pbs.prune, [k]: Number((e.target as HTMLInputElement).value) } })
+                      }
+                    />
+                  </label>
+                ))}
+              </div>
+            )}
+            <p class="muted">
+              Pruning needs the <i>Datastore.Prune</i> privilege (role DatastorePowerUser). With the plain
+              DatastoreBackup role use a prune job on the server instead.
+            </p>
+          </section>
+
+          {dirty.current && (
+            <div class="savebar floating" role="status">
+              <span>Not saved yet</span>
+              <button
+                onClick={() => {
+                  setDraft(ov.settings);
+                  setSecrets({ pbs_password: "", local_passphrase: "" });
+                }}
+              >
+                Discard
+              </button>
+              <button class="primary" onClick={save}>
+                Save settings
+              </button>
+            </div>
+          )}
+        </>
+      )}
+      {tab === "restore" && (
+        <section class="card">
+          <h2>Restore</h2>
+          <p>
+            <b>Restoring is an offline step</b>, so a backup can never overwrite a running system.
+          </p>
+          <p>Stop whitepaper, restore into an empty directory, then start it pointing there:</p>
+          <pre class="content">{`# from a local archive
 whitepaper restore --from whitepaper-backup-….tar.zst[.age] --to /restore   # passphrase: PAPERLESS_BACKUP_PASSPHRASE or --passphrase-file
 
 # from Proxmox Backup Server (set PAPERLESS_BACKUP_PBS_PASSWORD)
@@ -654,7 +713,8 @@ whitepaper restore --pbs-snapshot host/${s.pbs.backup_id || "whitepaper"}/2026-0
   [--keyfile whitepaper-pbs-encryption-key.json] --to /restore
 
 PAPERLESS_DATA_DIR=/restore/data PAPERLESS_MEDIA_ROOT=/restore/media whitepaper serve`}</pre>
-      </section>
+        </section>
+      )}
 
       {keyModal && (
         <Modal title="Save your encryption key now" onClose={() => setKeyModal(null)}>

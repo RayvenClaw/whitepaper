@@ -3,7 +3,7 @@ import { AboutFields } from "../about";
 import { CropProposals } from "../crops";
 import { type About, prefs } from "../prefs";
 import { can, me } from "../session";
-import { Link } from "../ui";
+import { Head, Link } from "../ui";
 import { upload, uploads } from "../uploads";
 
 /** So that nobody has to open it to see that something is set. */
@@ -24,8 +24,20 @@ export default function Upload() {
   };
   return (
     <>
-      <h1>Upload</h1>
-      <details class="details">
+      <Head title="Upload">
+        <Link href="/upload/scan" class="button">
+          Scan with the camera
+        </Link>
+        <Link href="/write" class="button">
+          Write
+        </Link>
+        {me.value?.user.is_superuser && (
+          <Link href="/upload/import" class="button">
+            Import from paperless-ngx
+          </Link>
+        )}
+      </Head>
+      <details class="details card">
         <summary>Labels for these files{summary(about)}</summary>
         <label>
           Title
@@ -38,7 +50,8 @@ export default function Upload() {
         </label>
         <AboutFields about={about} onChange={setAbout} />
         <p class="muted">
-          Choose them before the files. What every document gets is set under <Link href="/settings">Settings</Link>.
+          Choose them before the files. What every document gets is set in the{" "}
+          <Link href="/settings/new">settings</Link>.
         </p>
       </details>
       <div
@@ -71,15 +84,6 @@ export default function Upload() {
           }}
         />
       </div>
-      <p>
-        Paper in front of you? <Link href="/upload/scan">Photograph its pages</Link> and save them as one PDF. Or{" "}
-        <Link href="/write">write a memo or a letter</Link>.
-      </p>
-      {me.value?.user.is_superuser && (
-        <p>
-          Coming from paperless-ngx? <Link href="/upload/import">Import everything at once</Link>.
-        </p>
-      )}
       <ul class="uploads">
         {uploads.value.map((it) => (
           <li key={it.id}>

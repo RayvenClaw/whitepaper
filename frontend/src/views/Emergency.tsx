@@ -4,7 +4,7 @@ import { api, type Doc, download, type Page, qs, saveBlob } from "../api";
 import { longDate, makePdf } from "../notes";
 import { prefs, setPrefs, sorted } from "../prefs";
 import { correspondents, nameOf, tags } from "../session";
-import { attempt, fmtDate, Link } from "../ui";
+import { attempt, fmtDate, Head, Link } from "../ui";
 
 export default function Emergency() {
   const p = prefs();
@@ -57,12 +57,12 @@ export default function Emergency() {
   };
   return (
     <>
-      <h1>Emergency folder</h1>
+      <Head title="Emergency folder" />
       <p class="muted">
         The documents your relatives need if something happens to you: as a ZIP file for a USB stick, with a page to
         print that lists them and says what you write here.
       </p>
-      <div class="narrow">
+      <section class="card narrow">
         <label>
           Tag of these documents
           <select
@@ -101,16 +101,25 @@ export default function Emergency() {
         <p class="muted">
           Neither is encrypted, so that anybody can open them. Keep them where only the right people look.
         </p>
-      </div>
-      {docs && <h2>{docs.length === 1 ? "1 document" : `${docs.length} documents`}</h2>}
-      <ul class="lines">
-        {docs?.map((d) => (
-          <li key={d.id}>
-            <Link href={`/documents/${d.id}`}>{d.title}</Link> <small class="muted">{fmtDate(d.created)}</small>
-          </li>
-        ))}
-        {docs && !docs.length && <li class="muted">No document has this tag yet.</li>}
-      </ul>
+      </section>
+      {docs && (
+        <section class="part">
+          <header>
+            <h2>{docs.length === 1 ? "1 document" : `${docs.length} documents`}</h2>
+          </header>
+          <ul class="lines card">
+            {docs.map((d) => (
+              <li key={d.id}>
+                <span>
+                  <Link href={`/documents/${d.id}`}>{d.title}</Link>
+                </span>
+                <span class="muted">{fmtDate(d.created)}</span>
+              </li>
+            ))}
+            {!docs.length && <li class="muted">No document has this tag yet.</li>}
+          </ul>
+        </section>
+      )}
     </>
   );
 }

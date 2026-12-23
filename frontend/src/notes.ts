@@ -1,6 +1,9 @@
 // Memos and letters: the server makes the PDF (src/compose.rs), and notes from other apps are read here.
 import { ApiError, api, apiFetch } from "./api";
+import { isoDay } from "./dates";
 import type { Look } from "./prefs";
+
+export { isoDay };
 
 export interface Memo {
   title: string;
@@ -33,8 +36,6 @@ export async function makePdf(kind: "memo" | "letter", what: Memo | Letter): Pro
 export const lost = (text: string) =>
   api<{ lost: string }>("/api/compose/lost/", { method: "POST", json: text }).then((r) => r.lost);
 
-const two = (n: number) => String(n).padStart(2, "0");
-export const isoDay = (d = new Date()) => `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
 export const longDate = (d = new Date()) =>
   d.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
 

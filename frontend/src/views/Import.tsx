@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, api, apiFetch, authed } from "../api";
 import { nextPart, PART } from "../parts";
 import { loadEntities } from "../session";
-import { attempt, copyText, errMsg, Link, toast } from "../ui";
+import { attempt, copyText, errMsg, Head, Link, toast } from "../ui";
 
 interface Summary {
   documents: number;
@@ -164,7 +164,7 @@ export default function Import() {
   const fresh = s ? s.documents - s.already_here : 0;
   return (
     <>
-      <h1>Import from paperless-ngx</h1>
+      <Head title="Import from paperless-ngx" />
       {sending.value ? (
         <section>
           <Bar label={`Sending ${j.name}: ${mb(j.received)} of ${mb(j.size)}`} done={j.received} total={j.size} />

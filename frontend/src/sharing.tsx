@@ -1,17 +1,30 @@
 // Who may see a document: public share links, and permissions for users and groups.
 import { useEffect, useState } from "preact/hooks";
 import { api, type Doc, type Group, type Page, type ShareLink, type User } from "./api";
+import { prefs } from "./prefs";
 import { can, me } from "./session";
 import { attempt, copyText, fmtDate, fmtDateTime, Link, Modal, toast } from "./ui";
 
 const linkUrl = (s: ShareLink) => `${location.origin}/share/${s.slug}`;
 const expired = (s: ShareLink) => !!s.expiration && new Date(s.expiration) < new Date();
 
+export const SHARE_DAYS: [string, string][] = [
+  ["1", "1 day"],
+  ["7", "7 days"],
+  ["30", "30 days"],
+  ["365", "1 year"],
+  ["", "No end"],
+];
+export const SHARE_FILES: ["archive" | "original", string][] = [
+  ["archive", "Searchable PDF"],
+  ["original", "Original"],
+];
+
 /** The share links of one document, or all of them with the document each belongs to. */
 export function ShareLinks({ document: doc, filter = "" }: { document?: number; filter?: string }) {
   const [links, setLinks] = useState<ShareLink[]>();
-  const [days, setDays] = useState("7");
-  const [version, setVersion] = useState("archive");
+  const [days, setDays] = useState(prefs().shareDays);
+  const [version, setVersion] = useState<string>(prefs().shareVersion);
   const [fresh, setFresh] = useState<ShareLink>();
   const load = () =>
     attempt(async () => {
@@ -47,18 +60,21 @@ export function ShareLinks({ document: doc, filter = "" }: { document?: number; 
             <label>
               Valid for
               <select value={days} onChange={(e) => setDays((e.target as HTMLSelectElement).value)}>
-                <option value="1">1 day</option>
-                <option value="7">7 days</option>
-                <option value="30">30 days</option>
-                <option value="365">1 year</option>
-                <option value="">No end</option>
+                {SHARE_DAYS.map(([k, l]) => (
+                  <option key={k} value={k}>
+                    {l}
+                  </option>
+                ))}
               </select>
             </label>
             <label>
               File
               <select value={version} onChange={(e) => setVersion((e.target as HTMLSelectElement).value)}>
-                <option value="archive">Searchable PDF</option>
-                <option value="original">Original</option>
+                {SHARE_FILES.map(([k, l]) => (
+                  <option key={k} value={k}>
+                    {l}
+                  </option>
+                ))}
               </select>
             </label>
             <button class="primary" onClick={create}>
@@ -81,7 +97,7 @@ export function ShareLinks({ document: doc, filter = "" }: { document?: number; 
       )}
       {rows && (rows.length > 0 || !doc) && (
         <div class="table">
-          <table>
+          <table class={doc ? "" : "stack"}>
             <thead>
               <tr>
                 {!doc && <th>Document</th>}
@@ -98,8 +114,10 @@ export function ShareLinks({ document: doc, filter = "" }: { document?: number; 
                       <Link href={`/documents/${s.document}`}>{s.document_title ?? `#${s.document}`}</Link>
                     </td>
                   )}
-                  <td class="nowrap">{fmtDate(s.created)}</td>
-                  <td class="nowrap">
+                  <td class="nowrap" data-label="Created">
+                    {fmtDate(s.created)}
+                  </td>
+                  <td class="nowrap" data-label="Valid until">
                     {s.expiration ? fmtDateTime(s.expiration) : "No end"}
                     {expired(s) && <span class="badge">expired</span>}
                   </td>

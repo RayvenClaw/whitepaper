@@ -1,9 +1,8 @@
 // The labels a new document gets, wherever it comes from.
 import type { Entity } from "./api";
-import { type About, sorted } from "./prefs";
+import { tagColors } from "./colors";
+import { type About, type Look, sorted } from "./prefs";
 import { correspondents, docTypes, tags } from "./session";
-
-const tagStyle = (t?: Entity) => ({ background: t?.color, color: t?.text_color });
 
 export function AboutFields({
   about,
@@ -51,12 +50,23 @@ export function AboutFields({
   );
 }
 
-export function TagField({ value, onChange }: { value: number[]; onChange: (t: number[]) => void }) {
+export function TagField({
+  value,
+  label = "Tags",
+  disabled,
+  onChange,
+}: {
+  value: number[];
+  label?: string;
+  disabled?: boolean;
+  onChange: (t: number[]) => void;
+}) {
   return (
     <label>
-      Tags
+      {label}
       <select
         value=""
+        disabled={disabled}
         onChange={(e) => {
           const id = Number(e.currentTarget.value);
           e.currentTarget.value = "";
@@ -81,7 +91,8 @@ export function TagField({ value, onChange }: { value: number[]; onChange: (t: n
                 type="button"
                 key={id}
                 class="tag"
-                style={tagStyle(t)}
+                disabled={disabled}
+                style={tagColors(t)}
                 aria-label={`Remove tag ${t?.name ?? id}`}
                 onClick={(e) => {
                   // inside a label a click would also open the list
@@ -89,12 +100,48 @@ export function TagField({ value, onChange }: { value: number[]; onChange: (t: n
                   onChange(value.filter((x) => x !== id));
                 }}
               >
-                {t?.name ?? `#${id}`} ×
+                {t?.name ?? `#${id}`} {!disabled && "×"}
               </button>
             );
           })}
         </span>
       )}
     </label>
+  );
+}
+
+/** How memos and letters look. */
+export function LookFields({ look, onChange }: { look: Look; onChange: (l: Look) => void }) {
+  return (
+    <div class="about">
+      <label>
+        Font
+        <select value={look.font} onChange={(e) => onChange({ ...look, font: e.currentTarget.value as Look["font"] })}>
+          <option value="sans">Sans</option>
+          <option value="serif">Serif</option>
+          <option value="mono">Monospace</option>
+        </select>
+      </label>
+      <label>
+        Size
+        <select value={look.size} onChange={(e) => onChange({ ...look, size: Number(e.currentTarget.value) })}>
+          {[9, 10, 11, 12, 13, 14, 16].map((n) => (
+            <option key={n} value={n}>
+              {n} pt
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        Paper
+        <select
+          value={look.us_letter ? "letter" : "a4"}
+          onChange={(e) => onChange({ ...look, us_letter: e.currentTarget.value === "letter" })}
+        >
+          <option value="a4">A4</option>
+          <option value="letter">US Letter</option>
+        </select>
+      </label>
+    </div>
   );
 }

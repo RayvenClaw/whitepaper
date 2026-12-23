@@ -196,12 +196,14 @@ async fn state_from_env() -> Result<AppState> {
         std::fs::create_dir_all(d)?;
     }
     let pool = db::connect(&cfg.db_path()).await?;
-    Ok(AppState {
+    let st = AppState {
         pool,
         cfg,
         wake: Arc::new(tokio::sync::Notify::new()),
         import: Default::default(),
-    })
+    };
+    api::misc::load_config(&st).await?;
+    Ok(st)
 }
 
 fn rewrite_slash(mut req: Request) -> Request {
@@ -505,24 +507,32 @@ async fn main() -> Result<()> {
 /// A misspelt or missing OCR language is a configuration error worth failing fast on; a missing
 /// Tesseract only disables text extraction (documents are still stored).
 fn check_ocr(cfg: &config::Config) -> Result<()> {
-    if cfg.ocr_mode == config::OcrMode::Off {
+    if cfg.ocr_mode() == config::OcrMode::Off {
         return Ok(());
     }
-    match ocr::installed_languages() {
-        Err(e) => tracing::warn!("OCR disabled: {e:#}"),
-        Ok(have) => {
-            for l in cfg.ocr_language.split('+') {
-                anyhow::ensure!(
-                    have.iter().any(|h| h == l),
-                    "PAPERLESS_OCR_LANGUAGE={:?}: language {l:?} is not installed; installed: {}",
-                    cfg.ocr_language,
-                    have.join(", ")
-                );
-            }
-            tracing::info!("OCR: Tesseract, languages {}", cfg.ocr_language);
+    let have = match ocr::installed_languages() {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("OCR disabled: {e:#}");
+            return Ok(());
         }
+    };
+    let wanted = cfg.ocr_language();
+    let Some(l) = wanted.split('+').find(|l| !have.iter().any(|h| h == l)) else {
+        tracing::info!("OCR: Tesseract, languages {wanted}");
+        return Ok(());
+    };
+    let have = have.join(", ");
+    // chosen in the web UI, and that is where it can be put right: so start
+    if cfg.environment()["language"] != wanted.as_str() {
+        tracing::warn!(
+            "OCR: the language {l:?} set in the web UI is not installed; installed: {have}"
+        );
+        return Ok(());
     }
-    Ok(())
+    anyhow::bail!(
+        "PAPERLESS_OCR_LANGUAGE={wanted:?}: language {l:?} is not installed; installed: {have}"
+    )
 }
 
 async fn shutdown_signal() {

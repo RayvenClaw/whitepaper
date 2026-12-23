@@ -1,30 +1,49 @@
 import { signal } from "@preact/signals";
-import { api, type CustomField, type Entity, type Page, type SavedView } from "./api";
+import { api, type CustomField, type Entity, type Page, qs, type SavedView } from "./api";
 
+type Settings = Record<string, unknown>;
 export interface Me {
   user: { id: number; username: string; is_superuser: boolean; is_staff: boolean; groups: number[] };
   permissions: string[];
-  settings: Record<string, unknown>;
+  settings: Settings;
 }
 export const me = signal<Me | null>(null);
 export const can = (perm: string) => !!me.value && (me.value.user.is_superuser || me.value.permissions.includes(perm));
 
-/** Change some of the account's UI settings; the rest is sent back as it was. */
-export async function saveSettings(patch: Record<string, unknown>) {
-  if (!me.value) return;
-  const settings = { ...me.value.settings, ...patch };
-  me.value = { ...me.value, settings };
-  await api("/api/ui_settings/", { method: "POST", json: { settings } });
+/** The archive's name, which an administrator may have changed. */
+export const appName = () => (me.value?.settings.app_title as string | null | undefined) || "whitepaper";
+
+let saving: Promise<unknown> = Promise.resolve();
+/**
+ * Change some of the account's UI settings. It shows at once. What the server has is read again before it is
+ * replaced, one change after the other, so that nothing set in another tab or by another app is lost.
+ */
+export function saveSettings(change: (s: Settings) => Settings): Promise<void> {
+  if (!me.value) return Promise.resolve();
+  me.value = { ...me.value, settings: change(me.value.settings) };
+  const run = saving.then(async () => {
+    const now = (await api<Me>("/api/ui_settings/")).settings;
+    try {
+      await api("/api/ui_settings/", { method: "POST", json: { settings: change(now) } });
+    } catch (e) {
+      // it was not kept, so it must not look as if it was
+      if (me.value) me.value = { ...me.value, settings: now };
+      throw e;
+    }
+  });
+  saving = run.catch(() => {});
+  return run;
 }
 
-/** Saved views shown on the dashboard (kept in the UI settings, like paperless-ngx does). */
+/** Saved views shown on the dashboard (kept in the UI settings, like paperless-ngx does), in their order. */
 export const dashboardViews = () =>
   (me.value?.settings.saved_views as { dashboard_views_visible_ids?: number[] } | undefined)
     ?.dashboard_views_visible_ids ?? [];
 export const setDashboardViews = (ids: number[]) =>
-  saveSettings({
-    saved_views: { ...(me.value?.settings.saved_views as object | undefined), dashboard_views_visible_ids: ids },
-  });
+  saveSettings((s) => ({
+    ...s,
+    saved_views: { ...(s.saved_views as object | undefined), dashboard_views_visible_ids: ids },
+  }));
 
 /** The list a document was opened from, for going through it with "Previous" and "Next". */
 export const queue = signal<{ ids: number[]; href: string } | null>(null);
@@ -37,26 +56,40 @@ export const storagePaths = signal<Entity[]>([]);
 export const customFields = signal<CustomField[]>([]);
 export const savedViews = signal<SavedView[]>([]);
 
+/** What waits for the user, shown in the menu: documents in the inbox and tasks that failed. */
+export const waiting = signal<{ inbox?: number; tasks?: number }>({});
+export async function countWaiting() {
+  const [inbox, failed] = await Promise.all([
+    can("view_document")
+      ? api<Page<unknown>>(`/api/documents/?${qs({ is_in_inbox: true, page_size: 1, fields: "id" })}`).catch(() => null)
+      : null,
+    can("view_paperlesstask")
+      ? api<{ needs_attention: number }>("/api/tasks/status_counts/?acknowledged=false").catch(() => null)
+      : null,
+  ]);
+  waiting.value = { inbox: inbox?.count, tasks: failed?.needs_attention };
+}
+
+/** All there are of something; nothing where the account may not see any. */
+const all = async <T>(kind: string, perm: string): Promise<T[]> =>
+  can(perm)
+    ? api<Page<T>>(`/api/${kind}/?page_size=100000`)
+        .then((r) => r.results)
+        .catch(() => [])
+    : [];
+
 export async function loadViews() {
-  savedViews.value = await api<Page<SavedView>>("/api/saved_views/?page_size=1000")
-    .then((r) => r.results)
-    .catch(() => []);
+  savedViews.value = await all("saved_views", "view_savedview");
 }
 
 export async function loadEntities() {
   void loadViews();
-  customFields.value = await api<Page<CustomField>>("/api/custom_fields/?page_size=1000")
-    .then((r) => r.results)
-    .catch(() => []);
-  const get = (p: string) =>
-    api<Page<Entity>>(`/api/${p}/?page_size=100000`)
-      .then((r) => r.results)
-      .catch(() => []);
+  customFields.value = await all("custom_fields", "view_customfield");
   [tags.value, correspondents.value, docTypes.value, storagePaths.value] = await Promise.all([
-    get("tags"),
-    get("correspondents"),
-    get("document_types"),
-    get("storage_paths"),
+    all<Entity>("tags", "view_tag"),
+    all<Entity>("correspondents", "view_correspondent"),
+    all<Entity>("document_types", "view_documenttype"),
+    all<Entity>("storage_paths", "view_storagepath"),
   ]);
 }
 

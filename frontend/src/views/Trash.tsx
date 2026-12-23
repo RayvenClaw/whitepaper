@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Doc, type Page } from "../api";
-import { can } from "../session";
-import { errMsg, fmtDate, toast } from "../ui";
+import { can, me } from "../session";
+import { errMsg, fmtDate, Head, toast } from "../ui";
 
 type Trashed = Doc & { deleted_at: string };
 
@@ -40,11 +40,10 @@ export default function Trash() {
     n.has(id) ? n.delete(id) : n.add(id);
     setSel(n);
   };
+  const days = me.value?.settings.trash_delay as number | undefined;
   return (
     <>
-      <h1>Trash</h1>
-      <p class="muted">Deleted documents are kept for a while and can be restored.</p>
-      <div class="row">
+      <Head title="Trash">
         <button disabled={!sel.size} onClick={() => act("restore")}>
           Restore selected
         </button>
@@ -53,7 +52,11 @@ export default function Trash() {
             {sel.size ? "Delete selected" : "Empty trash"}
           </button>
         )}
-      </div>
+      </Head>
+      <p class="muted">
+        Deleted documents can be restored for {days === 1 ? "one day" : days ? `${days} days` : "a while"}, then they
+        are gone for good.
+      </p>
       <div class="table">
         <table>
           <thead>

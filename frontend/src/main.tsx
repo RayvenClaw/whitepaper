@@ -1,11 +1,25 @@
 import { type JSX, render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { ApiError, api, authed, login, logout } from "./api";
+import { Icon, type IconName } from "./icons";
+import { activeKey, type Entry, groups, menuViews, SETTINGS, startHref } from "./menu";
+import { prefs } from "./prefs";
 import { match, mayLeave, navigate, path } from "./router";
 import { viewHref } from "./rules";
-import { can, loadEntities, type Me, me, queue, savedViews } from "./session";
-import { adoptServerTheme, setTheme, type Theme, theme } from "./theme";
-import { Async, errMsg, Link, Logo, Toasts, toast } from "./ui";
+import {
+  appName,
+  can,
+  countWaiting,
+  loadEntities,
+  loadViews,
+  type Me,
+  me,
+  queue,
+  savedViews,
+  waiting,
+} from "./session";
+import { adoptServerTheme, applyAppearance, setAppearance, setTheme, type Theme, theme } from "./theme";
+import { Async, attempt, errMsg, Link, Logo, Toasts, toast } from "./ui";
 import { upload, uploads } from "./uploads";
 import "./style.css";
 
@@ -67,21 +81,6 @@ function Login() {
   );
 }
 
-const nav: [string, string, string?][] = [
-  ["/dashboard", "Dashboard"],
-  ["/documents", "Documents", "view_document"],
-  ["/upload", "Upload", "add_document"],
-  ["/write", "Write", "add_document"],
-  ["/manage", "Manage"],
-  ["/emergency", "Emergency folder", "view_document"],
-  ["/trash", "Trash", "view_document"],
-  ["/tasks", "Tasks", "view_paperlesstask"],
-  ["/backup", "Backup", "@admin"],
-  ["/settings", "Settings"],
-  ["/admin", "Users & groups", "view_user"],
-  ["/status", "System", "@admin"],
-];
-
 const loaders = {
   dashboard: () => import("./views/Dashboard"),
   documents: () => import("./views/Documents"),
@@ -114,26 +113,97 @@ function View() {
   if (match("/upload/import", p) && me.value?.user.is_superuser) return show("import");
   if (match("/write", p)) return show("write");
   if (match("/emergency", p)) return show("emergency");
-  if (match("/manage", p)) return show("manage");
+  const part = (name: "manage" | "settings" | "backup") => match(`/${name}`, p) ?? match(`/${name}/:part`, p);
+  const manage = part("manage");
+  if (manage) return show("manage", manage);
+  const settings = part("settings");
+  if (settings) return show("settings", settings);
+  const backup = part("backup");
+  if (backup) return show("backup", backup);
   if (match("/trash", p)) return show("trash");
   if (match("/tasks", p)) return show("tasks");
-  if (match("/settings", p)) return show("settings");
   if (match("/admin", p)) return show("admin");
-  if (match("/backup", p)) return show("backup");
   if (match("/status", p)) return show("status");
   return show("dashboard");
 }
 
 const NEXT: Record<Theme, Theme> = { system: "light", light: "dark", dark: "system" };
-const ICON: Record<Theme, string> = { system: "◐", light: "☀", dark: "☾" };
+const THEME_ICON: Record<Theme, IconName> = { system: "system_theme", light: "light", dark: "dark" };
+
+/** One line of the menu. As icons only, its name shows on pointing at it and is read out all the same. */
+function MenuLink({
+  e,
+  active,
+  count,
+  bad,
+}: {
+  e: Omit<Entry, "perm">;
+  active: string;
+  count?: number;
+  bad?: boolean;
+}) {
+  return (
+    <Link href={e.href} current={active === e.key} title={prefs().appearance.menu === "icons" ? e.label : undefined}>
+      <Icon name={e.icon} />
+      <span class="name">{e.label}</span>
+      {!!count && (
+        <span class={`count${bad ? " bad" : ""}`}>
+          {count > 999 ? "999+" : count}
+          <span class="sr">{bad ? " failed" : " waiting"}</span>
+        </span>
+      )}
+    </Link>
+  );
+}
+
+function Menu({ active }: { active: string }) {
+  const p = prefs();
+  const views = menuViews();
+  const counts: Record<string, number | undefined> = p.menuCounts ? { ...waiting.value } : {};
+  return (
+    <>
+      <nav aria-label="Main">
+        {groups(p).map(({ title, entries }) => {
+          const shown = entries.filter((e) => !p.hiddenMenu.includes(e.key));
+          return (
+            shown.length > 0 && (
+              <div class="group" key={title}>
+                {title && <small>{title}</small>}
+                {shown.map((e) => (
+                  <MenuLink key={e.key} e={e} active={active} count={counts[e.key]} bad={e.key === "tasks"} />
+                ))}
+              </div>
+            )
+          );
+        })}
+      </nav>
+      {views.length > 0 && (
+        <nav aria-label="Saved views" class="views group">
+          <small>Saved views</small>
+          {views.map((v) => {
+            const key = `view:${v.id}`;
+            return <MenuLink key={key} e={{ key, href: viewHref(v), label: v.name, icon: "view" }} active={active} />;
+          })}
+        </nav>
+      )}
+    </>
+  );
+}
 
 function Shell() {
   useEffect(() => {
-    if (path.value === "/") navigate("/dashboard", true);
-  }, []);
-  const active = path.value.split("?")[0];
+    if (path.value !== "/") return;
+    // a saved view as the first page is known only once the views are
+    if (prefs().start.startsWith("view:"))
+      void loadViews().then(() => path.value === "/" && navigate(startHref(), true));
+    else navigate(startHref(), true);
+  }, [path.value]);
+  const active = activeKey(path.value);
   const [menu, setMenu] = useState(false);
-  useEffect(() => setMenu(false), [path.value]);
+  useEffect(() => {
+    setMenu(false);
+    if (prefs().menuCounts) void countWaiting();
+  }, [path.value]);
   const [drag, setDrag] = useState(false);
   // files dropped anywhere are uploaded; the upload page's own drop zone answers first (defaultPrevented)
   useEffect(() => {
@@ -163,56 +233,62 @@ function Shell() {
       removeEventListener("drop", drop);
     };
   }, []);
-  const page = nav.find(([href]) => active.startsWith(href))?.[1];
+  const page =
+    savedViews.value.find((v) => `view:${v.id}` === active)?.name ??
+    [...groups().flatMap((g) => g.entries), SETTINGS].find((e) => e.key === active)?.label;
+  const name = appName();
+  // a document's page puts its own title there once it is loaded
   useEffect(() => {
-    document.title = page ? `${page} · whitepaper` : "whitepaper";
-  }, [active]);
+    document.title = page ? `${page} · ${name}` : name;
+  }, [path.value, page, name]);
+  const icons = prefs().appearance.menu === "icons";
   return (
     <div class="shell">
       {drag && <div class="dropover">Drop to upload</div>}
       <aside class={menu ? "open" : ""}>
-        <Link href="/dashboard" class="brand">
-          <Logo />
-        </Link>
-        <button class="menubtn" aria-expanded={menu} onClick={() => setMenu(!menu)}>
-          ☰ Menu
-        </button>
-        <nav aria-label="Main">
-          {nav
-            .filter(([, , perm]) => !perm || (perm === "@admin" ? !!me.value?.user.is_superuser : can(perm)))
-            .map(([href, label]) => (
-              <Link key={href} href={href} current={active.startsWith(href)}>
-                {label}
-              </Link>
-            ))}
-        </nav>
-        {savedViews.value.length > 0 && (
-          <nav aria-label="Saved views" class="views">
-            <small>Saved views</small>
-            {savedViews.value.map((v) => (
-              <Link key={v.id} href={viewHref(v)} current={path.value === viewHref(v)}>
-                {v.name}
-              </Link>
-            ))}
+        <div class="top">
+          <Link href={startHref()} class="brand" title={icons ? name : undefined}>
+            <Logo />
+          </Link>
+          <button class="menubtn" aria-expanded={menu} onClick={() => setMenu(!menu)}>
+            <Icon name={menu ? "close" : "menu"} /> Menu
+          </button>
+        </div>
+        <Menu active={active} />
+        <div class="foot">
+          <nav aria-label="Settings">
+            <MenuLink e={SETTINGS} active={active} />
           </nav>
-        )}
-        <div class="who">
-          <span>{me.value?.user.username}</span>
-          <button
-            class="themebtn"
-            onClick={() => setTheme(NEXT[theme.value])}
-            title={`Theme: ${theme.value} (click to change)`}
-            aria-label={`Theme: ${theme.value}. Switch theme`}
-          >
-            {ICON[theme.value]}
-          </button>
-          <button
-            onClick={() => {
-              if (mayLeave()) void logout().then(() => (me.value = null));
-            }}
-          >
-            Sign out
-          </button>
+          <div class="who">
+            <span title={me.value?.user.username}>{me.value?.user.username}</span>
+            <button
+              class="foldbtn"
+              aria-pressed={icons}
+              title={icons ? "Show the menu with names" : "Show the menu as icons only"}
+              aria-label="Menu as icons only"
+              onClick={() => void attempt(() => setAppearance({ menu: icons ? "full" : "icons" }))}
+            >
+              <Icon name="sidebar" />
+            </button>
+            <button
+              class="themebtn"
+              onClick={() => setTheme(NEXT[theme.value])}
+              title={`Theme: ${theme.value} (click to change)`}
+              aria-label={`Theme: ${theme.value}. Switch theme`}
+            >
+              <Icon name={THEME_ICON[theme.value]} />
+            </button>
+            <button
+              class="outbtn"
+              title="Sign out"
+              onClick={() => {
+                if (mayLeave()) void logout().then(() => (me.value = null));
+              }}
+            >
+              <Icon name="out" />
+              <span class="name">Sign out</span>
+            </button>
+          </div>
         </div>
       </aside>
       <main>
@@ -240,11 +316,13 @@ function App() {
       });
   };
   useEffect(load, []);
+  useEffect(applyAppearance, [me.value]);
   useEffect(() => {
     if (authed.value && !me.value) load();
     if (authed.value === false) {
       me.value = null;
       queue.value = null;
+      waiting.value = {};
       uploads.value = [];
       document.title = "whitepaper";
     }

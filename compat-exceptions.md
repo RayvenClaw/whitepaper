@@ -15,6 +15,7 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | Owner and permissions | Only the owner (or a superuser) can change them, also with `PATCH`; someone with change permission gets 403 | Otherwise one shared document could be taken over |
 | Trash | `POST /api/trash/` needs `delete_document`; restoring needs change permission, emptying needs to be the owner | Deleting for good cannot be undone |
 | Secrets in `mail_accounts` and `config` | Answered as `**********`; sending that back keeps the stored value | Nobody needs to read them again |
+| `config` | Of the settings of paperless-ngx only `app_title`, `mode` and `language` do something; the others are stored. `filename_format`, `empty_trash_delay`, `consumer_recursive` and `consumer_subdirs_as_tags` are added (environment variables upstream). Values that cannot be used are refused (400). Superusers also get `environment` and `ocr_languages`, which are facts, not settings | What a setting promises has to happen; the settings page of the web UI uses it |
 | Resetting a user's password (administrator, `user passwd`) | Also revokes the user's API tokens | A stolen token would survive the reset |
 | `checksum` | SHA-256 (upstream: MD5) | Imports re-hash files; clients treat it as opaque |
 | `all` in document lists (API v10) | Omitted when more than 10 000 documents match; versions < 10 always include it | Upstream deprecated `all` in v10; building it for huge results dominated list latency |

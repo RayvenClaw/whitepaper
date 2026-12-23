@@ -17,7 +17,7 @@ const check = (name, ok, extra = "") => { if (!ok) failed++; console.log(`${ok ?
   await p.goto(base + "/");
   await p.fill("input[name=u]", user); await p.fill("input[name=p]", pass); await p.click("button.primary");
   await p.waitForSelector("h1:has-text('Dashboard')");
-  await p.goto(base + "/upload"); await p.click("text=Import everything at once");
+  await p.goto(base + "/upload"); await p.click("main a:has-text('Import from paperless-ngx')");
   await p.waitForSelector(".drop");
   await p.screenshot({ path: `${shots}/import-1.png` });
   const send = async () => { await p.setInputFiles("input[type=file]", zip); await p.waitForSelector("button:text-is('Import')", { timeout: 120000 }); return p.locator("main main, main").last().innerText(); };

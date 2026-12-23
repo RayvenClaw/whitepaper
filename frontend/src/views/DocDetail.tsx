@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api, blobUrl, type Doc, download, fileChanged, fileUrl, type Page } from "../api";
+import { TagField } from "../about";
+import { api, blobUrl, type Doc, download, type Entity, fileChanged, fileUrl, type Page } from "../api";
 import { CfInput } from "../cf";
+import { tagColors } from "../colors";
 import { CropProposals, CropTool, recutting } from "../crops";
 import { parsePages } from "../pages";
-import { prefs } from "../prefs";
+import { type Panel, prefs, sorted } from "../prefs";
 import { navigate, setGuard } from "../router";
 import {
+  appName,
   can,
   correspondents,
   customFields,
@@ -18,7 +21,7 @@ import {
   tags,
 } from "../session";
 import { Permissions, ShareLinks } from "../sharing";
-import { attempt, errMsg, fmtDate, Link, Modal, Thumb, toast } from "../ui";
+import { attempt, errMsg, fmtDate, Link, Modal, Seg, Thumb, toast } from "../ui";
 
 const toForm = (d: Doc): Partial<Doc> => ({
   title: d.title,
@@ -78,7 +81,7 @@ export default function DocDetail({ id }: { id: number }) {
   const adopt = (d: Doc, keepForm = false) => {
     setDoc(d);
     modified.current = d.modified;
-    document.title = `${d.title} · whitepaper`;
+    document.title = `${d.title} · ${appName()}`;
     if (keepForm) return;
     const f = toForm(d);
     setForm(f);
@@ -99,8 +102,9 @@ export default function DocDetail({ id }: { id: number }) {
       removeEventListener("beforeunload", unload);
     };
   }, []);
+  const wantsPreview = prefs().previewSide !== "off";
   useEffect(() => {
-    if (!doc) return;
+    if (!doc || !wantsPreview) return;
     let on = true;
     setNoPreview(false);
     blobUrl(fileUrl(id, "preview"))
@@ -109,7 +113,7 @@ export default function DocDetail({ id }: { id: number }) {
     return () => {
       on = false;
     };
-  }, [doc?.id, rev]);
+  }, [doc?.id, rev, wantsPreview]);
   // cut on the upload page a moment ago: the file shown now is replaced when that is done
   const cutting = !!recutting.value[id];
   const wasCutting = useRef(false);
@@ -170,13 +174,15 @@ export default function DocDetail({ id }: { id: number }) {
     if (following) navigate(`/documents/${following}`);
     else navigate(queue.value && at >= 0 ? queue.value.href : "/documents");
   };
+  const { previewSide, tagPicker, afterSave, openPanels, askTrash } = prefs();
+  const open = (panel: Panel) => openPanels.includes(panel);
   const inInbox = !!form.tags?.some((t) => inboxTags.includes(t));
   const done = async () => {
     const ok = await save({ tags: form.tags?.filter((t) => !inboxTags.includes(t)) });
     if (ok && at >= 0) onward();
   };
   const del = async () => {
-    if (!confirm("Move this document to the trash?")) return;
+    if (askTrash && !confirm("Move this document to the trash?")) return;
     try {
       await api(`/api/documents/${id}/`, { method: "DELETE" });
       dirty.current = false;
@@ -242,7 +248,7 @@ export default function DocDetail({ id }: { id: number }) {
   const sel = (
     label: string,
     value: number | null | undefined,
-    list: { id: number; name: string }[],
+    list: Entity[],
     on: (v: number | null) => void,
     add?: () => void,
   ) => (
@@ -251,8 +257,10 @@ export default function DocDetail({ id }: { id: number }) {
       <span class="row">
         <select value={value ?? ""} disabled={!edit} onChange={(e) => on(num((e.target as HTMLSelectElement).value))}>
           <option value="">—</option>
-          {list.map((l) => (
-            <option value={l.id}>{l.name}</option>
+          {sorted(list).map((l) => (
+            <option key={l.id} value={l.id}>
+              {l.name}
+            </option>
           ))}
         </select>
         {add && edit && (
@@ -272,27 +280,59 @@ export default function DocDetail({ id }: { id: number }) {
   return (
     <>
       <QueueNav id={id} />
-      <div class="seg phone-only" role="group" aria-label="Show">
-        {(["details", "preview"] as const).map((t) => (
-          <button key={t} aria-pressed={phoneTab === t} onClick={() => setPhoneTab(t)}>
-            {t === "details" ? "Details" : "Preview"}
-          </button>
-        ))}
-      </div>
-      <div class={`detail show-${phoneTab}`}>
-        <section class="preview">
-          {src && !noPreview ? (
-            isImage ? (
-              <img src={src} alt={doc.title} />
+      {wantsPreview && (
+        <div class="phone-only">
+          <Seg
+            label="Show"
+            value={phoneTab}
+            options={[
+              ["details", "Details"],
+              ["preview", "Preview"],
+            ]}
+            onChange={setPhoneTab}
+          />
+        </div>
+      )}
+      <div class={`detail preview-${previewSide} show-${wantsPreview ? phoneTab : "details"}`}>
+        {wantsPreview && (
+          <section class="preview">
+            {src && !noPreview ? (
+              isImage ? (
+                <img src={src} alt={doc.title} />
+              ) : (
+                <iframe src={src} title={doc.title} />
+              )
             ) : (
-              <iframe src={src} title={doc.title} />
-            )
-          ) : (
-            <p class="muted">{noPreview ? "No preview available." : "Loading preview…"}</p>
-          )}
-        </section>
+              <p class="muted">{noPreview ? "No preview available." : "Loading preview…"}</p>
+            )}
+          </section>
+        )}
         <section class="meta">
           <h1>{doc.title}</h1>
+          <div class="actions">
+            <a class="button" href={fileUrl(id, "preview")} target="_blank" rel="noopener">
+              Open
+            </a>
+            <button
+              onClick={() =>
+                attempt(() =>
+                  download(
+                    `/api/documents/${id}/download/`,
+                    doc.archived_file_name ? `${original.replace(/\.[^.]+$/, "")}.pdf` : original,
+                  ),
+                )
+              }
+            >
+              Download
+            </button>
+            <button onClick={() => attempt(() => download(`/api/documents/${id}/download/?original=true`, original))}>
+              Download original
+            </button>
+            {(can("add_sharelink") || can("view_sharelink")) && (
+              <button onClick={() => setDialog("share")}>Share link</button>
+            )}
+            {edit && mine && <button onClick={() => setDialog("permissions")}>Permissions</button>}
+          </div>
           {edit && !processing && <CropProposals id={id} onChanged={follow} />}
           {edit && (
             <Suggestions
@@ -305,7 +345,7 @@ export default function DocDetail({ id }: { id: number }) {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              void save();
+              void save().then((ok) => ok && afterSave === "next" && at >= 0 && onward());
             }}
           >
             <label>
@@ -317,36 +357,38 @@ export default function DocDetail({ id }: { id: number }) {
                 onInput={(e) => set("title", (e.target as HTMLInputElement).value)}
               />
             </label>
-            <label>
-              Created
-              <input
-                type="date"
-                value={form.created ?? ""}
-                disabled={!edit}
-                onInput={(e) => set("created", (e.target as HTMLInputElement).value)}
-              />
-            </label>
-            <label>
-              Archive serial number
-              <span class="row">
+            <div class="two">
+              <label>
+                Created
                 <input
-                  type="number"
-                  value={form.archive_serial_number ?? ""}
+                  type="date"
+                  value={form.created ?? ""}
                   disabled={!edit}
-                  onInput={(e) => set("archive_serial_number", num((e.target as HTMLInputElement).value))}
+                  onInput={(e) => set("created", (e.target as HTMLInputElement).value)}
                 />
-                {edit && form.archive_serial_number == null && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      attempt(async () => set("archive_serial_number", await api<number>("/api/documents/next_asn/")))
-                    }
-                  >
-                    Next free
-                  </button>
-                )}
-              </span>
-            </label>
+              </label>
+              <label>
+                Archive serial number
+                <span class="row">
+                  <input
+                    type="number"
+                    value={form.archive_serial_number ?? ""}
+                    disabled={!edit}
+                    onInput={(e) => set("archive_serial_number", num((e.target as HTMLInputElement).value))}
+                  />
+                  {edit && form.archive_serial_number == null && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        attempt(async () => set("archive_serial_number", await api<number>("/api/documents/next_asn/")))
+                      }
+                    >
+                      Next free
+                    </button>
+                  )}
+                </span>
+              </label>
+            </div>
             {sel(
               "Correspondent",
               form.correspondent,
@@ -371,26 +413,35 @@ export default function DocDetail({ id }: { id: number }) {
                   </button>
                 )}
               </legend>
-              <div class="chips">
-                {tags.value.map((t) => {
-                  const on = form.tags?.includes(t.id);
-                  return (
-                    <button
-                      type="button"
-                      key={t.id}
-                      class={`chip${on ? " on" : ""}`}
-                      aria-pressed={!!on}
-                      disabled={!edit}
-                      style={{ "--chip-bg": t.color, "--chip-fg": t.text_color }}
-                      onClick={() =>
-                        set("tags", on ? form.tags!.filter((x) => x !== t.id) : [...(form.tags ?? []), t.id])
-                      }
-                    >
-                      {t.name}
-                    </button>
-                  );
-                })}
-              </div>
+              {tagPicker === "list" ? (
+                <TagField
+                  label="Tags of this document"
+                  value={form.tags ?? []}
+                  disabled={!edit}
+                  onChange={(t) => set("tags", t)}
+                />
+              ) : (
+                <div class="chips">
+                  {sorted(tags.value).map((t) => {
+                    const on = form.tags?.includes(t.id);
+                    return (
+                      <button
+                        type="button"
+                        key={t.id}
+                        class={`chip${on ? " on" : ""}`}
+                        aria-pressed={!!on}
+                        disabled={!edit}
+                        style={on ? tagColors(t) : undefined}
+                        onClick={() =>
+                          set("tags", on ? form.tags!.filter((x) => x !== t.id) : [...(form.tags ?? []), t.id])
+                        }
+                      >
+                        {t.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </fieldset>
             {(cfs.length > 0 || (edit && customFields.value.length > 0)) && (
               <fieldset>
@@ -443,14 +494,16 @@ export default function DocDetail({ id }: { id: number }) {
                     {customFields.value
                       .filter((f) => !cfs.some((c) => c.field === f.id))
                       .map((f) => (
-                        <option value={f.id}>{f.name}</option>
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
                       ))}
                   </select>
                 )}
               </fieldset>
             )}
             {edit && (
-              <div class="row">
+              <div class="row savebar">
                 <button class="primary" disabled={busy}>
                   Save
                 </button>
@@ -465,37 +518,13 @@ export default function DocDetail({ id }: { id: number }) {
                   </button>
                 )}
                 {can("delete_document") && (
-                  <button type="button" class="danger" disabled={busy} onClick={del}>
+                  <button type="button" class="danger end" disabled={busy} onClick={del}>
                     Delete
                   </button>
                 )}
               </div>
             )}
           </form>
-          <div class="row">
-            <button
-              onClick={() =>
-                attempt(() =>
-                  download(
-                    `/api/documents/${id}/download/`,
-                    doc.archived_file_name ? `${original.replace(/\.[^.]+$/, "")}.pdf` : original,
-                  ),
-                )
-              }
-            >
-              Download
-            </button>
-            <button onClick={() => attempt(() => download(`/api/documents/${id}/download/?original=true`, original))}>
-              Download original
-            </button>
-            <a class="button" href={fileUrl(id, "preview")} target="_blank" rel="noopener">
-              Open
-            </a>
-            {(can("add_sharelink") || can("view_sharelink")) && (
-              <button onClick={() => setDialog("share")}>Share link</button>
-            )}
-            {edit && mine && <button onClick={() => setDialog("permissions")}>Permissions</button>}
-          </div>
           <dl>
             <dt>Added</dt>
             <dd>{fmtDate(doc.added)}</dd>
@@ -506,7 +535,7 @@ export default function DocDetail({ id }: { id: number }) {
               {doc.original_file_name} ({doc.mime_type})
             </dd>
           </dl>
-          <details>
+          <details open={open("notes")}>
             <summary>Notes ({doc.notes.length})</summary>
             {doc.notes.map((n) => (
               <div class="note" key={n.id}>
@@ -534,9 +563,9 @@ export default function DocDetail({ id }: { id: number }) {
               </div>
             )}
           </details>
-          {edit && <FileTools doc={doc} processing={processing} onChanged={follow} />}
-          <Similar id={id} />
-          <details>
+          {edit && <FileTools doc={doc} open={open("tools")} processing={processing} onChanged={follow} />}
+          <Similar id={id} open={open("similar")} />
+          <details open={open("content")}>
             <summary>Content</summary>
             <pre class="content">{doc.content || "(no text extracted)"}</pre>
           </details>
@@ -632,7 +661,7 @@ function Suggestions({
   );
 }
 
-function Similar({ id }: { id: number }) {
+function Similar({ id, open }: { id: number; open: boolean }) {
   const [docs, setDocs] = useState<Doc[]>();
   const load = () =>
     attempt(async () =>
@@ -641,7 +670,7 @@ function Similar({ id }: { id: number }) {
       ),
     );
   return (
-    <details onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && !docs && load()}>
+    <details open={open} onToggle={(e) => (e.currentTarget as HTMLDetailsElement).open && !docs && load()}>
       <summary>Similar documents</summary>
       {docs ? (
         <ul class="cards">
@@ -666,7 +695,17 @@ function Similar({ id }: { id: number }) {
 }
 
 /** Operations on the file itself. Turning and removing pages change the stored file, so each asks first. */
-function FileTools({ doc, processing, onChanged }: { doc: Doc; processing: boolean; onChanged: () => void }) {
+function FileTools({
+  doc,
+  open,
+  processing,
+  onChanged,
+}: {
+  doc: Doc;
+  open: boolean;
+  processing: boolean;
+  onChanged: () => void;
+}) {
   const [remove, setRemove] = useState("");
   const [parts, setParts] = useState("");
   const [trash, setTrash] = useState(false);
@@ -719,11 +758,11 @@ function FileTools({ doc, processing, onChanged }: { doc: Doc; processing: boole
     if (await run(q, "/api/documents/reprocess/", { documents }, "Reading the text again")) onChanged();
   };
   return (
-    <details>
+    <details open={open}>
       <summary>File tools {processing && <span class="badge">processing</span>}</summary>
-      {pdf && (
-        <>
-          <div class="row">
+      <div class="row">
+        {pdf && (
+          <>
             <button disabled={off} onClick={() => rotate(270)}>
               Turn left
             </button>
@@ -733,57 +772,55 @@ function FileTools({ doc, processing, onChanged }: { doc: Doc; processing: boole
             <button disabled={off} onClick={() => rotate(180)}>
               Turn 180°
             </button>
+          </>
+        )}
+        <button disabled={off} onClick={again}>
+          Read text again
+        </button>
+      </div>
+      {pdf && pages !== 1 && (
+        <>
+          <div class="row">
+            <label>
+              Delete pages
+              <input
+                value={remove}
+                placeholder="2, 5-7"
+                onInput={(e) => setRemove((e.target as HTMLInputElement).value)}
+              />
+            </label>
+            <button class="danger" disabled={off || !remove.trim()} onClick={removePages}>
+              Delete pages
+            </button>
           </div>
-          {pages !== 1 && (
-            <>
-              <div class="row">
-                <label>
-                  Delete pages
-                  <input
-                    value={remove}
-                    placeholder="2, 5-7"
-                    onInput={(e) => setRemove((e.target as HTMLInputElement).value)}
-                  />
-                </label>
-                <button class="danger" disabled={off || !remove.trim()} onClick={removePages}>
-                  Delete pages
-                </button>
-              </div>
-              <div class="row">
-                <label>
-                  Split into documents
-                  <input
-                    value={parts}
-                    placeholder="1-2, 3"
-                    onInput={(e) => setParts((e.target as HTMLInputElement).value)}
-                  />
-                </label>
-                <button disabled={off || !parts.trim()} onClick={split}>
-                  Split
-                </button>
-              </div>
-              {can("delete_document") && (
-                <label class="inline">
-                  <input
-                    type="checkbox"
-                    checked={trash}
-                    onChange={(e) => setTrash((e.target as HTMLInputElement).checked)}
-                  />
-                  Move this document to the trash after splitting
-                </label>
-              )}
-            </>
+          <div class="row">
+            <label>
+              Split into documents
+              <input
+                value={parts}
+                placeholder="1-2, 3"
+                onInput={(e) => setParts((e.target as HTMLInputElement).value)}
+              />
+            </label>
+            <button disabled={off || !parts.trim()} onClick={split}>
+              Split
+            </button>
+          </div>
+          {can("delete_document") && (
+            <label class="inline">
+              <input
+                type="checkbox"
+                checked={trash}
+                onChange={(e) => setTrash((e.target as HTMLInputElement).checked)}
+              />
+              Move this document to the trash after splitting
+            </label>
           )}
         </>
       )}
       {(pdf || doc.mime_type.startsWith("image/")) && (
         <CropTool id={doc.id} pages={pages ?? 1} off={off} onChanged={onChanged} />
       )}
-      <div class="row">
-        <button disabled={off} onClick={again}>
-          Read text again
-        </button>
-      </div>
     </details>
   );
 }

@@ -105,8 +105,8 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
 
   // ---- bulk edit, trash, restore
   await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
-  await p.check("thead input[type=checkbox]"); await p.waitForSelector(".bulk");
-  await p.click(".bulk button:has-text('Delete')"); await p.waitForSelector("td:has-text('No documents match')");
+  await p.check(".listhead input[type=checkbox]"); await p.waitForSelector(".bulk");
+  await p.click(".bulk button:has-text('Delete')"); await p.waitForSelector("main :text('No documents match')");
   await p.goto(base + "/trash"); await p.waitForSelector("table tbody tr");
   check("bulk delete moves documents to the trash", (await p.locator("table tbody tr").count()) === 3);
   await p.locator("tbody input[type=checkbox]").first().check(); await p.click("button:has-text('Restore selected')"); await p.waitForSelector(".toast:has-text('Restored')");
@@ -122,7 +122,7 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   check("saved view deleted, gone from the sidebar", (await p.locator("aside .views").count()) === 0);
 
   // ---- scan: two photographed pages, one turned, one cropped, saved as one PDF
-  await p.goto(base + "/upload"); await p.click("a:has-text('Photograph its pages')"); await p.waitForSelector("h1:has-text('Scan pages')");
+  await p.goto(base + "/upload"); await p.click("main a:has-text('Scan with the camera')"); await p.waitForSelector("h1:has-text('Scan pages')");
   await p.setInputFiles("input[type=file][multiple]", [`${fx}/rechnung_stadtwerke.png`, `${fx}/rechnung_gedreht.png`]);
   await p.waitForFunction(() => document.querySelectorAll(".scans img").length === 2);
   await p.locator(".scans li").nth(1).locator("button[aria-label='Turn right']").click();
@@ -196,14 +196,45 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   check("theme survives reload without flash", (await p.evaluate(() => document.documentElement.dataset.theme)) === "dark");
   await p.screenshot({ path: `${shots}/dark.png` });
 
+  // ---- settings: look, menu, list, server
+  const prefs = async () => (await (await ctx.request.get(`${base}/api/ui_settings/`)).json()).settings;
+  const kept = async (what, f) => { for (let i = 0; i < 30; i++) { if (f(await prefs())) return true; await p.waitForTimeout(100); } console.log(`      not kept: ${what}`); return false; };
+  const root = (k) => p.evaluate((k) => document.documentElement.getAttribute(`data-${k}`), k);
+  await p.goto(base + "/settings"); await p.click("[role=group][aria-label='Accent colour'] button[aria-label=Blue]"); await p.click("button:text-is('Large')"); await p.click("button:text-is('Compact')");
+  await p.getByLabel("Dates").selectOption("iso");
+  check("changes of the look show at once and are kept with the account", (await root("accent")) === "blue" && (await kept("look", (s) => s.whitepaper.appearance.density === "compact" && s.whitepaper.dateFormat === "iso")));
+  // before any script of the page has run
+  await p.route("**/assets/*.js", (r) => r.abort()); await p.goto(base + "/settings").catch(() => {});
+  check("the look is there before the page is", (await root("accent")) === "blue" && (await root("size")) === "large" && (await root("theme")) === "dark");
+  await p.unroute("**/assets/*.js"); await p.goto(base + "/settings/menu"); await p.uncheck("ul[aria-label=Add] label:has-text('Write') input"); await p.click("button[aria-label='Move Inbox up']");
+  check("a menu entry is hidden, another one moved, and the focus moves along", (await p.locator("aside a:has-text('Write')").count()) === 0 && (await p.locator("aside nav a").nth(1).innerText()).startsWith("Inbox") && (await p.evaluate(() => document.activeElement.getAttribute("aria-label"))) === "Move Inbox up");
+  await p.getByLabel("First page").selectOption("documents"); await kept("start", (s) => s.whitepaper.start === "documents"); await p.goto(base + "/");
+  check("the chosen first page opens", await p.waitForSelector("h1:has-text('Documents')", { timeout: 5000 }).then(() => true, () => false));
+  await p.goto(base + "/settings/list"); await p.check("label:text-is('Pages') input"); await p.uncheck("label:text-is('Preview') input"); await kept("columns", (s) => s.whitepaper.columns?.includes("pages") && !s.whitepaper.columns.includes("preview"));
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a"); const heads = (await p.locator("table.docs th").allInnerTexts()).map((x) => x.trim());
+  check("the list has the chosen columns, and dates as chosen", heads.includes("Pages") && !(await p.locator("table.docs .thumb").count()) && /\d{4}-\d\d-\d\d/.test(await p.locator("table.docs td.c-created").first().innerText()), heads.join());
+  await p.click("table.docs th button:has-text('Title')"); await p.waitForFunction(() => /ordering=title/.test(location.search)); await p.waitForSelector("th[aria-sort=ascending]"); await p.waitForTimeout(500);
+  const titles = await p.locator("table.docs td.c-title a").allInnerTexts();
+  check("a click on a heading sorts by it", titles.length > 1 && titles.join() === [...titles].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())).join(), titles.join());
+  await p.click("button[aria-label=Cards]"); await p.waitForSelector(".tiles li"); await p.screenshot({ path: `${shots}/cards.png` });
+  check("the same documents as cards", (await p.locator(".tiles li").count()) === titles.length); await p.click("button[aria-label=Table]");
+  await p.goto(base + "/settings/server"); await p.getByLabel("Name of this archive").fill("Familienarchiv"); await p.keyboard.press("Tab"); await p.waitForSelector("aside .brand:has-text('Familienarchiv')");
+  await p.getByLabel("Delete for good after").fill("5"); await p.keyboard.press("Tab"); await kept("trash", (s) => s.trash_delay === 5); await p.goto(base + "/trash");
+  check("settings of the server take effect at once", await p.waitForSelector("text=can be restored for 5 days", { timeout: 5000 }).then(() => true, () => false));
+  await p.goto(base + "/settings/server"); await p.getByLabel("Template").fill("{{ created_year }}/{{ title }}"); const sample = await p.waitForSelector("text=The newest document would be", { timeout: 5000 }).then((e) => e.innerText(), () => "");
+  check("a file name template shows what comes out of it", /\d{4}\/\S/.test(sample), sample);
+  for (const [page, card] of [["appearance", "Colours"], ["appearance", "Layout"], ["appearance", "Date and time"], ["menu", "Entries"], ["menu", "Start page"], ["list", "Columns"]]) { await p.goto(`${base}/settings/${page}`); await p.click(`button[aria-label^='Put “${card}”']`); await p.waitForTimeout(250); }
+  await p.goto(base + "/settings/server"); await p.click("button:has-text(\"Back to the server's own\")"); await p.getByLabel("Name of this archive").fill(""); await p.keyboard.press("Tab"); await p.waitForSelector("aside .brand:has-text('whitepaper')");
+  check("Reset puts everything back", (await root("accent")) === null && (await p.locator("aside a:has-text('Write')").count()) === 1 && (await kept("reset", (s) => s.trash_delay === 30 && !s.whitepaper.columns && !s.whitepaper.start)));
+
   // ---- writing: memo, letter, notes; default labels; deadlines; emergency folder
   const send = (m, u, j) => p.evaluate(async ([m, u, j]) => { const r = await fetch(u, { method: m, headers: { "X-Requested-With": "whitepaper", "Content-Type": "application/json", Accept: "application/json; version=10" }, body: j && JSON.stringify(j) }); return r.json().catch(() => null); }, [m, u, j]);
   const filed = (n) => p.waitForFunction((n) => document.querySelectorAll(".uploads .st.success").length >= n, n, { timeout: 120000 });
   const folder = await send("POST", "/api/tags/", { name: "Notfall" });
   const due = await send("POST", "/api/custom_fields/", { name: "Fällig", data_type: "date" });
-  await p.goto(base + "/settings"); await p.click("button[role=tab]:has-text('Documents')"); await p.waitForSelector("text=New documents get");
+  await p.goto(base + "/settings/new"); await p.waitForSelector("text=New documents get");
   await p.locator(".about select").last().selectOption({ label: "Notfall" }); await p.waitForSelector(".picked .tag");
-  await p.getByLabel("Custom field that says").selectOption({ label: "Fällig" }); await p.waitForTimeout(500);
+  await p.click(".settings nav a:has-text('Inbox and deadlines')"); await p.getByLabel("Custom field that says").selectOption({ label: "Fällig" }); await p.waitForTimeout(500);
   await p.goto(base + "/write"); await p.selectOption("[aria-label=Template]", "Checklist");
   await p.getByLabel("Title").fill("Einkaufszettel"); await p.locator("textarea").fill("## Größeres\n- [ ] Milch 😀\n- [x] Brot");
   await p.waitForSelector("text=cannot be printed"); await p.reload();
@@ -229,7 +260,7 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   }
 
   // ---- security: password change, 2FA, sessions
-  await p.goto(base + "/settings"); await p.click("button[role=tab]:has-text('Security')");
+  await p.goto(base + "/settings/security"); await p.waitForSelector("text=Active sessions");
   const newPass = pass + "-changed";
   await p.fill("input[autocomplete=current-password]", "wrong"); await p.locator("input[autocomplete=new-password]").nth(0).fill(newPass); await p.locator("input[autocomplete=new-password]").nth(1).fill(newPass);
   await p.click("button:has-text('Change password')"); await p.waitForSelector(".toast.err");

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { api } from "../api";
-import { can } from "../session";
-import { errMsg, fmtBytes, fmtDateTime, Link } from "../ui";
+import { can, me } from "../session";
+import { errMsg, fmtBytes, fmtDateTime, Head, Link } from "../ui";
 
 interface Status {
   pngx_version: string;
@@ -35,17 +35,21 @@ export default function System() {
   const low = used !== null && used > 0.9;
   return (
     <>
-      <h1>System</h1>
-      <div class="row">
+      <Head title="System">
+        {me.value?.user.is_superuser && (
+          <Link href="/settings/server" class="button">
+            Server settings
+          </Link>
+        )}
         <button onClick={load}>Refresh</button>
-      </div>
+      </Head>
       {failed && (
         <p class="err" role="alert">
           {failed}
         </p>
       )}
       {s && (
-        <dl class="status">
+        <dl class="status card">
           <dt>Version</dt>
           <dd>
             {s.whitepaper_version} <span class="muted">(speaks the API of paperless-ngx {s.pngx_version})</span>

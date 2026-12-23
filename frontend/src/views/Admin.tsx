@@ -1,7 +1,7 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Group, type Page, type User } from "../api";
 import { can, me } from "../session";
-import { attempt, errMsg, Modal, toast } from "../ui";
+import { attempt, errMsg, Head, Modal, toast } from "../ui";
 
 // permission presets for new users (the SPA itself needs view/add_uisettings to work)
 const MODELS = ["document", "tag", "correspondent", "documenttype", "storagepath", "savedview", "sharelink", "note"];
@@ -170,105 +170,110 @@ export default function Admin() {
     });
   return (
     <>
-      <h1>Users &amp; groups</h1>
-      <div class="row">
-        {can("add_user") && (
-          <button
-            class="primary"
-            onClick={() =>
-              setEdit({
-                username: "",
-                password: "",
-                is_active: true,
-                groups: [],
-                preset: grantable[0],
-                user_permissions: PRESETS[grantable[0]].perms,
-              })
-            }
-          >
-            New user
-          </button>
-        )}
-        {can("add_group") && <button onClick={() => setGroup({ name: "", permissions: [] })}>New group</button>}
-      </div>
-      <div class="table">
-        <table>
-          <thead>
-            <tr>
-              <th>User</th>
-              <th>Name</th>
-              <th>Role</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {users.map((u) => (
-              <tr key={u.id}>
-                <td>{u.username}</td>
-                <td>
-                  {u.first_name} {u.last_name}
-                </td>
-                <td>
-                  {u.is_superuser ? "Superuser" : u.is_staff ? "Staff" : "User"}
-                  {!u.is_active && <span class="badge">disabled</span>}
-                  {u.is_mfa_enabled && <span class="badge ok">2FA</span>}
-                </td>
-                <td class="right">
-                  {mayTouch(u) && can("change_user") && (
-                    <button onClick={() => setEdit({ ...u, password: "" })}>Edit</button>
-                  )}{" "}
-                  {u.is_mfa_enabled && root && <button onClick={() => resetMfa(u)}>Reset 2FA</button>}{" "}
-                  {mayTouch(u) && can("delete_user") && (
-                    <button class="danger" onClick={() => del(u)}>
-                      Delete
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      <h2>Groups</h2>
-      <div class="table">
-        <table>
-          <thead>
-            <tr>
-              <th>Group</th>
-              <th>Members</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {groups.map((g) => (
-              <tr key={g.id}>
-                <td>{g.name}</td>
-                <td>
-                  {users
-                    .filter((u) => u.groups.includes(g.id))
-                    .map((u) => u.username)
-                    .join(", ") || <span class="muted">none</span>}
-                </td>
-                <td class="right">
-                  {can("change_group") && <button onClick={() => setGroup(g)}>Edit</button>}{" "}
-                  {can("delete_group") && (
-                    <button class="danger" onClick={() => delGroup(g)}>
-                      Delete
-                    </button>
-                  )}
-                </td>
-              </tr>
-            ))}
-            {!groups.length && (
+      <Head title="Users &amp; groups" />
+      <section class="part">
+        <header>
+          <h2>Users</h2>
+          {can("add_user") && (
+            <button
+              class="primary"
+              onClick={() =>
+                setEdit({
+                  username: "",
+                  password: "",
+                  is_active: true,
+                  groups: [],
+                  preset: grantable[0],
+                  user_permissions: PRESETS[grantable[0]].perms,
+                })
+              }
+            >
+              New user
+            </button>
+          )}
+        </header>
+        <div class="table">
+          <table class="stack">
+            <thead>
               <tr>
-                <td colspan={3} class="muted">
-                  No groups.
-                </td>
+                <th>User</th>
+                <th>Name</th>
+                <th>Role</th>
+                <th></th>
               </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {users.map((u) => (
+                <tr key={u.id}>
+                  <td>{u.username}</td>
+                  <td data-label="Name">{[u.first_name, u.last_name].filter(Boolean).join(" ")}</td>
+                  <td data-label="Role">
+                    {u.is_superuser ? "Superuser" : u.is_staff ? "Staff" : "User"}
+                    {!u.is_active && <span class="badge">disabled</span>}
+                    {u.is_mfa_enabled && <span class="badge ok">2FA</span>}
+                  </td>
+                  <td class="right">
+                    {mayTouch(u) && can("change_user") && (
+                      <button onClick={() => setEdit({ ...u, password: "" })}>Edit</button>
+                    )}{" "}
+                    {u.is_mfa_enabled && root && <button onClick={() => resetMfa(u)}>Reset 2FA</button>}{" "}
+                    {mayTouch(u) && can("delete_user") && (
+                      <button class="danger" onClick={() => del(u)}>
+                        Delete
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <section class="part">
+        <header>
+          <h2>Groups</h2>
+          {can("add_group") && <button onClick={() => setGroup({ name: "", permissions: [] })}>New group</button>}
+        </header>
+        <div class="table">
+          <table class="stack">
+            <thead>
+              <tr>
+                <th>Group</th>
+                <th>Members</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              {groups.map((g) => (
+                <tr key={g.id}>
+                  <td>{g.name}</td>
+                  <td data-label="Members">
+                    {users
+                      .filter((u) => u.groups.includes(g.id))
+                      .map((u) => u.username)
+                      .join(", ") || <span class="muted">none</span>}
+                  </td>
+                  <td class="right">
+                    {can("change_group") && <button onClick={() => setGroup(g)}>Edit</button>}{" "}
+                    {can("delete_group") && (
+                      <button class="danger" onClick={() => delGroup(g)}>
+                        Delete
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {!groups.length && (
+                <tr>
+                  <td colspan={3} class="muted">
+                    No groups.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
       {edit && (
         <Modal title={edit.id ? "Edit user" : "New user"} onClose={() => setEdit(null)}>
           <form

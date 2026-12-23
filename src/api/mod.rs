@@ -2067,6 +2067,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_from_the_web_ui_take_effect_at_once() {
+        let (app, st, _d) = app().await;
+        let admin = login(&app).await;
+        let (_, eve) = account(&app, &admin, "eve", json!(["view_uisettings"])).await;
+        let patch = |t: String, b: Value| {
+            let app = app.clone();
+            async move { call(&app, "PATCH", "/api/config/1/", Some(&t), Some(b), None).await }
+        };
+
+        assert_eq!(st.cfg.filename_format(), None);
+        let b = json!({"filename_format": "{title}", "empty_trash_delay": 7, "app_title": "Archive", "mode": "off"});
+        let (s, _, j) = patch(admin.clone(), b).await;
+        assert_eq!(s, StatusCode::OK, "{j}");
+        assert_eq!(j["environment"]["empty_trash_delay"], 30);
+        assert_eq!(st.cfg.empty_trash_delay_days(), 7);
+        let id = ingest(&st, "note.txt", b"hello").await;
+        let name: String = crate::sql::scalar("SELECT filename FROM documents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(name, "note.txt");
+        // everyone is told the archive's name and how long the trash is kept, but not the rest
+        let (_, _, j) = call(&app, "GET", "/api/ui_settings/", Some(&eve), None, None).await;
+        assert_eq!(
+            (&j["settings"]["app_title"], &j["settings"]["trash_delay"]),
+            (&json!("Archive"), &json!(7))
+        );
+        let (_, _, j) = call(&app, "GET", "/api/config/", Some(&eve), None, None).await;
+        assert!(j[0].get("environment").is_none(), "{j}");
+
+        // a value that cannot be used changes nothing, and only administrators change anything
+        for b in [
+            json!({"empty_trash_delay": 0, "app_title": "x"}),
+            json!({"mode": "sometimes"}),
+        ] {
+            let (s, _, j) = patch(admin.clone(), b).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+        }
+        let (s, _, _) = patch(eve, json!({"empty_trash_delay": 1})).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(st.cfg.empty_trash_delay_days(), 7);
+
+        // sending back all of an answer is fine, and stores no facts about the server
+        let (_, _, all) = call(&app, "GET", "/api/config/1/", Some(&admin), None, None).await;
+        let (s, _, _) = patch(admin.clone(), all).await;
+        assert_eq!(s, StatusCode::OK);
+        let stored: String = crate::sql::scalar("SELECT value FROM meta WHERE key = 'app_config'")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert!(!stored.contains("environment"), "{stored}");
+
+        // null: back to the environment; the rest survives a restart
+        patch(admin.clone(), json!({"filename_format": null})).await;
+        assert_eq!(st.cfg.filename_format(), None);
+        st.cfg.choose(&Value::Null);
+        crate::api::misc::load_config(&st).await.unwrap();
+        assert_eq!(st.cfg.empty_trash_delay_days(), 7);
+        call(&app, "DELETE", "/api/config/1/", Some(&admin), None, None).await;
+        assert_eq!(st.cfg.empty_trash_delay_days(), 30);
+    }
+
+    #[tokio::test]
     async fn share_links_end_and_previews_run_no_scripts() {
         let (app, st, _d) = app().await;
         let admin = login(&app).await;

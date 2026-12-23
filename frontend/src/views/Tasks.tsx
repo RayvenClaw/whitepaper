@@ -1,13 +1,21 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Page, type Task } from "../api";
-import { attempt, errMsg, fmtDateTime, Link, toast } from "../ui";
+import { attempt, errMsg, fmtDateTime, Head, Link, Seg, toast } from "../ui";
 
 const result = (t: Task) =>
   t.result_data?.error_message ??
   t.result_data?.reason ??
   (t.result_data?.document_id ? `Created document #${t.result_data.document_id}` : "");
 
+type Show = "all" | "open" | "failed";
+const SHOWS: Record<Show, (t: Task) => boolean> = {
+  all: () => true,
+  open: (t) => t.status === "pending" || t.status === "started",
+  failed: (t) => t.status === "failure" || t.status === "revoked",
+};
+
 export default function Tasks() {
+  const [show, setShow] = useState<Show>("all");
   const [tasks, setTasks] = useState<Task[]>([]);
   const load = (quiet = false) =>
     api<Page<Task>>("/api/tasks/?acknowledged=false&page_size=100")
@@ -19,6 +27,7 @@ export default function Tasks() {
     return () => clearInterval(t);
   }, []);
   const finished = tasks.filter((t) => ["success", "failure", "revoked"].includes(t.status));
+  const rows = tasks.filter(SHOWS[show]);
   const dismiss = () =>
     attempt(async () => {
       await api("/api/tasks/acknowledge/", { method: "POST", json: { tasks: finished.map((t) => t.id) } });
@@ -26,14 +35,25 @@ export default function Tasks() {
     });
   return (
     <>
-      <h1>Tasks</h1>
-      <div class="row">
+      <Head title="Tasks">
+        <Seg
+          label="Show"
+          value={show}
+          options={(
+            [
+              ["all", "All"],
+              ["open", "Running"],
+              ["failed", "Failed"],
+            ] as const
+          ).map(([k, l]) => [k, k === "all" ? l : `${l} (${tasks.filter(SHOWS[k]).length})`] as const)}
+          onChange={setShow}
+        />
         <button disabled={!finished.length} onClick={dismiss}>
           Dismiss finished
         </button>
-      </div>
+      </Head>
       <div class="table">
-        <table>
+        <table class="stack">
           <thead>
             <tr>
               <th>Task</th>
@@ -43,7 +63,7 @@ export default function Tasks() {
             </tr>
           </thead>
           <tbody>
-            {tasks.map((t) => (
+            {rows.map((t) => (
               <tr key={t.id}>
                 <td>{t.input_data?.filename ?? t.task_type_display}</td>
                 <td>
@@ -59,7 +79,7 @@ export default function Tasks() {
                 </td>
               </tr>
             ))}
-            {!tasks.length && (
+            {!rows.length && (
               <tr>
                 <td colspan={4} class="muted">
                   No tasks.

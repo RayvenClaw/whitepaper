@@ -11,6 +11,7 @@ const check = (n, ok, x = "") => { ok ? passed++ : failed++; console.log(`${ok ?
   await p.goto(base + "/"); await p.fill("input[name=u]", "admin"); await p.fill("input[name=p]", pass); await p.click("button.primary"); await p.waitForSelector("text=Dashboard");
   await p.click("aside nav a:has-text('Backup')"); await p.waitForSelector("h1:has-text('Backup')");
   check("Backup page is reachable for the administrator", true);
+  await p.click("button[role=tab]:has-text('Settings')");
   await p.check("text=Back up to a Proxmox Backup Server >> input"); 
   await p.fill("input[placeholder^='backup@pbs']", repo);
   await p.fill("input[placeholder^='aa:bb']", Array(32).fill("00").join(":"));
@@ -25,10 +26,11 @@ const check = (n, ok, x = "") => { ok ? passed++ : failed++; console.log(`${ok ?
   await p.click(".modal button:has-text('I saved it')");
   await p.waitForSelector("text=Key fingerprint");
   await p.click("button:has-text('Save settings')"); await p.waitForSelector("text=Backup settings saved");
+  await p.click("button[role=tab]:has-text('Overview')");
   await p.click("button:has-text('Back up now')"); await p.waitForFunction(() => !!document.querySelector("table .st.success"), null, { timeout: 120000 });
   const row = await p.locator("table >> nth=0").innerText();
   check("manual backup finished on both targets and is marked encrypted", /Proxmox/.test(row) && /Local/.test(row) && /encrypted/.test(row), row);
-  await p.click("button:has-text('List snapshots')"); await p.waitForSelector("table >> text=host/");
+  await p.click("button[role=tab]:has-text('Settings')"); await p.click("button:has-text('List snapshots')"); await p.waitForSelector("table >> text=host/");
   check("snapshots listed from the server", (await p.locator("td:has-text('host/')").count()) >= 1);
   await p.screenshot({ path: "/tmp/ui-e2e/backup.png", fullPage: true });
   check("no JavaScript errors", errors.length === 0, errors.join(";"));

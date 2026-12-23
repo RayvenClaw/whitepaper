@@ -2,22 +2,24 @@ import { signal } from "@preact/signals";
 
 export const path = signal(location.pathname + location.search);
 
-/** Asked before leaving the page; a page with unsaved input sets it and answers false to stay. */
-let guard: (() => boolean) | null = null;
-export const setGuard = (g: (() => boolean) | null) => {
+/** Asked before leaving the page for another address; a page with unsaved input sets it and answers false to stay. */
+type Guard = (to?: string) => boolean;
+let guard: Guard | null = null;
+export const setGuard = (g: Guard | null) => {
   guard = g;
 };
-export const mayLeave = () => !guard || guard();
+export const mayLeave = (to?: string) => !guard || guard(to);
 
 addEventListener("popstate", () => {
   // the browser has already moved: staying means putting the address back
-  if (mayLeave()) path.value = location.pathname + location.search;
+  const to = location.pathname + location.search;
+  if (mayLeave(to)) path.value = to;
   else history.pushState(null, "", path.value);
 });
 
 /** Returns false if the current page did not want to be left. */
 export function navigate(to: string, replace = false): boolean {
-  if (!mayLeave()) return false;
+  if (!mayLeave(to)) return false;
   if (replace) history.replaceState(null, "", to);
   else history.pushState(null, "", to);
   path.value = to;

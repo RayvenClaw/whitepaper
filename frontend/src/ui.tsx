@@ -2,7 +2,10 @@ import { signal } from "@preact/signals";
 import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { blobUrl, fileUrl } from "./api";
+import { formatDay, formatTime } from "./dates";
+import { prefs } from "./prefs";
 import { navigate } from "./router";
+import { appName } from "./session";
 
 export const toasts = signal<{ id: number; msg: string; error?: boolean }[]>([]);
 let tid = 0;
@@ -66,8 +69,95 @@ export function Logo() {
           stroke-linejoin="round"
         />
       </svg>
-      whitepaper
+      <span>{appName()}</span>
     </span>
+  );
+}
+
+/** The top of a page: its name, and at the other end what can be done with all of it. */
+export const Head = ({ title, children }: { title: ComponentChildren; children?: ComponentChildren }) => (
+  <header class="head">
+    <h1>{title}</h1>
+    {children && <div class="actions">{children}</div>}
+  </header>
+);
+
+export function Tabs<K extends string>({
+  tabs,
+  value,
+  label,
+  onChange,
+}: {
+  tabs: readonly (readonly [K, string])[];
+  value: K;
+  label: string;
+  onChange: (k: K) => void;
+}) {
+  const list = useRef<HTMLDivElement>(null);
+  // on a phone the list scrolls sideways: the chosen one must not be out of sight
+  useEffect(() => {
+    const on = list.current?.querySelector<HTMLElement>("[aria-selected=true]");
+    if (on && list.current) list.current.scrollLeft = on.offsetLeft - list.current.offsetLeft - 24;
+  }, [value]);
+  return (
+    <div
+      class="tabs"
+      role="tablist"
+      aria-label={label}
+      ref={list}
+      onKeyDown={(e) => {
+        const by = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+        if (!by) return;
+        const at = tabs.findIndex(([k]) => k === value);
+        const next = (at + by + tabs.length) % tabs.length;
+        onChange(tabs[next][0]);
+        (list.current?.children[next] as HTMLElement | undefined)?.focus();
+      }}
+    >
+      {tabs.map(([k, l]) => (
+        <button
+          key={k}
+          type="button"
+          role="tab"
+          aria-selected={k === value}
+          tabIndex={k === value ? 0 : -1}
+          class={k === value ? "on" : ""}
+          onClick={() => onChange(k)}
+        >
+          {l}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** One of a few choices, side by side. */
+export function Seg<K extends string | number>({
+  options,
+  value,
+  label,
+  onChange,
+}: {
+  options: readonly (readonly [K, ComponentChildren, string?])[];
+  value: K;
+  label: string;
+  onChange: (k: K) => void;
+}) {
+  return (
+    <div class="seg" role="group" aria-label={label}>
+      {options.map(([k, l, title]) => (
+        <button
+          key={k}
+          type="button"
+          aria-pressed={k === value}
+          aria-label={title}
+          title={title}
+          onClick={() => onChange(k)}
+        >
+          {l}
+        </button>
+      ))}
+    </div>
   );
 }
 
@@ -87,12 +177,14 @@ export function Link({
   href,
   children,
   class: c,
+  title,
   current,
   onFollow,
 }: {
   href: string;
   children: ComponentChildren;
   class?: string;
+  title?: string;
   /** This link is the page being shown (navigation menus). */
   current?: boolean;
   /** Runs just before the page changes. */
@@ -101,6 +193,7 @@ export function Link({
   return (
     <a
       href={href}
+      title={title}
       class={current ? "active" : c}
       aria-current={current ? "page" : undefined}
       onClick={(e: MouseEvent) => {
@@ -204,16 +297,20 @@ export function Modal({
   );
 }
 
+export const PAGE_SIZES = [10, 25, 50, 100, 200];
+
 export function Pager({
   page,
   count,
   size,
   onPage,
+  onSize,
 }: {
   page: number;
   count: number;
   size: number;
   onPage: (p: number) => void;
+  onSize?: (n: number) => void;
 }) {
   const pages = Math.max(1, Math.ceil(count / size));
   return (
@@ -227,6 +324,15 @@ export function Pager({
       <button disabled={page >= pages} onClick={() => onPage(page + 1)}>
         Next ›
       </button>
+      {onSize && (
+        <select aria-label="Documents on a page" value={size} onChange={(e) => onSize(Number(e.currentTarget.value))}>
+          {PAGE_SIZES.map((n) => (
+            <option key={n} value={n}>
+              {n} per page
+            </option>
+          ))}
+        </select>
+      )}
     </nav>
   );
 }
@@ -240,6 +346,6 @@ export const fmtBytes = (n: number) => {
 
 /** A bare date ("2025-01-15") is that day everywhere; `new Date` would read it as UTC and show the day before in America. */
 export const fmtDate = (s: string | null | undefined) =>
-  s ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00` : s).toLocaleDateString() : "";
+  s ? formatDay(new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? `${s}T00:00` : s), prefs().dateFormat) : "";
 export const fmtDateTime = (s: string | null | undefined) =>
-  s ? new Date(s).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "";
+  s ? `${fmtDate(s)}, ${formatTime(new Date(s), prefs().timeFormat)}` : "";

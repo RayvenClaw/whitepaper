@@ -20,6 +20,8 @@ docker compose logs whitepaper | grep password   # the password made up on the f
 * **Accounts**: HttpOnly cookie sessions with CSRF protection, TOTP two-factor authentication with recovery codes, session management, login throttling, light/dark/system theme.
 * **Backup**: consistent database snapshot + media, to local `tar.zst` archives (optionally passphrase-encrypted, verified after writing, retention) and/or to a **Proxmox Backup Server** (certificate fingerprint pinned manually, optional Proxmox client-side encryption with key management). Scheduler, run history and admin page included; restore is an offline `whitepaper restore`.
 * **Web UI**: filters (dates, several tags, "without", custom field conditions) that save as views, a review mode for the inbox with suggestions, bulk editing, PDF tools (turn, delete pages, split, merge, read again), scanning with the phone camera (several photos, turned and cropped, become one PDF), custom fields, share links with an end date, per-document permissions, users and groups, system status; works on phones.
+* **Yours to arrange**: accent colour, light or dark, text size, spacing, date format; which entries the menu has and in what order, the first page, the parts
+  of the dashboard, the columns of the document list (custom fields too) or cards instead, the layout of a document's page. Kept with the account, so it is the same on every computer.
 * **Writing**: memos and letters (for window envelopes, with address book and templates) become PDF documents; notes from Markdown, text files or Google Keep can be imported.
 * **Deadlines and emergency folder**: the dashboard lists what is due next, by a date field you choose; documents your relatives need are handed out as a ZIP with a page that lists them.
 * **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this.
@@ -75,7 +77,7 @@ $run env VERSION=v0.0.1 sh build-apk.sh /src/app-unsigned.apk            # ABI=x
 ## Moving from paperless-ngx
 
 1. Where paperless-ngx runs: `docker compose exec webserver document_exporter ../export --zip`
-2. In whitepaper, as administrator: *Upload* → *Import everything at once*, and choose the ZIP file. It is sent in parts of 16 MB (so proxies
+2. In whitepaper, as administrator: *Upload* → *Import from paperless-ngx*, and choose the ZIP file. It is sent in parts of 16 MB (so proxies
    with a size limit are fine) and goes on after a lost connection. You see what it contains, then start the import.
 
 Or without the browser, e.g. for a very large archive. It takes the ZIP file or the export directory:
@@ -99,6 +101,9 @@ its files (media volume). Mail rules and workflows are not imported, and nested 
 `PAPERLESS_*` environment variables (`WHITEPAPER_*` aliases): `DATA_DIR`, `MEDIA_ROOT`, `CONSUMPTION_DIR`, `PORT`,
 `MTLS_PORT`, `MTLS_ADDRESS`, `MTLS_BIND_ADDR`, `ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_LANGUAGE` (e.g. `deu+eng`), `FILENAME_FORMAT`, `TASK_WORKERS`,
 `PDFIUM_LIB`, `BACKUP_DIR`, `BACKUP_PBS_REPOSITORY`, `BACKUP_PBS_FINGERPRINT`, `BACKUP_PBS_PASSWORD[_FILE]`, `BACKUP_PASSPHRASE[_FILE]`, `CONSUMER_RECURSIVE`, `CONSUMER_SUBDIRS_AS_TAGS`, `CONSUMER_IGNORE_PATTERNS`, `EMPTY_TRASH_DELAY`. Invalid values fail startup with a precise message.
+
+Administrators change some of it in the web UI, under **Settings → Server**: when text is read and in which languages, file names, the watched folder, how long
+the trash is kept, and the name of the archive. That takes effect at once, without a restart, and goes before the environment variables until it is taken back there.
 
 ## Phones without a VPN
 

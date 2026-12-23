@@ -1,6 +1,9 @@
+import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import { api, type CustomField, type Entity, type SavedView } from "../api";
 import { CF_TYPES } from "../cf";
+import { prefs, setPrefs, sorted } from "../prefs";
+import { navigate } from "../router";
 import { viewHref } from "../rules";
 import {
   can,
@@ -16,7 +19,7 @@ import {
   tags,
 } from "../session";
 import { ShareLinks } from "../sharing";
-import { attempt, errMsg, Link, Modal, toast } from "../ui";
+import { attempt, errMsg, Head, Link, Modal, Tabs, toast } from "../ui";
 
 const KINDS = [
   { key: "tags", label: "Tags", one: "tag", filter: "tag", list: tags, perm: "tag" },
@@ -47,8 +50,23 @@ const KINDS = [
 ] as const;
 const ALGO = ["None", "Any word", "All words", "Exact", "Regular expression", "Fuzzy", "Auto"];
 
-/** Views are created from the document list's filters, so here they are only opened and removed. */
-function Views({ filter }: { filter: string }) {
+type Filter = { filter: string; onFilter: (f: string) => void };
+/** Above each list: looking for something in it, and making something new. */
+const Bar = ({ filter, onFilter, children }: Filter & { children?: ComponentChildren }) => (
+  <div class="row">
+    <input
+      type="search"
+      placeholder="Filter…"
+      value={filter}
+      onInput={(e) => onFilter(e.currentTarget.value)}
+      aria-label="Filter"
+    />
+    {children}
+  </div>
+);
+
+/** Views are created from the document list's filters, so here they are only opened, shown and removed. */
+function Views({ filter, onFilter }: Filter) {
   const rows = savedViews.value.filter((v) => v.name.toLowerCase().includes(filter.toLowerCase()));
   const del = (v: SavedView) =>
     confirm(`Delete the view “${v.name}”? The documents in it are not touched.`) &&
@@ -58,58 +76,73 @@ function Views({ filter }: { filter: string }) {
       toast("Deleted");
     });
   return (
-    <div class="table">
-      <table>
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>On dashboard</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((v) => (
-            <tr key={v.id}>
-              <td>
-                <Link href={viewHref(v)}>{v.name}</Link>
-              </td>
-              <td>
-                <input
-                  type="checkbox"
-                  aria-label={`Show ${v.name} on the dashboard`}
-                  checked={dashboardViews().includes(v.id)}
-                  onChange={(e) => {
-                    const on = (e.target as HTMLInputElement).checked;
-                    const rest = dashboardViews().filter((x) => x !== v.id);
-                    void attempt(() => setDashboardViews(on ? [...rest, v.id] : rest));
-                  }}
-                />
-              </td>
-              <td class="right">
-                {v.user_can_change && can("delete_savedview") && (
-                  <button class="danger" onClick={() => del(v)}>
-                    Delete
-                  </button>
-                )}
-              </td>
-            </tr>
-          ))}
-          {!rows.length && (
+    <>
+      <Bar filter={filter} onFilter={onFilter} />
+      <div class="table">
+        <table class="stack">
+          <thead>
             <tr>
-              <td colspan={3} class="muted">
-                {savedViews.value.length ? "Nothing here." : "No saved views. Use “Save view” in the document list."}
-              </td>
+              <th>Name</th>
+              <th>In the menu</th>
+              <th>On the dashboard</th>
+              <th></th>
             </tr>
-          )}
-        </tbody>
-      </table>
-    </div>
+          </thead>
+          <tbody>
+            {rows.map((v) => (
+              <tr key={v.id}>
+                <td>
+                  <Link href={viewHref(v)}>{v.name}</Link>
+                </td>
+                <td data-label="In the menu">
+                  <input
+                    type="checkbox"
+                    aria-label={`Show ${v.name} in the menu`}
+                    checked={!prefs().hiddenViews.includes(v.id)}
+                    onChange={(e) => {
+                      const rest = prefs().hiddenViews.filter((x) => x !== v.id);
+                      void attempt(() => setPrefs({ hiddenViews: e.currentTarget.checked ? rest : [...rest, v.id] }));
+                    }}
+                  />
+                </td>
+                <td data-label="On the dashboard">
+                  <input
+                    type="checkbox"
+                    aria-label={`Show ${v.name} on the dashboard`}
+                    checked={dashboardViews().includes(v.id)}
+                    onChange={(e) => {
+                      const on = (e.target as HTMLInputElement).checked;
+                      const rest = dashboardViews().filter((x) => x !== v.id);
+                      void attempt(() => setDashboardViews(on ? [...rest, v.id] : rest));
+                    }}
+                  />
+                </td>
+                <td class="right">
+                  {v.user_can_change && can("delete_savedview") && (
+                    <button class="danger" onClick={() => del(v)}>
+                      Delete
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+            {!rows.length && (
+              <tr>
+                <td colspan={4} class="muted">
+                  {savedViews.value.length ? "Nothing here." : "No saved views. Use “Save view” in the document list."}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    </>
   );
 }
 
 type FieldDraft = Partial<CustomField> & { options: { id?: string; label: string }[]; currency: string };
 
-function CustomFields({ filter }: { filter: string }) {
+function CustomFields({ filter, onFilter }: Filter) {
   const [edit, setEdit] = useState<FieldDraft | null>(null);
   const rows = customFields.value.filter((f) => f.name.toLowerCase().includes(filter.toLowerCase()));
   const save = () =>
@@ -143,18 +176,18 @@ function CustomFields({ filter }: { filter: string }) {
     edit && setEdit({ ...edit, options: edit.options.map((o, n) => (n === i ? { ...o, label } : o)) });
   return (
     <>
-      {can("add_customfield") && (
-        <div class="row">
+      <Bar filter={filter} onFilter={onFilter}>
+        {can("add_customfield") && (
           <button
             class="primary"
             onClick={() => setEdit({ name: "", data_type: "string", options: [{ label: "" }], currency: "" })}
           >
             New custom field
           </button>
-        </div>
-      )}
+        )}
+      </Bar>
       <div class="table">
-        <table>
+        <table class="stack">
           <thead>
             <tr>
               <th>Name</th>
@@ -167,8 +200,8 @@ function CustomFields({ filter }: { filter: string }) {
             {rows.map((f) => (
               <tr key={f.id}>
                 <td>{f.name}</td>
-                <td>{CF_TYPES[f.data_type] ?? f.data_type}</td>
-                <td>
+                <td data-label="Type">{CF_TYPES[f.data_type] ?? f.data_type}</td>
+                <td data-label="Documents">
                   <Link href={`/documents?cf=${encodeURIComponent(JSON.stringify([f.id, "exists", true]))}`}>
                     {f.document_count}
                   </Link>
@@ -291,17 +324,20 @@ function CustomFields({ filter }: { filter: string }) {
 
 /** Tabs that are not one of the matching kinds above. */
 const OTHER = [
-  { key: "views", label: "Saved views", perm: "view_savedview" },
   { key: "fields", label: "Custom fields", perm: "view_customfield" },
+  { key: "views", label: "Saved views", perm: "view_savedview" },
   { key: "links", label: "Share links", perm: "view_sharelink" },
 ] as const;
 
-export default function Manage() {
-  const [kind, setKind] = useState<(typeof KINDS)[number]>(KINDS[0]);
-  const [other, setOther] = useState<(typeof OTHER)[number]["key"] | null>(null);
+/** `part`: the list to show, from the address (/manage/tags). */
+export default function Manage({ part }: { part?: string }) {
+  const others = OTHER.filter((o) => can(o.perm));
+  const kinds = KINDS.filter((k) => can(`view_${k.perm}`));
+  const other = (others.find((o) => o.key === part) ?? (kinds.length ? undefined : others[0]))?.key;
+  const kind = kinds.find((k) => k.key === part) ?? kinds[0] ?? KINDS[0];
   const [edit, setEdit] = useState<Partial<Entity> | null>(null);
   const [filter, setFilter] = useState("");
-  const rows = kind.list.value.filter((e) => e.name.toLowerCase().includes(filter.toLowerCase()));
+  const rows = sorted(kind.list.value).filter((e) => e.name.toLowerCase().includes(filter.toLowerCase()));
   const save = async () => {
     if (!edit) return;
     try {
@@ -337,68 +373,47 @@ export default function Manage() {
   );
   return (
     <>
-      <h1>Manage</h1>
-      <div class="tabs" role="tablist">
-        {KINDS.map((k) => (
-          <button
-            role="tab"
-            aria-selected={!other && k === kind}
-            class={!other && k === kind ? "on" : ""}
-            onClick={() => {
-              setKind(k);
-              setOther(null);
-              setFilter("");
-            }}
-          >
-            {k.label}
-          </button>
-        ))}
-        {OTHER.filter((o) => can(o.perm)).map((o) => (
-          <button
-            key={o.key}
-            role="tab"
-            aria-selected={other === o.key}
-            class={other === o.key ? "on" : ""}
-            onClick={() => {
-              setOther(o.key);
-              setFilter("");
-            }}
-          >
-            {o.label}
-          </button>
-        ))}
-      </div>
-      <div class="row">
-        <input
-          type="search"
-          placeholder="Filter…"
-          value={filter}
-          onInput={(e) => setFilter((e.target as HTMLInputElement).value)}
-          aria-label="Filter"
-        />
-        {!other && can(`add_${kind.perm}`) && (
-          <button
-            class="primary"
-            onClick={() =>
-              setEdit({
-                name: "",
-                match: "",
-                matching_algorithm: 1,
-                is_insensitive: true,
-                ...(kind.key === "tags" && { color: "#a6cee3" }),
-              })
-            }
-          >
-            New
-          </button>
-        )}
-      </div>
-      {other === "views" && <Views filter={filter} />}
-      {other === "fields" && <CustomFields filter={filter} />}
-      {other === "links" && <ShareLinks filter={filter} />}
+      <Head title="Manage" />
+      <Tabs
+        label="What to manage"
+        tabs={[...kinds, ...others].map((t) => [t.key, t.label] as const)}
+        value={other ?? kind.key}
+        onChange={(k) => {
+          setFilter("");
+          navigate(`/manage/${k}`);
+        }}
+      />
+      {other === "views" && <Views filter={filter} onFilter={setFilter} />}
+      {other === "fields" && <CustomFields filter={filter} onFilter={setFilter} />}
+      {other === "links" && (
+        <>
+          <Bar filter={filter} onFilter={setFilter} />
+          <ShareLinks filter={filter} />
+        </>
+      )}
+      {!other && (
+        <Bar filter={filter} onFilter={setFilter}>
+          {can(`add_${kind.perm}`) && (
+            <button
+              class="primary"
+              onClick={() =>
+                setEdit({
+                  name: "",
+                  match: "",
+                  matching_algorithm: 1,
+                  is_insensitive: true,
+                  ...(kind.key === "tags" && { color: "#a6cee3" }),
+                })
+              }
+            >
+              New {kind.one}
+            </button>
+          )}
+        </Bar>
+      )}
       {!other && (
         <div class="table">
-          <table>
+          <table class="stack">
             <thead>
               <tr>
                 <th>Name</th>
@@ -411,15 +426,21 @@ export default function Manage() {
               {rows.map((e) => (
                 <tr key={e.id}>
                   <td>
-                    {e.color && <span class="dot" style={{ background: e.color }} />}
-                    {e.name}
-                    {e.is_inbox_tag && <span class="badge">inbox</span>}
+                    <span class={e.color ? "dotted" : ""}>
+                      {e.color && <span class="dot" style={{ background: e.color }} />}
+                      <span>
+                        {e.name}
+                        {e.is_inbox_tag && <span class="badge">inbox</span>}
+                      </span>
+                    </span>
                   </td>
-                  <td>
-                    {ALGO[e.matching_algorithm]}
-                    {e.match ? `: ${e.match}` : ""}
+                  <td data-label="Matching">
+                    {/* a rule that looks for words is none without them */}
+                    {e.match || e.matching_algorithm === 6
+                      ? `${ALGO[e.matching_algorithm]}${e.match && e.matching_algorithm !== 6 ? `: ${e.match}` : ""}`
+                      : "None"}
                   </td>
-                  <td>
+                  <td data-label="Documents">
                     <Link href={`/documents?${kind.filter}=${e.id}`}>{e.document_count}</Link>
                   </td>
                   <td class="right">
@@ -473,9 +494,9 @@ export default function Manage() {
               </>
             )}
             {kind.key === "storage_paths" &&
-              field("path", "Path template, e.g. {{ created_year }}/{{ correspondent }}/{{ title }}")}
+              field("path", "Path template, like {{ created_year }}/{{ correspondent }}/{{ title }}")}
             <label>
-              Matching algorithm
+              Give it to new documents by
               <select
                 value={edit.matching_algorithm}
                 onChange={(e) =>
@@ -483,19 +504,29 @@ export default function Manage() {
                 }
               >
                 {ALGO.map((a, i) => (
-                  <option value={i}>{a}</option>
+                  <option key={a} value={i}>
+                    {a}
+                  </option>
                 ))}
               </select>
             </label>
-            {field("match", "Match pattern")}
-            <label class="inline">
-              <input
-                type="checkbox"
-                checked={!!edit.is_insensitive}
-                onChange={(e) => setEdit({ ...edit, is_insensitive: (e.target as HTMLInputElement).checked })}
-              />
-              Case insensitive
-            </label>
+            {edit.matching_algorithm === 6 ? (
+              <p class="muted">Learns from the documents that have it already.</p>
+            ) : (
+              edit.matching_algorithm !== 0 && (
+                <>
+                  {field("match", "Text to look for in new documents")}
+                  <label class="inline">
+                    <input
+                      type="checkbox"
+                      checked={!!edit.is_insensitive}
+                      onChange={(e) => setEdit({ ...edit, is_insensitive: (e.target as HTMLInputElement).checked })}
+                    />
+                    Upper and lower case are the same
+                  </label>
+                </>
+              )
+            )}
             <div class="row">
               <button class="primary">Save</button>
               <button type="button" onClick={() => setEdit(null)}>

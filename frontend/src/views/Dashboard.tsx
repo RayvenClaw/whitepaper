@@ -1,11 +1,12 @@
+import { type ComponentChildren, Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { api, type Doc, type Page, qs, type SavedView } from "../api";
-import { isoDay } from "../notes";
-import { prefs, type Section } from "../prefs";
+import { isoDay } from "../dates";
+import { arrange, prefs, SECTIONS, type Section } from "../prefs";
 import { navigate } from "../router";
 import { toApi, viewFilters, viewHref, viewOrder } from "../rules";
 import { can, dashboardViews, docTypes, me, queue, savedViews, tags } from "../session";
-import { fmtDate, Link, Thumb } from "../ui";
+import { fmtDate, Head, Link, Thumb } from "../ui";
 
 interface Stats {
   documents_total: number;
@@ -18,6 +19,7 @@ interface Stats {
 }
 
 export default function Dashboard() {
+  const p = prefs();
   const [stats, setStats] = useState<Stats>();
   // undefined until the server answered: only then it is known that there is nothing
   const [inbox, setInbox] = useState<Doc[]>();
@@ -28,62 +30,30 @@ export default function Dashboard() {
       .then(setStats)
       .catch(() => {});
     if (can("view_document")) {
-      api<Page<Doc>>("/api/documents/?is_in_inbox=true&ordering=-added&page_size=8&fields=id,title,added,created")
+      const newest = { ordering: "-added", page_size: p.cards, fields: "id,title,added,created" };
+      api<Page<Doc>>(`/api/documents/?${qs({ is_in_inbox: true, ...newest })}`)
         .then((r) => {
           setInbox(r.results);
           setInboxIds(r.all?.length ? r.all : r.results.map((d) => d.id));
         })
         .catch(() => {});
-      api<Page<Doc>>("/api/documents/?ordering=-added&page_size=8&fields=id,title,added,created")
+      api<Page<Doc>>(`/api/documents/?${qs(newest)}`)
         .then((r) => setRecent(r.results))
         .catch(() => {});
     }
   }, []);
-  const shows = (s: Section) => !prefs().hiddenSections.includes(s);
   const openInbox = () => {
     queue.value = { ids: inboxIds, href: "/documents?inbox=true&ordering=-added" };
   };
-  return (
-    <>
-      <h1>Dashboard</h1>
-      {stats && (
-        <div class="stats">
-          <div>
-            <b>{stats.documents_total}</b>
-            <span>Documents</span>
-          </div>
-          {stats.documents_inbox !== null && (
-            <div>
-              <b>{stats.documents_inbox}</b>
-              <span>In inbox</span>
-            </div>
-          )}
-          <div>
-            <b>{stats.tag_count}</b>
-            <span>Tags</span>
-          </div>
-          <div>
-            <b>{stats.correspondent_count}</b>
-            <span>Correspondents</span>
-          </div>
-          <div>
-            <b>{stats.document_type_count}</b>
-            <span>Document types</span>
-          </div>
-          <div>
-            <b>{stats.character_count.toLocaleString("en", { notation: "compact" })}</b>
-            <span>Characters</span>
-          </div>
-        </div>
-      )}
-      {shows("deadlines") && prefs().deadlineField && can("view_document") && (
-        <Deadlines field={prefs().deadlineField as number} />
-      )}
-      {shows("inbox") && tags.value.some((t) => t.is_inbox_tag) && (
-        <section>
-          <div class="row heading">
-            <h2>Inbox</h2>
-            {!!inbox?.length && (
+  const parts: Record<Section, () => ComponentChildren> = {
+    stats: () => stats && <Numbers stats={stats} />,
+    deadlines: () => p.deadlineField && can("view_document") && <Deadlines field={p.deadlineField} />,
+    inbox: () =>
+      tags.value.some((t) => t.is_inbox_tag) && (
+        <Part
+          title="Inbox"
+          action={
+            !!inbox?.length && (
               <button
                 onClick={() => {
                   openInbox();
@@ -92,51 +62,118 @@ export default function Dashboard() {
               >
                 Go through inbox
               </button>
-            )}
-          </div>
+            )
+          }
+        >
           <ul class="cards">
             {inbox?.map((d) => (
               <Card key={d.id} d={d} onFollow={openInbox} />
             ))}
             {inbox && !inbox.length && <li class="muted">Nothing in the inbox.</li>}
           </ul>
-        </section>
-      )}
-      {savedViews.value
-        .filter((v) => shows("views") && dashboardViews().includes(v.id))
-        .map((v) => (
-          <ViewSection key={v.id} v={v} />
-        ))}
-      {shows("types") && stats && <Kinds files={stats.document_file_type_counts} />}
-      {shows("recent") && (
-        <section>
-          <h2>Recently added</h2>
-          <ul class="cards">
-            {recent?.map((d) => (
-              <Card key={d.id} d={d} onFollow={() => (queue.value = null)} />
-            ))}
-            {recent && !recent.length && (
-              <li class="muted">
-                No documents yet.
-                {can("add_document") && (
-                  <>
-                    {" "}
-                    <Link href="/upload">Upload one</Link>
-                    {me.value?.user.is_superuser && (
-                      <>
-                        {" "}
-                        or <Link href="/upload/import">import a paperless-ngx archive</Link>
-                      </>
-                    )}
-                    .
-                  </>
-                )}
-              </li>
-            )}
-          </ul>
-        </section>
-      )}
+        </Part>
+      ),
+    views: () =>
+      dashboardViews().map((id) => {
+        const v = savedViews.value.find((x) => x.id === id);
+        return v && <ViewPart key={id} v={v} />;
+      }),
+    types: () => stats && <Kinds files={stats.document_file_type_counts} />,
+    recent: () => (
+      <Part title="Recently added">
+        <ul class="cards">
+          {recent?.map((d) => (
+            <Card key={d.id} d={d} onFollow={() => (queue.value = null)} />
+          ))}
+          {recent && !recent.length && (
+            <li class="muted">
+              No documents yet.
+              {can("add_document") && (
+                <>
+                  {" "}
+                  <Link href="/upload">Upload one</Link>
+                  {me.value?.user.is_superuser && (
+                    <>
+                      {" "}
+                      or <Link href="/upload/import">import a paperless-ngx archive</Link>
+                    </>
+                  )}
+                  .
+                </>
+              )}
+            </li>
+          )}
+        </ul>
+      </Part>
+    ),
+  };
+  const shown = arrange(
+    SECTIONS.map(([k]) => k),
+    p.sectionOrder,
+  ).filter((k) => !p.hiddenSections.includes(k));
+  return (
+    <>
+      <Head title="Dashboard">
+        <Link href="/settings/dashboard" class="button">
+          Customise
+        </Link>
+      </Head>
+      {shown.map((k) => (
+        <Fragment key={k}>{parts[k]()}</Fragment>
+      ))}
+      {!shown.length && <p class="muted">Every part of the dashboard is switched off.</p>}
     </>
+  );
+}
+
+/** A part of the dashboard: its name, and at the other end what can be done with it. */
+const Part = ({
+  title,
+  action,
+  children,
+}: {
+  title: string;
+  action?: ComponentChildren;
+  children: ComponentChildren;
+}) => (
+  <section class="part">
+    <header>
+      <h2>{title}</h2>
+      {action}
+    </header>
+    {children}
+  </section>
+);
+
+function Numbers({ stats: s }: { stats: Stats }) {
+  const all: [number | string | null, string, string?][] = [
+    [s.documents_total, "Documents", "/documents"],
+    [s.documents_inbox, "In inbox", "/documents?inbox=true"],
+    [s.tag_count, "Tags", "/manage/tags"],
+    [s.correspondent_count, "Correspondents", "/manage/correspondents"],
+    [s.document_type_count, "Document types", "/manage/document_types"],
+    [s.character_count.toLocaleString("en", { notation: "compact" }), "Characters"],
+  ];
+  return (
+    <div class="stats">
+      {all
+        .filter(([n]) => n !== null)
+        .map(([n, label, href]) => {
+          const inside = (
+            <>
+              <b>{n}</b>
+              <span>{label}</span>
+            </>
+          );
+          return href ? (
+            <Link key={label} href={href}>
+              {inside}
+            </Link>
+          ) : (
+            <div key={label}>{inside}</div>
+          );
+        })}
+    </div>
   );
 }
 
@@ -146,7 +183,7 @@ function Deadlines({ field }: { field: number }) {
   const today = isoDay();
   useEffect(() => {
     // those just missed are the most urgent
-    const from = isoDay(new Date(Date.now() - 14 * 86_400_000));
+    const from = isoDay(new Date(Date.now() - prefs().deadlineDays * 86_400_000));
     const query = {
       custom_field_query: JSON.stringify([field, "gte", from]),
       page_size: 100000,
@@ -158,15 +195,14 @@ function Deadlines({ field }: { field: number }) {
           d,
           day: String(d.custom_fields.find((f) => f.field === field)?.value ?? ""),
         }));
-        setList(all.sort((a, b) => a.day.localeCompare(b.day)).slice(0, 8));
+        setList(all.sort((a, b) => a.day.localeCompare(b.day)).slice(0, prefs().cards));
       })
       .catch(() => {});
   }, [field]);
   if (!list?.length) return null;
   return (
-    <section>
-      <h2>Deadlines</h2>
-      <ul class="lines">
+    <Part title="Deadlines">
+      <ul class="lines card">
         {list.map(({ d, day }) => (
           <li key={d.id}>
             <span class={day <= today ? "due now" : "due"}>
@@ -178,7 +214,7 @@ function Deadlines({ field }: { field: number }) {
           </li>
         ))}
       </ul>
-    </section>
+    </Part>
   );
 }
 
@@ -195,36 +231,28 @@ function Kinds({ files }: { files: Stats["document_file_type_counts"] }) {
     .filter((t) => t.document_count > 0)
     .sort((a, b) => b.document_count - a.document_count)
     .slice(0, 8);
-  if (!types.length && !files.length) return null;
+  const lists = (
+    [
+      ["Document types", types.map((t) => [t.name, t.document_count, `/documents?type=${t.id}`])],
+      ["Files", files.map((f) => [fileKind(f.mime_type), f.mime_type_count])],
+    ] as [string, [string, number, string?][]][]
+  ).filter(([, rows]) => rows.length);
+  if (!lists.length) return null;
   return (
-    <section class="kinds">
-      {types.length > 0 && (
-        <div>
-          <h2>Document types</h2>
-          <ul class="counts">
-            {types.map((t) => (
-              <li key={t.id}>
-                <Link href={`/documents?type=${t.id}`}>{t.name}</Link>
-                <b>{t.document_count}</b>
+    <div class="kinds">
+      {lists.map(([title, rows]) => (
+        <Part key={title} title={title}>
+          <ul class="lines counts card">
+            {rows.map(([name, n, href]) => (
+              <li key={`${name} ${n}`}>
+                <span>{href ? <Link href={href}>{name}</Link> : name}</span>
+                <b>{n}</b>
               </li>
             ))}
           </ul>
-        </div>
-      )}
-      {files.length > 0 && (
-        <div>
-          <h2>Files</h2>
-          <ul class="counts">
-            {files.map((f) => (
-              <li key={f.mime_type}>
-                <span>{fileKind(f.mime_type)}</span>
-                <b>{f.mime_type_count}</b>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-    </section>
+        </Part>
+      ))}
+    </div>
   );
 }
 
@@ -242,22 +270,32 @@ function Card({ d, onFollow }: { d: Doc; onFollow: () => void }) {
   );
 }
 
-/** The first documents of a saved view (chosen under Manage → Saved views). */
-function ViewSection({ v }: { v: SavedView }) {
+/** The first documents of a saved view (chosen in the settings of the dashboard). */
+function ViewPart({ v }: { v: SavedView }) {
   const [data, setData] = useState<Page<Doc>>();
   const href = viewHref(v);
   useEffect(() => {
-    const query = { ...toApi(viewFilters(v)), ordering: viewOrder(v), page_size: 8, fields: "id,title,added,created" };
+    const query = {
+      ...toApi(viewFilters(v)),
+      ordering: viewOrder(v),
+      page_size: prefs().cards,
+      fields: "id,title,added,created",
+    };
     api<Page<Doc>>(`/api/documents/?${qs(query)}`)
       .then(setData)
       .catch(() => {});
   }, [href]);
   return (
-    <section>
-      <div class="row heading">
-        <h2>{v.name}</h2>
-        {data && <Link href={href}>Show all {data.count}</Link>}
-      </div>
+    <Part
+      title={v.name}
+      action={
+        data && (
+          <Link href={href} class="button">
+            Show all {data.count}
+          </Link>
+        )
+      }
+    >
       <ul class="cards">
         {data?.results.map((d) => (
           <Card
@@ -270,6 +308,6 @@ function ViewSection({ v }: { v: SavedView }) {
         ))}
         {data && !data.results.length && <li class="muted">No documents.</li>}
       </ul>
-    </section>
+    </Part>
   );
 }

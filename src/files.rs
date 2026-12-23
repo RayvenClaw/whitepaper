@@ -202,7 +202,7 @@ pub async fn names() -> tokio::sync::MutexGuard<'static, ()> {
 /// Desired relative name (without collision handling) for a document, or None when naming is by id.
 async fn desired(st: &AppState, id: i64, ext: &str) -> Result<Option<String>> {
     let tpl: Option<String> = crate::sql::scalar("SELECT s.path FROM documents d JOIN storage_paths s ON s.id = d.storage_path_id WHERE d.id = ?").bind(id).fetch_optional(&st.pool).await?
-        .filter(|p: &String| !p.is_empty()).or_else(|| st.cfg.filename_format.clone());
+        .filter(|p: &String| !p.is_empty()).or_else(|| st.cfg.filename_format());
     let Some(tpl) = tpl else { return Ok(None) };
     let Some(vars) = template_vars(st, id).await? else {
         return Ok(None);
@@ -414,7 +414,7 @@ pub async fn purge_document(st: &AppState, id: i64) -> Result<()> {
 
 pub async fn purge_expired_trash(st: &AppState) -> Result<()> {
     let cutoff =
-        (chrono::Utc::now() - chrono::Duration::days(st.cfg.empty_trash_delay_days)).to_rfc3339();
+        (chrono::Utc::now() - chrono::Duration::days(st.cfg.empty_trash_delay_days())).to_rfc3339();
     let ids: Vec<i64> = crate::sql::scalar(
         "SELECT id FROM documents WHERE deleted_at IS NOT NULL AND deleted_at < ?",
     )

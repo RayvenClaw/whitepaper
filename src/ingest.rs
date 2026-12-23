@@ -16,22 +16,31 @@ use std::{
     collections::HashSet,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
-/// The OCR engine is a thin handle around Tesseract; availability and language packs are checked once.
+/// The OCR engine is a thin handle around Tesseract; availability and language packs are checked once
+/// for each choice of languages.
 fn engine(st: &AppState) -> Option<Arc<Engine>> {
-    static ENGINE: OnceLock<Option<Arc<Engine>>> = OnceLock::new();
-    ENGINE
-        .get_or_init(|| match Engine::new(&st.cfg.ocr_language) {
-            Ok(e) => Some(Arc::new(e)),
-            Err(err) => {
-                tracing::warn!("OCR unavailable: {err:#}");
-                None
-            }
-        })
-        .clone()
+    type Made = Option<(String, Option<Arc<Engine>>)>;
+    static ENGINE: Mutex<Made> = Mutex::new(None);
+    let languages = st.cfg.ocr_language();
+    let mut made = ENGINE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((of, engine)) = made.as_ref()
+        && *of == languages
+    {
+        return engine.clone();
+    }
+    let engine = match Engine::new(&languages) {
+        Ok(e) => Some(Arc::new(e)),
+        Err(err) => {
+            tracing::warn!("OCR unavailable: {err:#}");
+            None
+        }
+    };
+    *made = Some((languages, engine.clone()));
+    engine
 }
 
 // ---- queue -------------------------------------------------------------------------------------------------
@@ -598,7 +607,7 @@ pub fn extract(
     known: &Known,
 ) -> Result<Extracted> {
     let mut crops = vec![];
-    let mode = st.cfg.ocr_mode;
+    let mode = st.cfg.ocr_mode();
     let mut notes = vec![];
     let eng = if mode == crate::config::OcrMode::Off {
         None
@@ -1128,7 +1137,7 @@ async fn store_document(
         a.tags.dedup();
     }
     if let Some(src) = source
-        && st.cfg.consumer_subdirs_as_tags
+        && st.cfg.consumer_subdirs_as_tags()
         && let Ok(rel) = Path::new(src).strip_prefix(&st.cfg.consumption_dir)
     {
         let comps: Vec<_> = rel
@@ -1374,7 +1383,7 @@ async fn consume_watcher(st: AppState) {
         let mut files = vec![];
         scan(
             &st.cfg.consumption_dir,
-            st.cfg.consumer_recursive,
+            st.cfg.consumer_recursive(),
             &mut files,
         );
         let mut present: HashSet<PathBuf> = HashSet::new();

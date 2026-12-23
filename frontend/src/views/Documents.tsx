@@ -1,8 +1,11 @@
+import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, api, type Doc, download, type Entity, type Page, qs } from "../api";
-import { CfInput } from "../cf";
+import { CfInput, showCf } from "../cf";
+import { tagColors } from "../colors";
 import { ActiveFilters, addId, MoreFilters } from "../filters";
-import { type Column, prefs, sorted } from "../prefs";
+import { Icon } from "../icons";
+import { COLUMNS, type Column, columnsOf, prefs, setPrefs, sorted } from "../prefs";
 import { navigate, params } from "../router";
 import { type Filters, toApi, toRules, viewHref } from "../rules";
 import {
@@ -18,23 +21,99 @@ import {
   tags,
 } from "../session";
 import { Permissions } from "../sharing";
-import { attempt, errMsg, fmtDate, Link, Modal, Pager, Thumb, toast } from "../ui";
+import { attempt, errMsg, fmtDate, Head, Link, Modal, Pager, Seg, Thumb, toast } from "../ui";
 
-const SIZE = 25;
 const ORDER: [string, string][] = [
   ["-created", "Created (newest)"],
   ["created", "Created (oldest)"],
   ["-added", "Added (newest)"],
   ["added", "Added (oldest)"],
-  ["title", "Title"],
+  ["-modified", "Changed (newest)"],
+  ["title", "Title (A to Z)"],
+  ["-title", "Title (Z to A)"],
   ["correspondent__name", "Correspondent"],
+  ["document_type__name", "Type"],
   ["-score", "Relevance"],
 ];
+/** An order that is chosen by clicking a column, or comes from a saved view of another app. */
+const orderName = (o: string) => {
+  const key = o.replace(/^-/, "");
+  const name = COLUMNS.find(([, , by]) => by === key)?.[1] ?? key;
+  return `${name} (${o.startsWith("-") ? "descending" : "ascending"})`;
+};
+const headOf = (c: Column) =>
+  c.startsWith("cf:") ? customFields.value.find((f) => `cf:${f.id}` === c)?.name : COLUMNS.find(([k]) => k === c)?.[1];
+
+const Tags = ({ ids }: { ids: number[] }) => (
+  <>
+    {ids.map((id) => {
+      const t = tags.value.find((x) => x.id === id);
+      return (
+        <span key={id} class="tag" style={tagColors(t)}>
+          {t?.name ?? `#${id}`}
+        </span>
+      );
+    })}
+  </>
+);
+
+const SHORT = ["date", "monetary", "integer", "float", "boolean"];
+/** The class of a column's cells: `c-title`, `c-cf3`. Dates and numbers do not break. */
+const classOf = (c: Column) => {
+  const type = customFields.value.find((f) => `cf:${f.id}` === c)?.data_type;
+  return `c-${c.replace(":", "")}${type && SHORT.includes(type) ? " nowrap" : ""}`;
+};
+
+/** What stands in a column; null leaves the cell empty. */
+function cell(d: Doc, c: Column): ComponentChildren {
+  switch (c) {
+    case "preview":
+      return <Thumb id={d.id} title="" />;
+    case "title":
+      return (
+        <>
+          <Link href={`/documents/${d.id}`}>{d.title}</Link>
+          {d.__search_hit__ && (
+            <div class="hl" dangerouslySetInnerHTML={{ __html: sanitizeHl(d.__search_hit__.highlights) }} />
+          )}
+        </>
+      );
+    case "correspondent":
+      return nameOf(correspondents.value, d.correspondent) || null;
+    case "type":
+      return nameOf(docTypes.value, d.document_type) || null;
+    case "storage":
+      return nameOf(storagePaths.value, d.storage_path) || null;
+    case "tags":
+      return d.tags.length ? <Tags ids={d.tags} /> : null;
+    case "asn":
+      return d.archive_serial_number;
+    case "pages":
+      return d.page_count;
+    case "created":
+      return fmtDate(d.created_date);
+    case "added":
+      return fmtDate(d.added);
+    case "modified":
+      return fmtDate(d.modified);
+    default: {
+      const field = d.custom_fields.find((f) => `cf:${f.field}` === c);
+      return field
+        ? showCf(
+            customFields.value.find((f) => f.id === field.field),
+            field.value,
+          ) || null
+        : null;
+    }
+  }
+}
 
 export default function Documents({ path }: { path: string }) {
   const p = params(path);
   const page = Number(p.get("page") ?? 1);
-  const shows = (c: Column) => !prefs().hiddenColumns.includes(c);
+  const { pageSize, listView, thumbs } = prefs();
+  // a custom field may be gone since its column was chosen
+  const columns = columnsOf(prefs()).filter((c) => headOf(c) !== undefined);
   const [data, setData] = useState<Page<Doc>>();
   const [sel, setSel] = useState<Set<number>>(new Set());
   const [q, setQ] = useState(p.get("query") ?? "");
@@ -125,7 +204,7 @@ export default function Documents({ path }: { path: string }) {
           more_like_id: similar,
           ordering,
           page,
-          page_size: SIZE,
+          page_size: pageSize,
           truncate_content: true,
         }),
     )
@@ -144,7 +223,7 @@ export default function Documents({ path }: { path: string }) {
       })
       .finally(() => newest() && setBusy(false));
   };
-  useEffect(load, [path]);
+  useEffect(load, [path, pageSize]);
 
   const bulk = async (method: string, parameters: Record<string, unknown> = {}) => {
     try {
@@ -171,113 +250,100 @@ export default function Documents({ path }: { path: string }) {
 
   return (
     <>
-      <h1>Documents</h1>
+      <Head title={f.inbox === "true" ? "Inbox" : "Documents"}>
+        <Link href="/settings/list" class="button">
+          Customise
+        </Link>
+      </Head>
       <form
-        class="filters"
+        class={`filters${more ? " open" : ""}`}
         onSubmit={(e) => {
           e.preventDefault();
           set({ query: q, page: "" });
         }}
         role="search"
       >
-        <input
-          type="search"
-          placeholder="Search…  (title:foo  “exact phrase”  inv*)"
-          value={q}
-          onInput={(e) => setQ((e.target as HTMLInputElement).value)}
-          aria-label="Search"
-          list="search-words"
-          autocomplete="off"
-        />
-        <datalist id="search-words">
-          {words.map((w) => (
-            <option key={w} value={w} />
-          ))}
-        </datalist>
-        <select
-          aria-label="Tag"
-          value=""
-          onChange={(e) => {
-            const el = e.target as HTMLSelectElement;
-            if (el.value) set({ tag: el.value === "none" ? "none" : addId(f.tag, el.value) });
-            el.value = "";
-          }}
-        >
-          <option value="">{f.tag ? "Add tag…" : "Any tag"}</option>
-          <option value="none">Without any tag</option>
-          {tags.value.map((t) => (
-            <option value={t.id}>{t.name}</option>
-          ))}
-        </select>
-        <select
-          aria-label="Correspondent"
-          value={f.correspondent}
-          onChange={(e) => set({ correspondent: (e.target as HTMLSelectElement).value })}
-        >
-          <option value="">Any correspondent</option>
-          <option value="none">Without correspondent</option>
-          {correspondents.value.map((t) => (
-            <option value={t.id}>{t.name}</option>
-          ))}
-        </select>
-        <select
-          aria-label="Document type"
-          value={f.type}
-          onChange={(e) => set({ type: (e.target as HTMLSelectElement).value })}
-        >
-          <option value="">Any type</option>
-          <option value="none">Without type</option>
-          {docTypes.value.map((t) => (
-            <option value={t.id}>{t.name}</option>
-          ))}
-        </select>
-        {(storagePaths.value.length > 0 || f.storage) && (
+        <div class="search">
+          <input
+            type="search"
+            placeholder="Search text, title:tax, “exact words”, inv*"
+            value={q}
+            onInput={(e) => setQ((e.target as HTMLInputElement).value)}
+            aria-label="Search"
+            list="search-words"
+            autocomplete="off"
+          />
+          <datalist id="search-words">
+            {words.map((w) => (
+              <option key={w} value={w} />
+            ))}
+          </datalist>
+          <button class="primary">Search</button>
+          <button type="button" aria-expanded={more} onClick={() => setMore(!more)}>
+            <Icon name="filter" /> More filters
+          </button>
+          {can("add_savedview") && (
+            <button type="button" onClick={saveView} title="Save the current filters as a view">
+              <Icon name="view" /> Save view
+            </button>
+          )}
+        </div>
+        <div class="pickers">
           <select
-            aria-label="Storage path"
-            value={f.storage}
-            onChange={(e) => set({ storage: (e.target as HTMLSelectElement).value })}
+            aria-label="Tag"
+            value=""
+            onChange={(e) => {
+              const el = e.target as HTMLSelectElement;
+              if (el.value) set({ tag: el.value === "none" ? "none" : addId(f.tag, el.value) });
+              el.value = "";
+            }}
           >
-            <option value="">Any storage path</option>
-            <option value="none">Without storage path</option>
-            {storagePaths.value.map((t) => (
-              <option value={t.id}>{t.name}</option>
+            <option value="">{f.tag ? "Add tag…" : "Any tag"}</option>
+            <option value="none">Without any tag</option>
+            {sorted(tags.value).map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.name}
+              </option>
             ))}
           </select>
-        )}
-        <select
-          aria-label="Sort"
-          value={ordering}
-          onChange={(e) => set({ ordering: (e.target as HTMLSelectElement).value })}
-        >
-          {/* a saved view may sort by a field this list does not offer */}
-          {!ORDER.some(([v]) => v === ordering) && <option value={ordering}>{ordering.replace(/^-/, "")}</option>}
-          {ORDER.filter(([v]) => ranked || v !== "-score").map(([v, l]) => (
-            <option value={v}>{l}</option>
-          ))}
-        </select>
-        <label class="inline">
-          <input
-            type="checkbox"
-            checked={f.inbox === "true"}
-            onChange={(e) => set({ inbox: (e.target as HTMLInputElement).checked ? "true" : "" })}
+          <One
+            label="Correspondent"
+            any="Any correspondent"
+            none="Without correspondent"
+            list={correspondents.value}
+            value={f.correspondent}
+            on={(correspondent) => set({ correspondent })}
           />
-          Inbox
-        </label>
-        <button class="primary">Search</button>
-        <button type="button" aria-expanded={more} onClick={() => setMore(!more)}>
-          More filters
-        </button>
-        {can("add_savedview") && (
-          <button type="button" onClick={saveView} title="Save the current filters as a view">
-            Save view
-          </button>
-        )}
+          <One
+            label="Document type"
+            any="Any type"
+            none="Without type"
+            list={docTypes.value}
+            value={f.type}
+            on={(type) => set({ type })}
+          />
+          {(storagePaths.value.length > 0 || f.storage) && (
+            <One
+              label="Storage path"
+              any="Any storage path"
+              none="Without storage path"
+              list={storagePaths.value}
+              value={f.storage}
+              on={(storage) => set({ storage })}
+            />
+          )}
+        </div>
       </form>
       {more && <MoreFilters key={f.cf} f={f} set={set} />}
       <ActiveFilters f={f} more={similar} set={set} />
       {sel.size > 0 && (
         <div class="bulk" role="toolbar" aria-label="Bulk actions">
-          <b>{sel.size} selected</b>
+          <b>
+            {sel.size} selected{" "}
+            <button class="quiet" onClick={() => setSel(new Set())}>
+              Clear
+            </button>
+          </b>
           {can("change_document") && (
             <>
               <Pick label="Add tag" list={tags.value} on={(tag) => bulk("add_tag", { tag })} />
@@ -345,85 +411,179 @@ export default function Documents({ path }: { path: string }) {
           }}
         />
       )}
-      <div class={busy ? "busy" : ""}>
-        <div class="table">
-          <table class="docs">
-            <thead>
-              <tr>
-                <th class="check">
-                  <input
-                    type="checkbox"
-                    aria-label="Select all"
-                    checked={!!data && data.results.length > 0 && sel.size === data.results.length}
-                    onChange={(e) =>
-                      setSel(
-                        (e.target as HTMLInputElement).checked ? new Set(data?.results.map((d) => d.id)) : new Set(),
-                      )
-                    }
-                  />
-                </th>
-                {shows("preview") && <th></th>}
-                <th>Title</th>
-                {shows("correspondent") && <th>Correspondent</th>}
-                {shows("type") && <th>Type</th>}
-                {shows("tags") && <th>Tags</th>}
-                <th>Created</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data?.results.map((d) => (
-                <tr key={d.id} class={sel.has(d.id) ? "sel" : ""}>
-                  <td class="check">
-                    <input
-                      type="checkbox"
-                      aria-label={`Select ${d.title}`}
-                      checked={sel.has(d.id)}
-                      onChange={() => toggle(d.id)}
-                    />
-                  </td>
-                  {shows("preview") && (
-                    <td>
-                      <Thumb id={d.id} title="" />
-                    </td>
-                  )}
-                  <td>
-                    <Link href={`/documents/${d.id}`}>{d.title}</Link>
-                    {d.__search_hit__ && (
-                      <div class="hl" dangerouslySetInnerHTML={{ __html: sanitizeHl(d.__search_hit__.highlights) }} />
-                    )}
-                  </td>
-                  {shows("correspondent") && <td>{nameOf(correspondents.value, d.correspondent)}</td>}
-                  {shows("type") && <td>{nameOf(docTypes.value, d.document_type)}</td>}
-                  {shows("tags") && (
-                    <td>
-                      {d.tags.map((t) => {
-                        const tg = tags.value.find((x) => x.id === t);
-                        return (
-                          <span key={t} class="tag" style={{ background: tg?.color, color: tg?.text_color }}>
-                            {tg?.name ?? `#${t}`}
-                          </span>
-                        );
-                      })}
-                    </td>
-                  )}
-                  <td class="nowrap">{fmtDate(d.created_date)}</td>
-                </tr>
-              ))}
-              {data && !data.results.length && (
-                <tr>
-                  <td colspan={7} class="muted">
-                    No documents match.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+      <div class="listhead">
+        <label class="inline">
+          <input
+            type="checkbox"
+            aria-label="Select all"
+            disabled={!data?.results.length}
+            checked={!!data && data.results.length > 0 && sel.size === data.results.length}
+            onChange={(e) =>
+              setSel((e.target as HTMLInputElement).checked ? new Set(data?.results.map((d) => d.id)) : new Set())
+            }
+          />
+          Select all
+        </label>
+        <span class="muted" role="status">
+          {data && (data.count === 1 ? "1 document" : `${data.count.toLocaleString()} documents`)}
+        </span>
+        <select
+          aria-label="Sort"
+          value={ordering}
+          onChange={(e) => set({ ordering: (e.target as HTMLSelectElement).value })}
+        >
+          {!ORDER.some(([v]) => v === ordering) && <option value={ordering}>{orderName(ordering)}</option>}
+          {ORDER.filter(([v]) => ranked || v !== "-score").map(([v, l]) => (
+            <option key={v} value={v}>
+              {l}
+            </option>
+          ))}
+        </select>
+        <Seg
+          label="Show as"
+          value={listView}
+          options={[
+            ["table", <Icon key="i" name="list" />, "Table"],
+            ["cards", <Icon key="i" name="grid" />, "Cards"],
+          ]}
+          onChange={(v) => void attempt(() => setPrefs({ listView: v }))}
+        />
       </div>
-      {data && <Pager page={page} count={data.count} size={SIZE} onPage={(n) => set({ page: String(n) })} />}
+      <div class={`thumbs-${thumbs}${busy ? " busy" : ""}`}>
+        {data && !data.results.length ? (
+          <p class="empty muted">No documents match.</p>
+        ) : listView === "cards" ? (
+          <ul class="tiles">
+            {data?.results.map((d) => (
+              <li key={d.id} class={sel.has(d.id) ? "sel" : ""}>
+                <input
+                  type="checkbox"
+                  aria-label={`Select ${d.title}`}
+                  checked={sel.has(d.id)}
+                  onChange={() => toggle(d.id)}
+                />
+                {columns.includes("preview") && (
+                  <Link href={`/documents/${d.id}`} class="sheet" title={d.title}>
+                    <Thumb id={d.id} title="" />
+                  </Link>
+                )}
+                {columns
+                  .filter((c) => c !== "preview")
+                  .map((c) => {
+                    const inside = cell(d, c);
+                    return (
+                      inside != null && (
+                        <div key={c} class={classOf(c)} title={c === "title" ? undefined : headOf(c)}>
+                          {/* a bare number or yes says nothing without its name */}
+                          {(c.startsWith("cf:") || ["asn", "pages", "added", "modified"].includes(c)) && (
+                            <span class="muted">{headOf(c)}: </span>
+                          )}
+                          {inside}
+                        </div>
+                      )
+                    );
+                  })}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <div class="table">
+            <table class="docs">
+              <thead>
+                <tr>
+                  <th class="check">
+                    <span class="sr">Selected</span>
+                  </th>
+                  {columns.map((c) => (
+                    <HeadCell key={c} c={c} ordering={ordering} onSort={(o) => set({ ordering: o })} />
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {data?.results.map((d) => (
+                  <tr key={d.id} class={sel.has(d.id) ? "sel" : ""}>
+                    <td class="check">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${d.title}`}
+                        checked={sel.has(d.id)}
+                        onChange={() => toggle(d.id)}
+                      />
+                    </td>
+                    {columns.map((c) => (
+                      <td key={c} class={classOf(c)} data-label={headOf(c)}>
+                        {cell(d, c)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+      {data && data.count > 0 && (
+        <Pager
+          page={page}
+          count={data.count}
+          size={pageSize}
+          onPage={(n) => set({ page: String(n) })}
+          onSize={(n) => {
+            // the page of the same number would show other documents
+            if (page > 1) set({ page: "" });
+            void attempt(() => setPrefs({ pageSize: n }));
+          }}
+        />
+      )}
     </>
   );
 }
+
+/** The heading of a column. Where the server can sort by it, a click does, and a second one turns the order round. */
+function HeadCell({ c, ordering, onSort }: { c: Column; ordering: string; onSort: (o: string) => void }) {
+  const by = COLUMNS.find(([k]) => k === c)?.[2];
+  const name = c === "preview" ? <span class="sr">Preview</span> : headOf(c);
+  if (!by) return <th class={classOf(c)}>{name}</th>;
+  const down = ordering === `-${by}`;
+  const on = down || ordering === by;
+  // the newest and the highest number first, names from A
+  const first = ["created", "added", "modified", "page_count", "archive_serial_number"].includes(by) ? `-${by}` : by;
+  return (
+    <th class={classOf(c)} aria-sort={on ? (down ? "descending" : "ascending") : undefined}>
+      <button type="button" class="sorter" onClick={() => onSort(on ? (down ? by : `-${by}`) : first)}>
+        {name}
+        {on && <Icon name={down ? "down" : "up"} />}
+      </button>
+    </th>
+  );
+}
+
+/** One of a list, any, or none. */
+const One = ({
+  label,
+  any,
+  none,
+  list,
+  value,
+  on,
+}: {
+  label: string;
+  any: string;
+  none: string;
+  list: Entity[];
+  value: string;
+  on: (v: string) => void;
+}) => (
+  <select aria-label={label} value={value} onChange={(e) => on(e.currentTarget.value)}>
+    <option value="">{any}</option>
+    <option value="none">{none}</option>
+    {sorted(list).map((t) => (
+      <option key={t.id} value={t.id}>
+        {t.name}
+      </option>
+    ))}
+  </select>
+);
 
 /** The server only emits <span class="match">; escape everything else. */
 function sanitizeHl(s: string) {

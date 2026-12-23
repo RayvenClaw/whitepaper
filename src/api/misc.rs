@@ -284,9 +284,10 @@ pub async fn ui_settings(State(st): State<AppState>, u: AuthUser) -> ApiResult<J
         .unwrap_or_else(|| json!({}));
     // server-provided keys that clients read from `settings` (paperless-ngx UiSettingsView)
     settings["update_checking"]["backend_setting"] = "default".into();
-    settings["trash_delay"] = st.cfg.empty_trash_delay_days.into();
+    settings["trash_delay"] = st.cfg.empty_trash_delay_days().into();
     settings["version"] = st.cfg.compat_version.clone().into();
-    settings["app_title"] = settings.get("app_title").cloned().unwrap_or(Value::Null);
+    // the archive's name is the server's, not the account's
+    settings["app_title"] = app_config(&st).await?["app_title"].take();
     settings["app_logo"] = settings.get("app_logo").cloned().unwrap_or(Value::Null);
     settings["auditlog_enabled"] = true.into();
     settings["remote_ocr"] = json!({"configured": false, "mode": "always"});
@@ -2019,6 +2020,7 @@ pub async fn config_reset(State(st): State<AppState>, u: AuthUser) -> ApiResult<
     crate::sql::query("DELETE FROM meta WHERE key = 'app_config'")
         .execute(&st.pool)
         .await?;
+    st.cfg.choose(&Value::Null);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2038,6 +2040,12 @@ pub async fn mail_test() -> Json<Value> {
 
 /// Every setting is null until an administrator sets it, as in paperless-ngx.
 const CONFIG_KEYS: &[&str] = &[
+    // environment variables in paperless-ngx, settings here
+    "filename_format",
+    "empty_trash_delay",
+    "consumer_recursive",
+    "consumer_subdirs_as_tags",
+    // from here on as in paperless-ngx
     "user_args",
     "barcode_tag_mapping",
     "llm_embedding_api_key",
@@ -2085,26 +2093,54 @@ const CONFIG_KEYS: &[&str] = &[
     "llm_request_timeout",
 ];
 
-pub async fn config_list(State(st): State<AppState>, _u: AuthUser) -> ApiResult<Json<Value>> {
-    let mut c = app_config(&st).await?;
-    mask_secrets(&mut c);
-    Ok(Json(json!([c])))
+/// Facts for the settings page, answered to administrators and never stored.
+const CONFIG_FACTS: &[&str] = &["environment", "ocr_languages"];
+
+async fn installed_languages() -> Option<Vec<String>> {
+    static KNOWN: tokio::sync::OnceCell<Vec<String>> = tokio::sync::OnceCell::const_new();
+    let found = KNOWN.get_or_try_init(|| async {
+        let mut l = tokio::task::spawn_blocking(crate::ocr::installed_languages).await??;
+        // finds out which way up a page is, reads nothing
+        l.retain(|l| l != "osd");
+        anyhow::Ok(l)
+    });
+    found.await.ok().cloned()
 }
-/// The configuration with its secrets.
-async fn app_config(st: &AppState) -> ApiResult<Value> {
+async fn config_answer(st: &AppState, u: &AuthUser, mut c: Value) -> Value {
+    mask_secrets(&mut c);
+    if u.is_superuser {
+        c["environment"] = st.cfg.environment();
+        c["ocr_languages"] = json!(installed_languages().await);
+    }
+    c
+}
+pub async fn config_list(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
+    let c = app_config(&st).await?;
+    Ok(Json(json!([config_answer(&st, &u, c).await])))
+}
+/// Lets the stored configuration take effect; call it once the database is open.
+pub async fn load_config(st: &AppState) -> anyhow::Result<()> {
+    let stored = stored_config(st).await?;
+    st.cfg.choose(&stored.unwrap_or_default());
+    Ok(())
+}
+async fn stored_config(st: &AppState) -> anyhow::Result<Option<Value>> {
     let stored: Option<String> =
         crate::sql::scalar("SELECT value FROM meta WHERE key = 'app_config'")
             .fetch_optional(&st.pool)
             .await?;
+    Ok(stored.and_then(|s| serde_json::from_str(&s).ok()))
+}
+/// The configuration with its secrets.
+async fn app_config(st: &AppState) -> ApiResult<Value> {
+    let stored = stored_config(st).await?;
     // every setting is null until an administrator sets it (values then override the environment/defaults), as in paperless-ngx
     let mut base = json!({"id": 1, "externally_configured_variables": ["PAPERLESS_OCR_LANGUAGE", "PAPERLESS_OCR_MODE", "PAPERLESS_DATA_DIR", "PAPERLESS_MEDIA_ROOT", "PAPERLESS_CONSUMPTION_DIR"]});
     for k in CONFIG_KEYS {
         base[*k] = Value::Null;
     }
-    if let (Some(s), Some(o)) = (
-        stored.and_then(|s| serde_json::from_str::<Value>(&s).ok()),
-        base.as_object_mut(),
-    ) && let Some(m) = s.as_object()
+    if let (Some(s), Some(o)) = (stored, base.as_object_mut())
+        && let Some(m) = s.as_object()
     {
         for (k, v) in m {
             o.insert(k.clone(), v.clone());
@@ -2120,17 +2156,27 @@ pub async fn config_patch(
     if !u.is_superuser {
         return Err(ApiError::forbidden());
     }
+    // read, changed and written back as one step: the settings page sends each choice by itself
+    static CHANGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = CHANGING.lock().await;
     let mut c = app_config(&st).await?;
     if let (Some(co), Some(bo)) = (c.as_object_mut(), b.as_object()) {
+        let languages = installed_languages().await;
         for (k, v) in bo {
-            if k != "id" && !is_masked(k, v) {
-                co.insert(k.clone(), v.clone());
+            if k == "id" || CONFIG_FACTS.contains(&k.as_str()) || is_masked(k, v) {
+                continue;
             }
+            // what is there already may stay: a client sends back everything it was given
+            if co.get(k) != Some(v) {
+                crate::config::check_choice(k, v, languages.as_deref())
+                    .map_err(|e| ApiError::field(k, &e))?;
+            }
+            co.insert(k.clone(), v.clone());
         }
     }
     crate::sql::query("INSERT INTO meta (key, value) VALUES ('app_config', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(c.to_string()).execute(&st.pool).await?;
-    mask_secrets(&mut c);
-    Ok(Json(c))
+    st.cfg.choose(&c);
+    Ok(Json(config_answer(&st, &u, c).await))
 }
 pub async fn config_get(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
     let Json(v) = config_list(State(st), u).await?;

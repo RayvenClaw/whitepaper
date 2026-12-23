@@ -2,6 +2,7 @@
 import { useState } from "preact/hooks";
 import type { Entity } from "./api";
 import { CfInput, cfOps, describeCf } from "./cf";
+import { sorted } from "./prefs";
 import { describeRule, type Filters, formatExtra, NO_FILTERS, parseCf, parseExtra } from "./rules";
 import { correspondents, customFields, docTypes, nameOf, storagePaths, tags } from "./session";
 import { fmtDate } from "./ui";
@@ -51,7 +52,7 @@ export function MoreFilters({ f, set }: { f: Filters; set: Change }) {
           }}
         >
           <option value="">Choose…</option>
-          {tags.value.map((t) => (
+          {sorted(tags.value).map((t) => (
             <option key={t.id} value={t.id}>
               {t.name}
             </option>
@@ -122,11 +123,19 @@ export function MoreFilters({ f, set }: { f: Filters; set: Change }) {
           )}
         </form>
       )}
+      <label class="inline">
+        <input
+          type="checkbox"
+          checked={f.inbox === "true"}
+          onChange={(e) => set({ inbox: e.currentTarget.checked ? "true" : "" })}
+        />
+        In the inbox
+      </label>
     </div>
   );
 }
 
-/** Every filter in effect that the search row does not show by itself, each with a way to drop it. */
+/** Every filter in effect, each with a way to drop it: on a phone the filters themselves are folded away. */
 export function ActiveFilters({
   f,
   more,
@@ -146,6 +155,16 @@ export function ActiveFilters({
   else for (const t of split(f.tag)) chips.push([`Tag: ${nameOf(tags.value, Number(t))}`, { tag: without(f.tag, t) }]);
   for (const t of split(f.notag))
     chips.push([`Without tag: ${nameOf(tags.value, Number(t))}`, { notag: without(f.notag, t) }]);
+  for (const [key, list, label] of [
+    ["correspondent", correspondents, "correspondent"],
+    ["type", docTypes, "type"],
+    ["storage", storagePaths, "storage path"],
+  ] as const) {
+    const v = f[key];
+    const named = `${label[0].toUpperCase()}${label.slice(1)}: ${nameOf(list.value, Number(v))}`;
+    if (v) chips.push([v === "none" ? `Without ${label}` : named, { [key]: "" }]);
+  }
+  if (f.inbox === "true") chips.push(["In the inbox", { inbox: "" }]);
   if (f.from) chips.push([`From ${fmtDate(f.from)}`, { from: "" }]);
   if (f.to) chips.push([`Until ${fmtDate(f.to)}`, { to: "" }]);
   const cf = parseCf(f.cf);
@@ -165,8 +184,7 @@ export function ActiveFilters({
       : v;
     chips.push([`${rule.label}${names ? `: ${names}` : ""}`, rest]);
   }
-  const any = chips.length > 0 || f.query || f.correspondent || f.type || f.storage || f.inbox;
-  if (!any) return null;
+  if (!chips.length && !f.query) return null;
   return (
     <div class="chips active-filters" role="group" aria-label="Active filters">
       {chips.map(([label, patch, bad]) => (

@@ -878,7 +878,7 @@ pub async fn metadata(
         "archive_checksum": r.get::<Option<String>,_>("archive_checksum"),
         "archive_media_filename": arch,
         "original_filename": r.get::<Option<String>,_>("original_filename"),
-        "lang": st.cfg.ocr_language,
+        "lang": st.cfg.ocr_language(),
         "archive_size": arch.as_ref().and_then(|a| size(&st.cfg.archive_dir().join(a))),
         "archive_metadata": [],
         "barcodes": [],

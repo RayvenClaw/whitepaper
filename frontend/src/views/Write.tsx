@@ -1,10 +1,10 @@
 // Memos and letters: written here, made into a PDF by the server, filed like any other document.
 import { useEffect, useRef, useState } from "preact/hooks";
-import { AboutFields } from "../about";
+import { AboutFields, LookFields } from "../about";
 import { isoDay, type Letter, longDate, lost, type Memo, makePdf, pdfName, readNote } from "../notes";
-import { type About, type Look, prefs, setPrefs, type Template } from "../prefs";
+import { type About, byName, type Look, nameIn, prefs, setPrefs, type Template } from "../prefs";
 import { navigate, params, path } from "../router";
-import { attempt, errMsg, Modal, toast } from "../ui";
+import { attempt, errMsg, Head, Link, Modal, Tabs, toast } from "../ui";
 import { upload } from "../uploads";
 
 type Kind = "memo" | "letter";
@@ -39,20 +39,20 @@ export default function Write() {
   const kind: Kind = params(path.value).get("kind") === "letter" ? "letter" : "memo";
   return (
     <>
-      <h1>Write</h1>
-      <div class="tabs" role="tablist">
-        {(["memo", "letter"] as const).map((k) => (
-          <button
-            key={k}
-            role="tab"
-            aria-selected={kind === k}
-            class={kind === k ? "on" : ""}
-            onClick={() => navigate(`/write?kind=${k}`)}
-          >
-            {k === "memo" ? "Memo" : "Letter"}
-          </button>
-        ))}
-      </div>
+      <Head title="Write">
+        <Link href="/settings/writing" class="button">
+          Templates and addresses
+        </Link>
+      </Head>
+      <Tabs
+        label="What to write"
+        tabs={[
+          ["memo", "Memo"],
+          ["letter", "Letter"],
+        ]}
+        value={kind}
+        onChange={(k) => navigate(`/write?kind=${k}`)}
+      />
       <Editor key={kind} kind={kind} />
     </>
   );
@@ -202,9 +202,10 @@ function Editor({ kind }: { kind: Kind }) {
           Text
           <textarea rows={14} required value={d.text} onInput={(e) => change({ text: e.currentTarget.value })} />
         </label>
-        <p class="muted">
-          <code># Heading</code> <code>- list</code> <code>- [ ] box to tick</code> <code>**bold**</code>{" "}
-          <code>--- line</code>
+        <p class="muted marks">
+          {["# Heading", "- list", "- [ ] box to tick", "**bold**", "--- line"].map((x) => (
+            <code key={x}>{x}</code>
+          ))}
         </p>
         {missing && (
           <p class="err" role="alert">
@@ -269,41 +270,6 @@ function Editor({ kind }: { kind: Kind }) {
   );
 }
 
-function LookFields({ look, onChange }: { look: Look; onChange: (l: Look) => void }) {
-  return (
-    <div class="about">
-      <label>
-        Font
-        <select value={look.font} onChange={(e) => onChange({ ...look, font: e.currentTarget.value as Look["font"] })}>
-          <option value="sans">Sans</option>
-          <option value="serif">Serif</option>
-          <option value="mono">Monospace</option>
-        </select>
-      </label>
-      <label>
-        Size
-        <select value={look.size} onChange={(e) => onChange({ ...look, size: Number(e.currentTarget.value) })}>
-          {[9, 10, 11, 12, 13, 14, 16].map((n) => (
-            <option key={n} value={n}>
-              {n} pt
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        Paper
-        <select
-          value={look.us_letter ? "letter" : "a4"}
-          onChange={(e) => onChange({ ...look, us_letter: e.currentTarget.value === "letter" })}
-        >
-          <option value="a4">A4</option>
-          <option value="letter">US Letter</option>
-        </select>
-      </label>
-    </div>
-  );
-}
-
 function Templates({
   kind,
   title,
@@ -362,13 +328,10 @@ function Templates({
   );
 }
 
-const nameIn = (address: string) => address.split("\n")[0].trim();
-
 function Addresses({ value, onUse }: { value: string; onUse: (a: string) => void }) {
   const [open, setOpen] = useState(false);
   const list = prefs().contacts;
-  const store = (l: string[]) =>
-    attempt(() => setPrefs({ contacts: [...l].sort((a, b) => nameIn(a).localeCompare(nameIn(b))) }));
+  const store = (l: string[]) => attempt(() => setPrefs({ contacts: byName(l) }));
   const known = list.includes(value.trim());
   return (
     <div class="row">
