@@ -518,7 +518,12 @@ fn turned_size(src: &Src, img: &DynamicImage) -> Option<(f32, f32)> {
 
 /// How to cut a page that was just recognised, if it does not fit. `img` is the page as recognised, which
 /// may be turned; the corners are those of `src`.
-fn look_for_paper(src: &Src, o: &ocr::PageOcr, img: &DynamicImage, read: bool) -> Option<Corners> {
+fn look_for_paper(
+    src: &Src,
+    o: &ocr::PageOcr,
+    img: &DynamicImage,
+    eng: Option<&Engine>,
+) -> Option<Corners> {
     let (w, h) = (img.width() as f32, img.height() as f32);
     let marks: Vec<sheet::Mark> = o
         .words
@@ -529,7 +534,16 @@ fn look_for_paper(src: &Src, o: &ocr::PageOcr, img: &DynamicImage, read: bool) -
             at: sheet::unturn(((m.x + m.w / 2.0) / w, (m.y + m.h / 2.0) / h), o.turns),
         })
         .collect();
-    sheet::propose(&src.img, read.then_some(&marks))
+    let c = sheet::propose(&src.img, eng.map(|_| marks.as_slice()))?;
+    // large type on a coloured ground is easily missed next to a page full of text: look there alone
+    if let Some(e) = eng {
+        let rest = sheet::around(&turned(&src.img, o.turns), &sheet::turn(&c, o.turns as i64));
+        let words = e.glance(&rest).unwrap_or_default();
+        if sheet::has_text(words.iter().map(|w| (w.text.as_str(), w.conf))) {
+            return None;
+        }
+    }
+    Some(c)
 }
 
 /// Placeholder thumbnail for documents we cannot rasterise: a page with grey "text lines".
@@ -738,7 +752,7 @@ pub fn extract(
                         let (o, img, jpeg) = ocr_page(&src, &mut notes);
                         if is_picture
                             && !known.contains_key(num)
-                            && let Some(c) = look_for_paper(&src, &o, &img, eng.is_some())
+                            && let Some(c) = look_for_paper(&src, &o, &img, eng.as_deref())
                         {
                             crops.push((*num, c));
                         }
@@ -790,7 +804,7 @@ pub fn extract(
                 let s = cut_as_wanted(page, s, &mut notes);
                 let (o, img, jpeg) = ocr_page(&s, &mut notes);
                 if !known.contains_key(&page)
-                    && let Some(c) = look_for_paper(&s, &o, &img, eng.is_some())
+                    && let Some(c) = look_for_paper(&s, &o, &img, eng.as_deref())
                 {
                     crops.push((page, c));
                 }

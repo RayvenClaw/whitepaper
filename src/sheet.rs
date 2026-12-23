@@ -43,9 +43,7 @@ pub fn propose(img: &DynamicImage, words: Option<&[Mark]>) -> Option<Corners> {
     // words, not the grain of a table that was taken for some
     let words: Option<Vec<(f32, f32)>> = words.map(|w| {
         w.iter()
-            .filter(|m| {
-                m.conf >= 0.75 && m.text.chars().filter(|c| c.is_alphanumeric()).count() >= 3
-            })
+            .filter(|m| is_word(m.text, m.conf))
             .map(|m| m.at)
             .collect()
     });
@@ -55,13 +53,58 @@ pub fn propose(img: &DynamicImage, words: Option<&[Mark]>) -> Option<Corners> {
             .zip(WHOLE)
             .all(|(p, q)| (p.0 - q.0).abs() < NEAR && (p.1 - q.1).abs() < NEAR)
     };
+    let paper = |c: &Corners, sides| is_paper(&small, c, sides, words.as_deref());
     // a band of colour at one side is a letterhead; only a black one is a margin
-    [(detect(&small), 2), (dark_margins(&small), 1)]
+    sheets(&small)
         .into_iter()
-        .filter_map(|(c, sides)| Some((c?, sides)))
-        .find(|(c, sides)| !fits(c) && is_paper(&small, c, *sides, words.as_deref()))
-        .map(|(c, _)| c)
+        // the page itself: what else has four corners is something on it
+        .take_while(|c| !fits(c))
+        .find(|c| paper(c, 2))
+        .or_else(|| dark_margins(&small).filter(|c| !fits(c) && paper(c, 1)))
         .or_else(|| crooked(img, words.as_deref()))
+}
+
+/// What lies around the part to keep, at a size quick to read; the part itself is painted over. Where
+/// this has text on it, the proposal would cut off a piece of the page.
+pub fn around(img: &DynamicImage, c: &Corners) -> GrayImage {
+    let mut g = imageops::grayscale(&shrink(img, 1600));
+    let (w, h) = (g.width() as f32, g.height() as f32);
+    // a little more than the part, so that its rim does not stay as a line
+    let mid = (
+        c.iter().map(|p| p.0).sum::<f32>() / 4.0,
+        c.iter().map(|p| p.1).sum::<f32>() / 4.0,
+    );
+    let q = c.map(|p| {
+        let grow = |v: f32, m: f32| m + (v - m) * 1.04;
+        (grow(p.0, mid.0), grow(p.1, mid.1))
+    });
+    let within = |x: f32, y: f32| {
+        (0..4).all(|i| {
+            let (a, b) = (q[i], q[(i + 1) % 4]);
+            (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0) > 0.0
+        })
+    };
+    let (mut rest, mut inside) = (vec![], vec![]);
+    for (x, y, p) in g.enumerate_pixels() {
+        match within(x as f32 / w, y as f32 / h) {
+            true => inside.push((x, y)),
+            false => rest.push(p.0[0] as i32),
+        }
+    }
+    let ground = median(&mut rest).unwrap_or(255) as u8;
+    for (x, y) in inside {
+        g.put_pixel(x, y, image::Luma([ground]));
+    }
+    g
+}
+
+/// Two words nobody doubts. Fewer may be the grain of a table.
+pub fn has_text<'a>(words: impl Iterator<Item = (&'a str, f32)>) -> bool {
+    words.filter(|(t, conf)| is_word(t, *conf)).take(2).count() == 2
+}
+
+fn is_word(text: &str, conf: f32) -> bool {
+    conf >= 0.75 && text.chars().filter(|c| c.is_alphanumeric()).count() >= 3
 }
 
 /// The part of a page between the corners, as a page of its own.
@@ -158,7 +201,7 @@ fn is_paper(small: &RgbImage, c: &Corners, free: usize, words: Option<&[(f32, f3
                     .filter_map(|d| at(x + into.0 * d as f32, y + into.1 * d as f32))
                     .max_by_key(|p| p.iter().sum::<i32>())
             };
-            // `detect` stays a little inside of the edge
+            // `sheets` stays a little inside of the edge
             let (Some(i), Some(o)) = (ground(2, 14), ground(-24, -10)) else {
                 continue;
             };
@@ -333,12 +376,12 @@ fn plausible(q: &[(f32, f32); 4]) -> bool {
     })
 }
 
-/// Find the sheet of paper. `None` if nothing in the photo looks like one.
-fn detect(small: &RgbImage) -> Option<Corners> {
+/// What in a photo looks like a sheet of paper, the most likely one first.
+fn sheets(small: &RgbImage) -> Vec<Corners> {
     let gray = gaussian_blur_f32(&imageops::grayscale(small), 1.5);
     let (w, h) = gray.dimensions();
     if w < 50 || h < 50 {
-        return None;
+        return vec![];
     }
     let edges = canny(&gray, 15.0, 45.0);
     // closes gaps where the edge is faint
@@ -377,7 +420,7 @@ fn detect(small: &RgbImage) -> Option<Corners> {
         }
     }
 
-    let mut best: Option<(f32, [(f32, f32); 4])> = None;
+    let mut found: Vec<(f32, [(f32, f32); 4])> = vec![];
     for hull in shapes {
         if area_of(&hull) < 0.12 * all {
             continue;
@@ -391,30 +434,37 @@ fn detect(small: &RgbImage) -> Option<Corners> {
         }
         let area = contour_area(&q.map(|p| Point::new(p.0 as f64, p.1 as f64))) as f32;
         // the area must really have that shape, and its sides must lie on edges of the photo
-        if !(0.9..1.12).contains(&(area_of(&hull) as f32 / area)) {
+        let shape = area_of(&hull) as f32 / area;
+        if !(0.9..1.12).contains(&shape) {
             continue;
         }
+        // where paper and table are alike the edge is faint; then the shape must be right to the point
         let support = support(&thick, &q);
-        if support < 0.6 {
+        if support
+            < if (shape - 1.0).abs() < 0.03 {
+                0.42
+            } else {
+                0.6
+            }
+        {
             continue;
         }
-        let score = area * support * support;
-        if best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, q));
-        }
+        found.push((area * support * support, q));
     }
-    let (_, q) = best?;
-    // a little inside: a rim of table looks worse than a hair less paper
-    let c = (
-        q.iter().map(|p| p.0).sum::<f32>() / 4.0,
-        q.iter().map(|p| p.1).sum::<f32>() / 4.0,
-    );
-    let q = q.map(|p| {
-        let k = 1.0 - 6.0 / dist(p, c).max(25.0);
-        (c.0 + (p.0 - c.0) * k, c.1 + (p.1 - c.1) * k)
-    });
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
     let f = |v: f32, m: u32| (v / (m - 1) as f32).clamp(0.0, 1.0);
-    Some(q.map(|p| (f(p.0, w), f(p.1, h))))
+    let inside = |q: [(f32, f32); 4]| {
+        // a little: a rim of table looks worse than a hair less paper
+        let c = (
+            q.iter().map(|p| p.0).sum::<f32>() / 4.0,
+            q.iter().map(|p| p.1).sum::<f32>() / 4.0,
+        );
+        q.map(|p| {
+            let k = 1.0 - 4.0 / dist(p, c).max(25.0);
+            (f(c.0 + (p.0 - c.0) * k, w), f(c.1 + (p.1 - c.1) * k, h))
+        })
+    };
+    found.into_iter().map(|(_, q)| inside(q)).collect()
 }
 
 /// Leave out the corner that matters least until four are left. Whether the result still has the
@@ -627,6 +677,9 @@ pub mod tests {
             .fold(0.0, f32::max)
     }
 
+    fn detect(small: &RgbImage) -> Option<Corners> {
+        sheets(small).first().copied()
+    }
     fn small(img: &RgbImage) -> RgbImage {
         shrink(&DynamicImage::ImageRgb8(img.clone()), WORK_SIDE)
     }
@@ -763,6 +816,28 @@ pub mod tests {
         );
         assert!(out.width() * out.height() <= 400 * 300);
         assert!((out.width() as f32 / out.height() as f32 - 4.0 / 3.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn only_what_is_around_the_part_is_looked_at() {
+        let mut img = RgbImage::from_pixel(1000, 1000, Rgb([200; 3]));
+        for x in 0..1000 {
+            img.put_pixel(x, 50, Rgb([0; 3]));
+            img.put_pixel(x, 500, Rgb([0; 3]));
+        }
+        let c = [(0.2, 0.2), (0.8, 0.2), (0.8, 0.8), (0.2, 0.8)];
+        let g = around(&DynamicImage::ImageRgb8(img), &c);
+        let at = |x, y| g.get_pixel(x, y).0[0];
+        assert_eq!((at(500, 50), at(100, 500), at(500, 500)), (0, 0, 200));
+        assert!(has_text(
+            [("Sommerfest", 0.9), ("im", 0.9), ("Garten", 0.9)].into_iter()
+        ));
+        assert!(!has_text(
+            [("Sommerfest", 0.9), ("im", 0.9), ("~|", 0.9)].into_iter()
+        ));
+        assert!(!has_text(
+            [("Sommerfest", 0.4), ("Garten", 0.9)].into_iter()
+        ));
     }
 
     #[test]

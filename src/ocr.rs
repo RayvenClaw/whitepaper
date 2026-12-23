@@ -131,13 +131,20 @@ impl Engine {
             .then_some((rotate as u32 / 90 % 4) as u8)
     }
 
-    /// OCR one page. When the result does not look like language, ask Tesseract's OSD whether the page
+    /// Is there text in a picture where none is expected? One pass, no turning.
+    pub fn glance(&self, img: &GrayImage) -> Result<Vec<Word>> {
+        Ok(self.run(img, 100)?.words)
+    }
+
+    /// OCR one page. When the result does not look like language or its lines run up or down, ask Tesseract's OSD whether the page
     /// is rotated and, if so, re-run on the corrected page.
     /// Returns the OCR result and the clockwise quarter turns applied to the input.
     pub fn recognize(&self, img: &DynamicImage, dpi: u32) -> Result<(PageOcr, u8)> {
         let gray = img.to_luma8();
         let first = self.run(&gray, dpi)?;
-        if first.confidence >= 0.6 && plausibility(&first.text) >= 0.5 {
+        // Tesseract also reads lines that run up or down the page, and reads them well
+        let sideways = is_sideways(&first.words);
+        if !sideways && first.confidence >= 0.6 && plausibility(&first.text) >= 0.5 {
             return Ok((first, 0));
         }
         let Some(turns) = self.orientation(&gray, dpi).filter(|t| *t != 0) else {
@@ -149,11 +156,11 @@ impl Engine {
             _ => image::imageops::rotate270(&gray),
         };
         let second = self.run(&rotated, dpi)?;
-        Ok(if second.confidence > first.confidence {
-            (second, turns)
-        } else {
-            (first, 0)
-        })
+        let better = match sideways {
+            true => !is_sideways(&second.words) && second.confidence > first.confidence - 0.15,
+            false => second.confidence > first.confidence,
+        };
+        Ok(if better { (second, turns) } else { (first, 0) })
     }
 }
 
@@ -198,6 +205,15 @@ fn parse_tsv(tsv: &str) -> PageOcr {
         conf_sum / conf_n as f32 / 100.0
     };
     out
+}
+
+/// Words are wider than high, unless the page lies on its side.
+fn is_sideways(words: &[Word]) -> bool {
+    let long: Vec<&Word> = words
+        .iter()
+        .filter(|w| w.text.chars().filter(|c| c.is_alphabetic()).count() >= 4)
+        .collect();
+    long.len() >= 5 && long.iter().filter(|w| w.h > w.w).count() * 3 > long.len() * 2
 }
 
 const STOPWORDS: &[&str] = &[
@@ -326,6 +342,19 @@ mod tests {
         let (p, turns) = e.recognize(&img, 300).unwrap();
         assert_eq!(turns, 2);
         assert!(p.text.contains("Büroschränke"), "{}", p.text);
+    }
+
+    #[test]
+    fn sideways_pages_are_turned_upright() {
+        let Some(e) = tesseract_with_german() else {
+            return;
+        };
+        let upright = image::open("tests/fixtures/german_invoice.png").unwrap();
+        for (img, turns) in [(upright.rotate90(), 3), (upright.rotate270(), 1)] {
+            let (o, t) = e.recognize(&img, 200).unwrap();
+            assert_eq!(t, turns);
+            assert!(o.text.contains("Rechnung"), "{}", o.text);
+        }
     }
 
     #[test]
