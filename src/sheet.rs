@@ -53,13 +53,19 @@ pub fn propose(img: &DynamicImage, words: Option<&[Mark]>) -> Option<Corners> {
             .zip(WHOLE)
             .all(|(p, q)| (p.0 - q.0).abs() < NEAR && (p.1 - q.1).abs() < NEAR)
     };
-    let paper = |c: &Corners, sides| is_paper(&small, c, sides, words.as_deref());
+    let blurred = gaussian_blur_f32(&small, 1.5);
+    let paper = |c: &Corners, sides| is_paper(&blurred, c, sides, words.as_deref());
     // a band of colour at one side is a letterhead; only a black one is a margin
     sheets(&small)
         .into_iter()
         // the page itself: what else has four corners is something on it
         .take_while(|c| !fits(c))
         .find(|c| paper(c, 2))
+        .or_else(|| {
+            // one free side is enough if it leans: that is a photo and no column of a design
+            let free = |c: &Corners| if leans(c, &small) { 1 } else { 2 };
+            by_edges(&small, &blurred).filter(|c| !fits(c) && paper(c, free(c)))
+        })
         .or_else(|| dark_margins(&small).filter(|c| !fits(c) && paper(c, 1)))
         .or_else(|| crooked(img, words.as_deref()))
 }
@@ -94,6 +100,10 @@ pub fn around(img: &DynamicImage, c: &Corners) -> GrayImage {
     let ground = median(&mut rest).unwrap_or(255) as u8;
     for (x, y) in inside {
         g.put_pixel(x, y, image::Luma([ground]));
+    }
+    // light type on a dark ground is read worse than the other way round
+    if ground < 110 {
+        imageops::invert(&mut g);
     }
     g
 }
@@ -173,52 +183,193 @@ fn median(v: &mut [i32]) -> Option<i32> {
     v.get(v.len() / 2).copied()
 }
 
-/// Is that really a sheet with something else around it? A frame, a table or a picture on a page that
-/// fits looks alike, but has the same paper on both sides of its outline, or text around it.
-/// At least `free` of its sides must not be the border of the picture.
-fn is_paper(small: &RgbImage, c: &Corners, free: usize, words: Option<&[(f32, f32)]>) -> bool {
-    let blurred = gaussian_blur_f32(small, 1.5);
-    let (w, h) = (small.width() as f32, small.height() as f32);
-    let q = c.map(|p| (p.0 * (w - 1.0), p.1 * (h - 1.0)));
+/// What changes from the outer to the inner side of a line.
+struct Step {
+    /// The brightness inside, and how much brighter it is there.
+    inner: i32,
+    light: i32,
+    /// The largest difference of a channel.
+    colour: i32,
+}
+
+/// Compare both sides of a line that goes clockwise around a sheet, at these distances from it. `None` if
+/// there is nothing beyond it.
+fn step(
+    blurred: &RgbImage,
+    a: (f32, f32),
+    b: (f32, f32),
+    inside: (i32, i32),
+    outside: (i32, i32),
+) -> Option<Step> {
+    let (w, h) = (blurred.width() as f32, blurred.height() as f32);
     let at = |x: f32, y: f32| {
         (x >= 0.0 && y >= 0.0 && x < w && y < h)
             .then(|| blurred.get_pixel(x as u32, y as u32).0.map(|v| v as i32))
     };
+    let len = dist(a, b).max(1.0);
+    // to the right of the way around: into the sheet
+    let into = (-(b.1 - a.1) / len, (b.0 - a.0) / len);
+    let (mut inner, mut light, mut colour) = (vec![], vec![], vec![]);
+    for s in 0..60 {
+        let t = 0.05 + 0.9 * s as f32 / 59.0;
+        let (x, y) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        // the brightest nearby is the ground: lines of text next to the edge do not count
+        let ground = |(from, to): (i32, i32)| {
+            (from..to)
+                .step_by(2)
+                .filter_map(|d| at(x + into.0 * d as f32, y + into.1 * d as f32))
+                .max_by_key(|p| p.iter().sum::<i32>())
+        };
+        let (Some(i), Some(o)) = (ground(inside), ground(outside)) else {
+            continue;
+        };
+        let sum = |p: [i32; 3]| p.iter().sum::<i32>() / 3;
+        inner.push(sum(i));
+        light.push(sum(i) - sum(o));
+        colour.push((0..3).map(|k| (i[k] - o[k]).abs()).max().unwrap_or(0));
+    }
+    if light.len() < 30 {
+        return None;
+    }
+    Some(Step {
+        inner: median(&mut inner)?,
+        light: median(&mut light)?,
+        colour: median(&mut colour)?,
+    })
+}
+
+/// A sheet that nearly fills the photo, or reaches out of it, has no closed outline. Look for each of its
+/// sides by itself: a straight edge near the border with paper on the inner side and something darker or of
+/// another colour beyond it. A side that is not found is the border of the photo.
+fn by_edges(small: &RgbImage, blurred: &RgbImage) -> Option<Corners> {
+    let (w, h) = small.dimensions();
+    if w < 50 || h < 50 {
+        return None;
+    }
+    let edges = [imageops::grayscale(small), weakest(small)].map(|c| {
+        dilate(
+            &canny(&gaussian_blur_f32(&c, 1.5), 15.0, 45.0),
+            Norm::LInf,
+            1,
+        )
+    });
+    let hit = |x: f32, y: f32| {
+        let (x, y) = (x as u32, y as u32);
+        x < w && y < h && edges.iter().any(|e| e.get_pixel(x, y).0[0] > 0)
+    };
+    let (fw, fh) = ((w - 1) as f32, (h - 1) as f32);
+    let side = |i: usize| {
+        // the line that leaves the border by `p` at its start and by `q` at its end
+        let line = |p: f32, q: f32| match i {
+            0 => ((0.0, p), (fw, q)),
+            1 => ((fw - p, 0.0), (fw - q, fh)),
+            2 => ((fw, fh - p), (0.0, fh - q)),
+            _ => ((p, fh), (q, 0.0)),
+        };
+        let (deep, len) = if i.is_multiple_of(2) {
+            (fh, fw)
+        } else {
+            (fw, fh)
+        };
+        let reach = (deep * 0.3) as i32;
+        let slant = (len * 0.14) as i32;
+        let mut all = vec![];
+        for p in (4..reach).step_by(2) {
+            for q in ((p - slant).max(4)..(p + slant).min(reach)).step_by(2) {
+                let (a, b) = line(p as f32, q as f32);
+                let n = (0..100)
+                    .filter(|s| {
+                        let t = (*s as f32 + 0.5) / 100.0;
+                        hit(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+                    })
+                    .count();
+                if n >= 55 {
+                    all.push((n, a, b));
+                }
+            }
+        }
+        all.sort_by_key(|l| std::cmp::Reverse(l.0));
+        all.into_iter()
+            .take(60)
+            .find(|(_, a, b)| {
+                step(blurred, *a, *b, (5, 17), (-17, -4))
+                    .is_some_and(|s| s.colour >= 15 && s.light >= 8)
+            })
+            .map_or(line(0.0, 0.0), |(_, a, b)| (a, b))
+    };
+    let lines: [_; 4] = std::array::from_fn(side);
+    let mut q = [(0.0, 0.0); 4];
+    for (i, corner) in q.iter_mut().enumerate() {
+        let ((p, p2), (r, r2)) = (lines[(i + 3) % 4], lines[i]);
+        let (d, e) = ((p2.0 - p.0, p2.1 - p.1), (r2.0 - r.0, r2.1 - r.1));
+        let det = d.0 * e.1 - d.1 * e.0;
+        if det.abs() < 1.0 {
+            return None;
+        }
+        let t = ((r.0 - p.0) * e.1 - (r.1 - p.1) * e.0) / det;
+        *corner = (p.0 + d.0 * t, p.1 + d.1 * t);
+    }
+    plausible(&q).then(|| drawn_in(q, 3.0, w, h))
+}
+
+/// Does the left or the right side deviate from upright, by more than rounding can?
+fn leans(c: &Corners, small: &RgbImage) -> bool {
+    let off = |a: usize, b: usize| (c[a].0 - c[b].0).abs() * small.width() as f32;
+    off(0, 3).max(off(1, 2)) >= 5.0
+}
+
+/// Corners in pixels as fractions, moved a little inside: a rim of table looks worse than a hair less paper.
+fn drawn_in(q: [(f32, f32); 4], by: f32, w: u32, h: u32) -> Corners {
+    let f = |v: f32, m: u32| (v / (m - 1) as f32).clamp(0.0, 1.0);
+    let c = (
+        q.iter().map(|p| p.0).sum::<f32>() / 4.0,
+        q.iter().map(|p| p.1).sum::<f32>() / 4.0,
+    );
+    q.map(|p| {
+        let k = 1.0 - by / dist(p, c).max(25.0);
+        (f(c.0 + (p.0 - c.0) * k, w), f(c.1 + (p.1 - c.1) * k, h))
+    })
+}
+
+/// White paper and light wood are equally bright, but wood has little blue: the weakest channel tells them apart.
+fn weakest(img: &RgbImage) -> GrayImage {
+    GrayImage::from_fn(img.width(), img.height(), |x, y| {
+        let p = img.get_pixel(x, y).0;
+        image::Luma([p[0].min(p[1]).min(p[2])])
+    })
+}
+
+/// Is that really a sheet with something else around it? A frame, a table or a picture on a page that
+/// fits looks alike, but has the same paper on both sides of its outline, or text around it.
+/// At least `free` of its sides must not be the border of the picture.
+fn is_paper(blurred: &RgbImage, c: &Corners, free: usize, words: Option<&[(f32, f32)]>) -> bool {
+    let (w, h) = (blurred.width() as f32, blurred.height() as f32);
+    let q = c.map(|p| (p.0 * (w - 1.0), p.1 * (h - 1.0)));
     let (mut inner, mut brighter, mut sides, mut apart) = (vec![], vec![], 0usize, 0usize);
+    let mut banded = true;
     for i in 0..4 {
         let (a, b) = (q[i], q[(i + 1) % 4]);
-        let len = dist(a, b).max(1.0);
-        // to the right of the way around, which is clockwise: into the sheet
-        let into = (-(b.1 - a.1) / len, (b.0 - a.0) / len);
-        let (mut light, mut colour) = (vec![], vec![]);
-        for s in 0..60 {
-            let t = 0.05 + 0.9 * s as f32 / 59.0;
-            let (x, y) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-            // the brightest nearby is the ground: lines of text next to the edge do not count
-            let ground = |from: i32, to: i32| {
-                (from..to)
-                    .step_by(2)
-                    .filter_map(|d| at(x + into.0 * d as f32, y + into.1 * d as f32))
-                    .max_by_key(|p| p.iter().sum::<i32>())
-            };
-            // `sheets` stays a little inside of the edge
-            let (Some(i), Some(o)) = (ground(2, 14), ground(-24, -10)) else {
-                continue;
-            };
-            let sum = |p: [i32; 3]| p.iter().sum::<i32>() / 3;
-            inner.push(sum(i));
-            light.push(sum(i) - sum(o));
-            colour.push((0..3).map(|k| (i[k] - o[k]).abs()).max().unwrap_or(0));
-        }
-        // this side is the border of the picture
-        if light.len() < 30 {
+        // `sheets` stays a little inside of the edge
+        let Some(step) = step(blurred, a, b, (2, 14), (-24, -10)) else {
+            // this side is the border of the picture
             continue;
-        }
+        };
+        banded &= i.is_multiple_of(2);
         sides += 1;
-        if median(&mut colour).unwrap_or(0) >= 12 {
+        if step.colour >= 12 {
             apart += 1;
         }
-        brighter.push(median(&mut light).unwrap_or(0));
+        inner.push(step.inner);
+        brighter.push(step.light);
+    }
+    // a side may lie in the shadow, but there is paper along each
+    let lit = inner.iter().max().copied().unwrap_or(0);
+    if inner.iter().any(|i| i * 3 < lit) {
+        return false;
+    }
+    // from edge to edge at the top and the bottom only: a letterhead and its footer
+    if free > 1 && banded {
+        return false;
     }
     // one side may be lost in a shadow
     if sides < free || apart < sides.min(3) {
@@ -308,11 +459,16 @@ fn skew(gray: &GrayImage) -> Option<f32> {
         .map(|(x, y, _)| (x as f32, y as f32))
         .collect();
     let share = ink.len() as f32 / gray.len().max(1) as f32;
-    if ink.len() < 500 || share > 0.3 {
+    if ink.len() < 500 || share > 0.4 {
         return None;
     }
-    let every = ink.len().div_ceil(60_000);
-    ink = ink.into_iter().step_by(every).collect();
+    // fewer will do, but not every n-th: that is a grid, which has rows of its own at some angle
+    let every = ink.len().div_ceil(60_000) as u32;
+    let mut dice = 1u32;
+    ink.retain(|_| {
+        dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (dice >> 16).is_multiple_of(every)
+    });
     let reach = (gray.width() + gray.height()) as usize;
     let sharpness = |deg: f32| {
         let (sin, cos) = deg.to_radians().sin_cos();
@@ -365,24 +521,41 @@ fn order(p: [(f32, f32); 4]) -> [(f32, f32); 4] {
     q
 }
 
-/// Every corner turns the same way and none is sharper than 40° or flatter than 140°.
+/// Every corner turns the same way and none is sharper than 40° or flatter than 140°; seen at an angle, the
+/// far side is shorter than the near one, but not half as long.
 fn plausible(q: &[(f32, f32); 4]) -> bool {
-    (0..4).all(|i| {
-        let (p, a, b) = (q[i], q[(i + 3) % 4], q[(i + 1) % 4]);
-        let (u, v) = ((a.0 - p.0, a.1 - p.1), (b.0 - p.0, b.1 - p.1));
-        let cross = v.0 * u.1 - v.1 * u.0;
-        let cos = (u.0 * v.0 + u.1 * v.1) / (dist(p, a) * dist(p, b)).max(1e-6);
-        cross > 0.0 && cos.abs() < 0.766
-    })
+    let side = |i: usize| dist(q[i], q[(i + 1) % 4]);
+    let alike = |a: f32, b: f32| a.min(b) >= 0.55 * a.max(b);
+    alike(side(0), side(2))
+        && alike(side(1), side(3))
+        && (0..4).all(|i| {
+            let (p, a, b) = (q[i], q[(i + 3) % 4], q[(i + 1) % 4]);
+            let (u, v) = ((a.0 - p.0, a.1 - p.1), (b.0 - p.0, b.1 - p.1));
+            let cross = v.0 * u.1 - v.1 * u.0;
+            let cos = (u.0 * v.0 + u.1 * v.1) / (dist(p, a) * dist(p, b)).max(1e-6);
+            cross > 0.0 && cos.abs() < 0.766
+        })
 }
 
 /// What in a photo looks like a sheet of paper, the most likely one first.
 fn sheets(small: &RgbImage) -> Vec<Corners> {
-    let gray = gaussian_blur_f32(&imageops::grayscale(small), 1.5);
-    let (w, h) = gray.dimensions();
+    let (w, h) = small.dimensions();
     if w < 50 || h < 50 {
         return vec![];
     }
+    let mut found = outlines(&imageops::grayscale(small));
+    found.extend(outlines(&weakest(small)));
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    found
+        .into_iter()
+        .map(|(_, q)| drawn_in(q, 4.0, w, h))
+        .collect()
+}
+
+/// Areas with four corners in one channel, in pixels, and how much each looks like a sheet.
+fn outlines(channel: &GrayImage) -> Vec<(f32, [(f32, f32); 4])> {
+    let gray = gaussian_blur_f32(channel, 1.5);
+    let (w, h) = gray.dimensions();
     let edges = canny(&gray, 15.0, 45.0);
     // closes gaps where the edge is faint
     let thick = dilate(&edges, Norm::LInf, 2);
@@ -451,20 +624,7 @@ fn sheets(small: &RgbImage) -> Vec<Corners> {
         }
         found.push((area * support * support, q));
     }
-    found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let f = |v: f32, m: u32| (v / (m - 1) as f32).clamp(0.0, 1.0);
-    let inside = |q: [(f32, f32); 4]| {
-        // a little: a rim of table looks worse than a hair less paper
-        let c = (
-            q.iter().map(|p| p.0).sum::<f32>() / 4.0,
-            q.iter().map(|p| p.1).sum::<f32>() / 4.0,
-        );
-        q.map(|p| {
-            let k = 1.0 - 4.0 / dist(p, c).max(25.0);
-            (f(c.0 + (p.0 - c.0) * k, w), f(c.1 + (p.1 - c.1) * k, h))
-        })
-    };
-    found.into_iter().map(|(_, q)| inside(q)).collect()
+    found
 }
 
 /// Leave out the corner that matters least until four are left. Whether the result still has the
@@ -787,6 +947,13 @@ pub mod tests {
                 p.put_pixel(x, y, Rgb([11, 79, 138]));
             }
         }
+        assert_eq!(look(p.clone()), None);
+        // and so is a footer
+        for y in 1650..1754 {
+            for x in 0..p.width() {
+                p.put_pixel(x, y, Rgb([11, 79, 138]));
+            }
+        }
         assert_eq!(look(p), None);
         // a white panel on a coloured page: the title above it tells
         let mut p = RgbImage::from_pixel(1000, 1414, Rgb([232, 178, 58]));
@@ -803,6 +970,14 @@ pub mod tests {
         };
         let img = DynamicImage::ImageRgb8(p);
         assert_eq!(propose(&img, Some(&[mark(0.9, 0.2), mark(0.9, 0.5)])), None);
+        // an outline that runs through such a title has no paper along its upper side
+        let mut p = RgbImage::from_pixel(1414, 795, Rgb([29, 43, 83]));
+        let panel = RgbImage::from_pixel(1294, 565, Rgb([255; 3]));
+        imageops::replace(&mut p, &panel, 60, 170);
+        let blurred = gaussian_blur_f32(&small(&p), 1.5);
+        let from = |top| [(0.045, top), (0.955, top), (0.955, 0.92), (0.045, 0.92)];
+        assert!(!is_paper(&blurred, &from(0.09), 2, None));
+        assert!(is_paper(&blurred, &from(0.22), 2, None));
         // the grain of a table read as words does not
         assert!(propose(&img, Some(&[mark(0.3, 0.2), mark(0.3, 0.5)])).is_some());
     }
@@ -819,6 +994,48 @@ pub mod tests {
     }
 
     #[test]
+    fn a_sheet_reaching_out_of_the_photo_is_found_by_its_sides() {
+        // cut off by the photo at the top and the bottom, on wood nearly as bright as the paper
+        let mut img = RgbImage::from_pixel(900, 1200, Rgb([222, 180, 120]));
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let left = 80.0 + y as f32 * 0.02;
+            if x as f32 > left && (x as f32) < left + 720.0 {
+                let ink = y % 30 < 6 && (x / 7) % 4 != 0 && x > 170 && x < 730;
+                *p = Rgb(if ink { [60, 60, 80] } else { [200, 198, 192] });
+            }
+        }
+        let small = small(&img);
+        let c = by_edges(&small, &gaussian_blur_f32(&small, 1.5)).unwrap();
+        let want = [(0.089, 0.0), (0.889, 0.0), (0.915, 1.0), (0.115, 1.0)];
+        assert!(far(&c, &want) < 0.02, "{c:?}");
+    }
+
+    #[test]
+    fn a_crooked_letterhead_is_straightened_not_cut_off() {
+        let band = |p: &mut RgbImage, from: u32, to: u32| {
+            for y in from..to {
+                for x in 0..p.width() {
+                    p.put_pixel(x, y, Rgb([11, 79, 138]));
+                }
+            }
+        };
+        let mut img = page(0.0);
+        band(&mut img, 0, 150);
+        band(&mut img, 1650, 1754);
+        // the scanner drew it in by two degrees and left white beside it
+        let slope = 2f32.to_radians().tan();
+        let img = RgbImage::from_fn(1240, 1754, |x, y| {
+            let from = y as f32 - x as f32 * slope + 20.0;
+            match from {
+                f if (0.0..1754.0).contains(&f) => *img.get_pixel(x, f as u32),
+                _ => Rgb([252; 3]),
+            }
+        });
+        let c = look(img).expect("it is crooked");
+        assert!(c[0].1 < 0.05 && c[2].1 > 0.95, "{c:?}");
+    }
+
+    #[test]
     fn only_what_is_around_the_part_is_looked_at() {
         let mut img = RgbImage::from_pixel(1000, 1000, Rgb([200; 3]));
         for x in 0..1000 {
@@ -829,6 +1046,9 @@ pub mod tests {
         let g = around(&DynamicImage::ImageRgb8(img), &c);
         let at = |x, y| g.get_pixel(x, y).0[0];
         assert_eq!((at(500, 50), at(100, 500), at(500, 500)), (0, 0, 200));
+        // on a dark ground, light type is made dark
+        let dark = DynamicImage::ImageRgb8(RgbImage::from_pixel(100, 100, Rgb([20; 3])));
+        assert_eq!(around(&dark, &c).get_pixel(5, 5).0[0], 235);
         assert!(has_text(
             [("Sommerfest", 0.9), ("im", 0.9), ("Garten", 0.9)].into_iter()
         ));
