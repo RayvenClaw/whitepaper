@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, blobUrl, type Doc, download, fileChanged, fileUrl, type Page } from "../api";
 import { CfInput } from "../cf";
-import { CropProposals, CropTool } from "../crops";
+import { CropProposals, CropTool, recutting } from "../crops";
 import { parsePages } from "../pages";
 import { prefs } from "../prefs";
 import { navigate, setGuard } from "../router";
@@ -110,6 +110,23 @@ export default function DocDetail({ id }: { id: number }) {
       on = false;
     };
   }, [doc?.id, rev]);
+  // cut on the upload page a moment ago: the file shown now is replaced when that is done
+  const cutting = !!recutting.value[id];
+  const wasCutting = useRef(false);
+  useEffect(() => {
+    if (cutting) setProcessing(true);
+    else if (wasCutting.current) {
+      api<Doc>(`/api/documents/${id}/`)
+        .then((d) => alive.current && adopt(d, dirty.current))
+        .catch(() => {})
+        .finally(() => {
+          if (!alive.current) return;
+          setRev((r) => r + 1);
+          setProcessing(false);
+        });
+    }
+    wasCutting.current = cutting;
+  }, [cutting]);
 
   if (failed)
     return (

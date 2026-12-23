@@ -2517,6 +2517,41 @@ mod tests {
         assert_eq!(s, StatusCode::FORBIDDEN);
     }
 
+    #[tokio::test]
+    async fn a_document_is_read_by_one_worker_at_a_time() {
+        let (_app, st, _d) = app().await;
+        document(&st, 1, None, "text/plain", "x").await;
+        document(&st, 2, None, "text/plain", "x").await;
+        crate::ingest::enqueue_recrop(&st, 1, None).await.unwrap();
+        crate::sql::query("UPDATE tasks SET status = 'STARTED'")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        crate::ingest::enqueue_reprocess(&st, 1, None)
+            .await
+            .unwrap();
+        crate::ingest::enqueue_reprocess(&st, 2, None)
+            .await
+            .unwrap();
+        let waiting = "SELECT count(*) FROM tasks WHERE status = 'PENDING'";
+        work(&st).await;
+        let n: i64 = crate::sql::scalar(waiting)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "document 2 does not wait, document 1 does");
+        crate::sql::query("UPDATE tasks SET status = 'SUCCESS' WHERE status = 'STARTED'")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        work(&st).await;
+        let n: i64 = crate::sql::scalar(waiting)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
     /// A scan with a text layer, as scanner apps make them, between pages of real text.
     #[tokio::test]
     async fn a_scan_that_brings_its_text_is_cut_without_touching_the_other_pages() {

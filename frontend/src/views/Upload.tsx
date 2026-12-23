@@ -1,9 +1,8 @@
 import { useRef, useState } from "preact/hooks";
 import { AboutFields } from "../about";
-import { fileChanged } from "../api";
 import { CropProposals } from "../crops";
 import { type About, prefs } from "../prefs";
-import { me } from "../session";
+import { can, me } from "../session";
 import { Link } from "../ui";
 import { upload, uploads } from "../uploads";
 
@@ -89,7 +88,7 @@ export default function Upload() {
               <>
                 {" "}
                 — <Link href={`/documents/${it.docId}`}>open document</Link>
-                <CropProposals id={it.docId} onChanged={() => fileChanged(it.docId as number)} />
+                {can("change_document") && <CropProposals id={it.docId} />}
               </>
             )}
             {it.status === "failure" && <div class="err">{it.msg}</div>}

@@ -180,6 +180,15 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.click(".proposal button:has-text('Cut to fit')"); await p.waitForSelector(".toast:has-text('Cut to fit')"); await reread(pid, was);
   check("only the page of a PDF that does not fit is cut", (await cropState(pid)) === "2:applied");
 
+  // cut on the upload page and opened at once: the preview is replaced when the new file is there
+  let loaded = 0; const previews = (r) => { if (/\/preview\//.test(r.url())) loaded = Date.now(); }; p.on("request", previews);
+  await p.goto(base + "/upload"); await p.setInputFiles("input[type=file]", { name: "foto2.jpg", mimeType: "image/jpeg", buffer: Buffer.concat([photo, Buffer.from("x")]) });
+  await p.click(".proposal button:has-text('Cut to fit')", { timeout: 120000 }); await p.waitForSelector(".toast:has-text('Cut to fit')");
+  await p.click(".uploads a:has-text('open document')"); await p.waitForSelector(".detail iframe"); const oid = docId();
+  await p.waitForFunction(() => !document.querySelector("details summary .badge"), null, { timeout: 120000 }); await p.waitForTimeout(1500);
+  p.off("request", previews); const made = Date.parse(await modified(oid));
+  check("a document opened while it is being cut ends up showing the cut", loaded > made && (await cropState(oid)) === "1:applied" && Math.abs((await thumbShape(oid)) - 0.707) < 0.03, `${loaded} ${made}`);
+
   // ---- theme
   await p.click("button.themebtn"); await p.click("button.themebtn");
   check("dark theme applied and persisted", (await p.evaluate(() => document.documentElement.dataset.theme)) === "dark");

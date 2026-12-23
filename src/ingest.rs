@@ -199,8 +199,9 @@ pub async fn work_once(st: &AppState) -> Result<bool> {
     Ok(true)
 }
 
+/// The next task. Two that work on the same document do not run side by side: the older one could finish last.
 async fn claim(st: &AppState) -> Result<Option<(i64, Value, String)>> {
-    let r = crate::sql::query("UPDATE tasks SET status = 'STARTED', date_started = ?, attempts = attempts + 1 WHERE id = (SELECT id FROM tasks WHERE status = 'PENDING' ORDER BY id LIMIT 1) RETURNING id, payload, task_name, owner_id")
+    let r = crate::sql::query("UPDATE tasks SET status = 'STARTED', date_started = ?, attempts = attempts + 1 WHERE id = (SELECT id FROM tasks WHERE status = 'PENDING' AND NOT EXISTS (SELECT 1 FROM tasks r WHERE r.status = 'STARTED' AND r.task_name = 'reprocess_document' AND tasks.task_name = 'reprocess_document' AND json_extract(r.payload, '$.reprocess') = json_extract(tasks.payload, '$.reprocess')) ORDER BY id LIMIT 1) RETURNING id, payload, task_name, owner_id")
         .bind(chrono::Utc::now().to_rfc3339()).fetch_optional(&st.pool).await?;
     Ok(r.map(|r| {
         let mut p: Value = serde_json::from_str(r.get::<&str, _>("payload")).unwrap_or(Value::Null);
@@ -723,7 +724,7 @@ pub fn extract(
                         .map(|img| Src {
                             img,
                             jpeg: None,
-                            size_pt: pdf_page_size(&doc, *pid),
+                            size_pt: crops::shown_size(&doc, *pid),
                         })
                         .or_else(|_| pdf_page_image(&doc, *pid, None))
                         .map_err(|r| anyhow!("{e:#}; {r:#}"))

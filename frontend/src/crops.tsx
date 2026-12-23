@@ -1,6 +1,7 @@
 // Pages that were not cut to the paper: what the server proposes, and setting the corners by hand.
+import { signal } from "@preact/signals";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { api } from "./api";
+import { api, fileChanged, type Page, type Task } from "./api";
 import { imageUrl, listed, movePoint, type PageCrop, type Quad, usable, WHOLE } from "./quad";
 import { errMsg, Modal, toast } from "./ui";
 
@@ -10,11 +11,29 @@ export interface Crops {
 }
 export const loadCrops = (id: number) => api<Crops>(`/api/documents/${id}/crops/`);
 
-/** `null` leaves the page whole. True if the server took it. */
+/** Documents that were cut on the upload page and are still being made anew, with the number of tasks. */
+export const recutting = signal<Record<number, number>>({});
+const count = (id: number, by: number) => {
+  recutting.value = { ...recutting.value, [id]: (recutting.value[id] ?? 0) + by };
+};
+
+/** Waits for the server, also after the upload page was left: until then the old file is the current one. */
+async function awaitCut(id: number, task: string) {
+  count(id, 1);
+  for (let i = 0; i < 400; i++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const t = await api<Page<Task>>(`/api/tasks/?task_id=${task}`).catch(() => null);
+    const status = t?.results[0]?.status;
+    if (status && status !== "pending" && status !== "started") break;
+  }
+  fileChanged(id);
+  count(id, -1);
+}
+
+/** `null` leaves the page whole. `false` if the server did not take it, else the task that makes the file anew. */
 export async function saveCrops(id: number, pages: { page: number; corners: Quad | null }[]) {
   try {
-    await api(`/api/documents/${id}/crops/`, { method: "POST", json: { pages } });
-    return true;
+    return await api<{ task_id: string | null }>(`/api/documents/${id}/crops/`, { method: "POST", json: { pages } });
   } catch (e) {
     toast(errMsg(e), true);
     return false;
@@ -33,8 +52,9 @@ function Before({ id, page, corners }: { id: number; page: number; corners: Quad
   );
 }
 
-/** Asks about pages that do not seem to fit. Nothing is shown if all do. */
-export function CropProposals({ id, onChanged }: { id: number; onChanged: () => void }) {
+/** Asks about pages that do not seem to fit. Nothing is shown if all do. Without `onChanged`, the document is
+ * listed in `recutting` until its new file is there. */
+export function CropProposals({ id, onChanged }: { id: number; onChanged?: () => void }) {
   const [pages, setPages] = useState<PageCrop[]>([]);
   const [busy, setBusy] = useState(false);
   const [adjust, setAdjust] = useState<PageCrop>();
@@ -60,7 +80,8 @@ export function CropProposals({ id, onChanged }: { id: number; onChanged: () => 
     setPages((all) => all.filter((p) => !list.some((x) => x.page === p.page)));
     if (cut) {
       toast("Cut to fit. The text is read again.");
-      onChanged();
+      if (onChanged) onChanged();
+      else if (ok.task_id) void awaitCut(id, ok.task_id);
     }
   };
   const [first] = pages as [PageCrop];

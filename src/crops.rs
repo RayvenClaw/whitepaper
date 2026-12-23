@@ -141,8 +141,12 @@ struct Drawn {
     /// Its size in points, and whether it stands upright.
     size: (f32, f32),
     upright: bool,
+    /// Nothing of it is cut off by the edge of the page or a clipping path.
+    whole: bool,
     /// Contents placed on the page, each of which may place others.
     forms: usize,
+    /// Bytes of content looked at.
+    read: usize,
     /// Bytes of text that can be seen, i.e. not the invisible layer of a scan.
     text: usize,
 }
@@ -151,6 +155,77 @@ type Matrix = [f32; 6];
 /// A few kilobytes can unpack to gigabytes: no page draws more than this.
 const MAX_CONTENT: usize = 64 << 20;
 const MAX_FORMS: usize = 500;
+
+/// Left, bottom, right, top.
+type Rect = [f32; 4];
+const UNIT: [(f32, f32); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+
+/// The part of the graphics state that matters here.
+#[derive(Clone, Copy)]
+struct Pen {
+    at: Matrix,
+    /// Text rendering mode; 3 and 7 are invisible.
+    mode: i64,
+    clip: Rect,
+}
+
+/// The box around some points of a drawing, on the page.
+fn place(m: Matrix, points: &[(f32, f32)]) -> Rect {
+    points
+        .iter()
+        .fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |r, (x, y)| {
+            let (x, y) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+            [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)]
+        })
+}
+
+fn meet(a: Rect, b: Rect) -> Rect {
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
+}
+
+fn area(r: Rect) -> f32 {
+    (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0)
+}
+
+/// The part of the page that is shown: another program may have cropped it already.
+fn shown_box(doc: &Document, page: ObjectId) -> Option<Rect> {
+    let find = |key: &[u8]| {
+        let mut at = page;
+        for _ in 0..16 {
+            let d = doc.get_dictionary(at).ok()?;
+            let found = d.get(key).ok().and_then(|o| doc.dereference(o).ok());
+            if let Some(a) = found.and_then(|o| o.1.as_array().ok()) {
+                let v: Vec<f32> = a.iter().filter_map(|o| o.as_float().ok()).collect();
+                let v: Rect = v.try_into().ok()?;
+                return Some(place(
+                    [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                    &[(v[0], v[1]), (v[2], v[3])],
+                ));
+            }
+            at = d.get(b"Parent").ok()?.as_reference().ok()?;
+        }
+        None
+    };
+    let media = find(b"MediaBox")?;
+    let shown = find(b"CropBox").map_or(media, |c| meet(media, c));
+    Some(if area(shown) > 0.0 { shown } else { media })
+}
+
+/// Its size in points, the way round it is shown.
+pub fn shown_size(doc: &Document, page: ObjectId) -> Option<(f32, f32)> {
+    let r = shown_box(doc, page)?;
+    let (w, h) = (r[2] - r[0], r[3] - r[1]);
+    Some(if ingest::pdf_turns(doc, page) % 2 == 1 {
+        (h, w)
+    } else {
+        (w, h)
+    })
+}
 
 fn times(m: Matrix, n: Matrix) -> Matrix {
     [
@@ -174,30 +249,37 @@ fn dict_in<'a>(doc: &'a Document, d: &'a Dictionary, key: &[u8]) -> Option<&'a D
 
 impl Drawn {
     fn of(doc: &Document, page: ObjectId) -> Result<Drawn> {
-        let (w, h) = ingest::pdf_mediabox(doc, page).ok_or_else(|| anyhow!("page has no size"))?;
+        let shown = shown_box(doc, page).ok_or_else(|| anyhow!("page has no size"))?;
         let (direct, ids) = doc.get_page_resources(page)?;
         let res: Vec<&Dictionary> = direct
             .into_iter()
             .chain(ids.iter().filter_map(|i| doc.get_dictionary(*i).ok()))
             .collect();
         let mut out = Drawn::default();
-        let start = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let start = Pen {
+            at: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            mode: 0,
+            clip: shown,
+        };
         out.walk(
             doc,
             &doc.get_page_content_with_limit(page, MAX_CONTENT)?,
             &res,
             start,
-            w * h,
+            area(shown),
             0,
         );
         Ok(out)
     }
 
-    fn image(&mut self, m: Matrix, page_area: f32, id: Option<ObjectId>) {
+    fn image(&mut self, now: &Pen, page_area: f32, id: Option<ObjectId>) {
+        let m = now.at;
         self.size = (m[0].hypot(m[1]), m[2].hypot(m[3]));
         self.upright =
             m[1].abs() + m[2].abs() < 0.01 * (m[0].abs() + m[3].abs()) && m[0] > 0.0 && m[3] > 0.0;
-        if self.size.0 * self.size.1 >= 0.9 * page_area {
+        let seen = area(meet(place(m, &UNIT), now.clip));
+        self.whole = seen >= 0.97 * self.size.0 * self.size.1;
+        if seen >= 0.9 * page_area {
             // covers everything drawn before
             (self.images, self.text) = (0, 0);
         }
@@ -210,15 +292,17 @@ impl Drawn {
         doc: &Document,
         content: &[u8],
         res: &[&Dictionary],
-        start: Matrix,
+        start: Pen,
         page_area: f32,
         depth: u8,
     ) {
+        self.read += content.len();
         let Ok(content) = Content::decode(content) else {
             return;
         };
-        // transformation and text rendering mode, which `q` keeps and `Q` brings back
-        let mut now = (start, 0i64);
+        let mut now = start;
+        // the box around the path being made, and whether it will clip
+        let (mut path, mut clips): (Option<Rect>, bool) = (None, false);
         let mut kept = vec![];
         for op in &content.operations {
             match op.operator.as_str() {
@@ -226,20 +310,50 @@ impl Drawn {
                 "Q" => now = kept.pop().unwrap_or(now),
                 "cm" => {
                     if let Some(m) = matrix(&op.operands) {
-                        now.0 = times(m, now.0);
+                        now.at = times(m, now.at);
                     }
                 }
+                "m" | "l" | "c" | "v" | "y" | "re" => {
+                    let v: Vec<f32> = op
+                        .operands
+                        .iter()
+                        .filter_map(|o| o.as_float().ok())
+                        .collect();
+                    let points: Vec<(f32, f32)> = match (op.operator.as_str(), &v[..]) {
+                        ("re", &[x, y, w, h]) => {
+                            vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+                        }
+                        ("re", _) => continue,
+                        _ => v.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect(),
+                    };
+                    let r = place(now.at, &points);
+                    path = Some(path.map_or(r, |p| {
+                        [
+                            p[0].min(r[0]),
+                            p[1].min(r[1]),
+                            p[2].max(r[2]),
+                            p[3].max(r[3]),
+                        ]
+                    }));
+                }
+                "W" | "W*" => clips = true,
+                "n" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "S" | "s" => {
+                    if clips && let Some(p) = path {
+                        now.clip = meet(now.clip, p);
+                    }
+                    (path, clips) = (None, false);
+                }
                 "Tr" => {
-                    now.1 = op
+                    now.mode = op
                         .operands
                         .first()
                         .and_then(|o| o.as_i64().ok())
                         .unwrap_or(0)
                 }
-                "Tj" | "TJ" | "'" | "\"" if now.1 != 3 && now.1 != 7 => {
+                "Tj" | "TJ" | "'" | "\"" if now.mode != 3 && now.mode != 7 => {
                     self.text += op.operands.iter().map(text_len).sum::<usize>();
                 }
-                "BI" => self.image(now.0, page_area, None),
+                "BI" => self.image(&now, page_area, None),
                 "Do" => {
                     let Some(name) = op.operands.first().and_then(|o| o.as_name().ok()) else {
                         continue;
@@ -255,8 +369,10 @@ impl Drawn {
                         continue;
                     };
                     match s.dict.get(b"Subtype").and_then(|t| t.as_name()) {
-                        Ok(b"Image") => self.image(now.0, page_area, (depth == 0).then_some(id)),
-                        Ok(b"Form") if depth < 4 && self.forms < MAX_FORMS => {
+                        Ok(b"Image") => self.image(&now, page_area, (depth == 0).then_some(id)),
+                        Ok(b"Form")
+                            if depth < 4 && self.forms < MAX_FORMS && self.read < MAX_CONTENT =>
+                        {
                             self.forms += 1;
                             let own = s
                                 .dict
@@ -264,11 +380,12 @@ impl Drawn {
                                 .and_then(|m| m.as_array())
                                 .ok()
                                 .and_then(|m| matrix(m));
-                            let m = own.map_or(now.0, |m| times(m, now.0));
+                            let mut inside = now;
+                            inside.at = own.map_or(now.at, |m| times(m, now.at));
                             let inner = dict_in(doc, &s.dict, b"Resources");
                             let res = inner.map_or(res.to_vec(), |r| vec![r]);
                             if let Ok(c) = s.get_plain_content_with_limit(MAX_CONTENT / 8) {
-                                self.walk(doc, &c, &res, m, page_area, depth + 1);
+                                self.walk(doc, &c, &res, inside, page_area, depth + 1);
                             }
                         }
                         _ => {}
@@ -277,6 +394,13 @@ impl Drawn {
                 _ => {}
             }
         }
+    }
+}
+
+impl Drawn {
+    fn is_scan(&self, doc: &Document, page: ObjectId) -> bool {
+        let page_area = shown_box(doc, page).map_or(f32::MAX, area);
+        self.images == 1 && self.text == 0 && self.size.0 * self.size.1 >= 0.3 * page_area
     }
 }
 
@@ -290,10 +414,12 @@ fn text_len(o: &Object) -> usize {
 
 /// Is the page one big picture, so that looking for the paper in it makes sense? Reads no pixels.
 pub fn is_scan(doc: &Document, page: ObjectId) -> bool {
-    let (Ok(d), Some((w, h))) = (Drawn::of(doc, page), ingest::pdf_mediabox(doc, page)) else {
-        return false;
-    };
-    d.images == 1 && d.text == 0 && d.size.0 * d.size.1 >= 0.3 * w * h
+    // a page that places nothing needs no closer look
+    let places = |r: &Dictionary| dict_in(doc, r, b"XObject").is_some_and(|x| !x.is_empty());
+    let any = doc.get_page_resources(page).is_ok_and(|(direct, ids)| {
+        direct.is_some_and(places) || ids.iter().any(|i| doc.get_dictionary(*i).is_ok_and(places))
+    });
+    any && Drawn::of(doc, page).is_ok_and(|d| d.is_scan(doc, page))
 }
 
 /// A page that is a scan or a photo as one picture. Corners refer to it. Fails for pages of text: they
@@ -303,8 +429,8 @@ pub fn page_picture(doc: &Document, bytes: &[u8], idx: usize, page: ObjectId) ->
     if d.text >= 20 {
         bail!("the page is text, not a picture");
     }
-    let shown = ingest::pdf_page_size(doc, page).ok_or_else(|| anyhow!("page has no size"))?;
-    if is_scan(doc, page) && d.upright {
+    let shown = shown_size(doc, page).ok_or_else(|| anyhow!("page has no size"))?;
+    if d.is_scan(doc, page) && d.upright && d.whole {
         let turned = ingest::pdf_turns(doc, page) % 2 == 1;
         let (w, h) = if turned { (d.size.1, d.size.0) } else { d.size };
         if let Ok(mut s) = ingest::pdf_page_image(doc, page, d.id) {
@@ -330,8 +456,9 @@ pub fn cut(s: &Src, c: &Corners) -> Result<Src> {
         let k = (w / s.img.width() as f32).min(h / s.img.height() as f32);
         (img.width() as f32 * k, img.height() as f32 * k)
     });
+    // without one the picture is stored as it is, e.g. if it is too long for a JPEG
     let jpeg = match img.color().has_color() {
-        true => Some(jpeg(&img, 90)?),
+        true => jpeg(&img, 90).ok(),
         false => None,
     };
     Ok(Src { img, jpeg, size_pt })
@@ -585,6 +712,8 @@ mod tests {
                 &*format!("q 600 0 0 800 0 0 cm /Im0 Do Q BT {long} ET"),
                 false,
             ),
+            // clipped, or reaching over the edge: still a scan, but only a part of the picture is shown
+            ("q 0 0 600 400 re W n 600 0 0 800 0 0 cm /Im0 Do Q", true),
             ("0 0 m 9 9 l S", false),
             // strips
             (
@@ -595,6 +724,37 @@ mod tests {
             let page = draw(&mut d, content);
             assert_eq!(is_scan(&d, page), want, "{content}");
         }
+    }
+
+    /// What another program cut off is not brought back: such a page is rasterised as it is shown.
+    #[test]
+    fn what_is_hidden_stays_hidden() {
+        let mut d = scan(image::RgbImage::new(60, 80), (600.0, 800.0));
+        for (content, whole) in [
+            ("q 600 0 0 800 0 0 cm /Im0 Do Q", true),
+            (
+                "q 0 0 600 800 re W n q 600 0 0 800 0 0 cm /Im0 Do Q Q",
+                true,
+            ),
+            ("q 0 0 600 400 re W* n 600 0 0 800 0 0 cm /Im0 Do Q", false),
+            (
+                "q 0 0 m 300 0 l 300 800 l h W n 600 0 0 800 0 0 cm /Im0 Do Q",
+                false,
+            ),
+            ("q 0 0 600 400 re W n Q 600 0 0 800 0 0 cm /Im0 Do", true),
+            ("q 900 0 0 1200 -100 -100 cm /Im0 Do Q", false),
+        ] {
+            let page = draw(&mut d, content);
+            assert_eq!(Drawn::of(&d, page).unwrap().whole, whole, "{content}");
+        }
+        let page = draw(&mut d, "q 600 0 0 800 0 0 cm /Im0 Do Q");
+        let p = d.get_dictionary_mut(page).unwrap();
+        p.set(
+            "CropBox",
+            vec![100.into(), 0.into(), 400.into(), 800.into()],
+        );
+        assert!(!Drawn::of(&d, page).unwrap().whole);
+        assert_eq!(shown_size(&d, page), Some((300.0, 800.0)));
     }
 
     #[test]

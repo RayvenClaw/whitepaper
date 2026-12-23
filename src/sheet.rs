@@ -549,6 +549,10 @@ pub fn flatten(img: &RgbImage, c: &Corners) -> RgbImage {
         .max(dist(from[1], from[2]))
         .round()
         .max(8.0);
+    // never more pixels than there were, whatever the corners
+    let most = (w as f32 * h as f32).max(64.0);
+    let k = (most / (ow * oh)).sqrt().min(1.0);
+    let (ow, oh) = ((ow * k).floor().max(8.0), (oh * k).floor().max(8.0));
     let to = [
         (0.0, 0.0),
         (ow - 1.0, 0.0),
@@ -748,6 +752,17 @@ pub mod tests {
         assert_eq!(propose(&img, Some(&[mark(0.9, 0.2), mark(0.9, 0.5)])), None);
         // the grain of a table read as words does not
         assert!(propose(&img, Some(&[mark(0.3, 0.2), mark(0.3, 0.5)])).is_some());
+    }
+
+    #[test]
+    fn a_cut_has_no_more_pixels_than_the_picture() {
+        let img = DynamicImage::ImageRgb8(RgbImage::new(400, 300));
+        let out = cut(
+            &img,
+            &[(-0.25, -0.25), (1.25, -0.25), (1.25, 1.25), (-0.25, 1.25)],
+        );
+        assert!(out.width() * out.height() <= 400 * 300);
+        assert!((out.width() as f32 / out.height() as f32 - 4.0 / 3.0).abs() < 0.02);
     }
 
     #[test]
