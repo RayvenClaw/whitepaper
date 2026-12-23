@@ -3,7 +3,7 @@ use crate::{
     App, Corner, Day, Page, Pair, Palette, PickItem, ScanPage, Sheet, Tag, Theme, ThemeChoice,
     Typing, Ui, UploadRow, UploadState, ViewChip,
     docs::{DocModel, to_buffer},
-    phone::{Event, Incoming, Phone},
+    phone::{Event, Incoming, Phone, Shot},
     viewer::Pages,
 };
 use anyhow::{Context, Result, anyhow};
@@ -988,7 +988,9 @@ impl Ctl {
                     move || {
                         let mut problem = None;
                         for f in l {
-                            let r = e.store().and_then(|mut s| s.add_scan_photo(&f.path, None));
+                            let r = e
+                                .store()
+                                .and_then(|mut s| s.add_scan_photo(&f.path, None, None));
                             let _ = std::fs::remove_file(&f.path);
                             if let Err(e) = r {
                                 problem = Some(format!("{}: {}", f.name, util::say(&e)));
@@ -2096,7 +2098,14 @@ impl Ctl {
             .engine
             .store()
             .and_then(|s| s.start_capture(replace))
-            .and_then(|p| self.phone.take_photo(&p));
+            .and_then(|p| {
+                let what = if replace.is_some() {
+                    Shot::Page
+                } else {
+                    Shot::Pages
+                };
+                self.phone.take_photo(&p, what)
+            });
         if let Err(e) = r {
             self.toast(&util::say(&e));
         }
@@ -2113,20 +2122,30 @@ impl Ctl {
             return self.take_receipt();
         }
         self.ui().set_scan_busy(true);
+        self.next_photo(true);
+    }
+
+    /// The scanner may have taken several: one after the other, so that each page shows at once.
+    fn next_photo(self: &Rc<Self>, first: bool) {
+        let e = self.engine.clone();
         self.pictures.run(
             move || e.store().and_then(|mut s| s.finish_capture()),
-            |c, r| {
-                c.ui().set_scan_busy(false);
+            move |c, r| {
+                let more = !matches!(r, Ok(None));
                 match r {
                     Ok(Some(_)) => {
-                        if c.ui().get_page() != Page::Connect {
+                        // later the user may have gone on to another page
+                        if first && c.ui().get_page() != Page::Connect {
                             c.ui().set_page(Page::Scan);
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => c.ui().set_scan_busy(false),
                     Err(e) => c.toast(&format!("The photo cannot be used: {}", util::say(&e))),
                 }
                 c.load_scan();
+                if more {
+                    c.next_photo(false);
+                }
             },
         );
     }

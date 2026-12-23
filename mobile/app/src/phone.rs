@@ -14,10 +14,22 @@ pub struct Incoming {
     pub mime: String,
 }
 
+/// What the scanner is opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shot {
+    /// Any number of pages, one after the other. Those after x.jpg are x.2.jpg, x.3.jpg, …, each beside
+    /// a file with the corners seen (x.jpg.corners) if there were any.
+    Pages,
+    /// One page only.
+    Page,
+    /// A QR code.
+    Code,
+}
+
 /// Answers to the requests below, and things that happen by themselves.
 #[derive(Debug)]
 pub enum Event {
-    /// The camera app was closed; whether it took a photo shows in the file.
+    /// The scanner was closed; whether it took photos shows in the files.
     Photo,
     /// Chosen or shared files to upload.
     Files(Vec<Incoming>),
@@ -54,7 +66,7 @@ pub trait Phone: Send + Sync {
     /// `None`: not connected to any network.
     fn network(&self) -> Option<Connection>;
     fn dark(&self) -> bool;
-    fn take_photo(&self, to: &Path) -> Result<()>;
+    fn take_photo(&self, to: &Path, what: Shot) -> Result<()>;
     fn pick_files(&self, pictures: bool) -> Result<()>;
     fn pick_backup_target(&self, name: &str) -> Result<()>;
     fn pick_backup(&self) -> Result<()>;

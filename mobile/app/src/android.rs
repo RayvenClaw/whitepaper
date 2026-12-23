@@ -1,7 +1,7 @@
 //! The connection to Android. The Java side (`android/java`) is one method for requests and one for events.
 use crate::{
     ctl::{self, Ctl},
-    phone::{Event, Incoming, Phone},
+    phone::{Event, Incoming, Phone, Shot},
 };
 use anyhow::{Result, anyhow, bail};
 use data_encoding::BASE64;
@@ -9,18 +9,24 @@ use jni::{
     Env, EnvUnowned, JavaVM,
     errors::LogErrorAndDefault,
     jni_sig, jni_str,
-    objects::{JClass, JString, JValue},
+    objects::{JByteBuffer, JClass, JFloatArray, JString, JValue},
     refs::Global,
-    sys::jboolean,
+    sys::{jboolean, jint, jlong},
 };
 use serde_json::Value;
 use std::{
     fs::File,
     os::fd::FromRawFd,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
-use whitepaper_mobile_core::{Engine, backup::Folder, door::PhoneKey, sync::Connection};
+use whitepaper_mobile_core::{
+    Engine,
+    backup::Folder,
+    door::PhoneKey,
+    live::{self, Live},
+    sync::Connection,
+};
 
 /// Threads made by Rust do not find the app's classes by name, so the class is kept from the first call.
 struct Bridge {
@@ -109,8 +115,13 @@ impl Phone for Android {
     fn dark(&self) -> bool {
         call("dark", [""; 3]).is_ok_and(|v| v == "1")
     }
-    fn take_photo(&self, to: &Path) -> Result<()> {
-        call("photo", [&to.to_string_lossy(), "", ""]).map(|_| ())
+    fn take_photo(&self, to: &Path, what: Shot) -> Result<()> {
+        let what = match what {
+            Shot::Pages => "pages",
+            Shot::Page => "page",
+            Shot::Code => "code",
+        };
+        call("photo", [&to.to_string_lossy(), what, ""]).map(|_| ())
     }
     fn pick_files(&self, pictures: bool) -> Result<()> {
         call(if pictures { "pictures" } else { "files" }, [""; 3]).map(|_| ())
@@ -309,6 +320,87 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_library<'a>(
         JString::from_str(env, list)
     })
     .resolve::<LogErrorAndDefault>()
+}
+
+/// What the scanner is looking for: sheets, or a QR code to be stored as this photo.
+enum Looking {
+    Sheets(Live),
+    Code(PathBuf),
+}
+static LOOKING: Mutex<Option<Looking>> = Mutex::new(None);
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_lookFor<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    code: JString<'a>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let code = code.try_to_string(env)?;
+        *LOOKING.lock().unwrap_or_else(|e| e.into_inner()) = Some(if code.is_empty() {
+            Looking::Sheets(Live::default())
+        } else {
+            Looking::Code(code.into())
+        });
+        Ok(())
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+/// Looks at one picture of the camera, of which only the brightness is needed. The answer: what to say
+/// (`live::Say`, or 5: the code was read and stored), how sure it is, how much of holding still is done,
+/// whether to take the photo; then x and y of the four corners, if a sheet is seen.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_look<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    y: JByteBuffer<'a>,
+    stride: jint,
+    width: jint,
+    height: jint,
+    turns: jint,
+    ms: jlong,
+) -> JFloatArray<'a> {
+    env.with_env(|env| -> jni::errors::Result<JFloatArray<'a>> {
+        let (at, len) = (
+            env.get_direct_buffer_address(&y)?,
+            env.get_direct_buffer_capacity(&y)?,
+        );
+        // SAFETY: the buffer belongs to an image that Java closes only after this call has returned, and
+        // the camera does not write into an image that was handed out.
+        let y = unsafe { std::slice::from_raw_parts(at, len) };
+        let size = |v: jint| u32::try_from(v).unwrap_or(0);
+        let mut out = vec![0.0; 4];
+        if let Some(gray) = live::brightness(y, size(stride) as usize, size(width), size(height)) {
+            match LOOKING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                Some(Looking::Sheets(l)) => {
+                    let s = l.frame(&live::upright(&gray, turns as u8), ms as u64);
+                    out = vec![s.say as u8 as f32, s.sure, s.held, s.take as u8 as f32];
+                    out.extend(s.corners.iter().flatten().flat_map(|c| [c.0, c.1]));
+                }
+                Some(Looking::Code(photo)) => match live::code(&gray, photo) {
+                    Ok(read) => out[0] = if read { 5.0 } else { 0.0 },
+                    Err(e) => log::error!("storing the code: {e:#}"),
+                },
+                None => {}
+            }
+        }
+        let a = env.new_float_array(out.len())?;
+        a.set_region(env, 0, &out)?;
+        Ok(a)
+    })
+    .resolve::<LogErrorAndDefault>()
+}
+
+/// A photo was taken of what the last picture showed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_taken<'a>(
+    _: EnvUnowned<'a>,
+    _: JClass<'a>,
+) {
+    if let Some(Looking::Sheets(l)) = LOOKING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        l.taken();
+    }
 }
 
 #[unsafe(no_mangle)]

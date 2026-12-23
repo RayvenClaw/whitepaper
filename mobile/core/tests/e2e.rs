@@ -82,8 +82,8 @@ fn a_phone_and_a_real_server() {
     // scan offline, then deliver
     let photo = dir.join("photo.jpg");
     std::fs::write(&photo, paper()).unwrap();
-    s.add_scan_photo(&photo, None).unwrap();
-    s.add_scan_photo(&photo, None).unwrap();
+    s.add_scan_photo(&photo, None, None).unwrap();
+    s.add_scan_photo(&photo, None, None).unwrap();
     let mut second = s.scan_pages().unwrap()[1].clone();
     second.look = whitepaper_mobile_core::scan::Look::BlackWhite;
     s.set_scan_page(&second).unwrap();

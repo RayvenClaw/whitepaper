@@ -28,7 +28,7 @@ use std::{
 
 /// Longest side of a stored photo: about 250 dpi on A4, enough for text recognition.
 const MAX_SIDE: u32 = 3000;
-const WORK_SIDE: u32 = 500;
+pub(crate) const WORK_SIDE: u32 = 500;
 
 /// Corners of the sheet as fractions of the photo: top left, top right, bottom right, bottom left.
 pub type Corners = [(f32, f32); 4];
@@ -116,6 +116,14 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
+/// How far apart two sheets are at the corner where they differ most.
+pub(crate) fn far(a: &Corners, b: &Corners) -> f32 {
+    a.iter()
+        .zip(b)
+        .map(|(p, q)| dist(*p, *q))
+        .fold(0.0, f32::max)
+}
+
 /// Bring four corners into the order top left, top right, bottom right, bottom left.
 fn order(p: [(f32, f32); 4]) -> [(f32, f32); 4] {
     let c = (
@@ -155,10 +163,22 @@ pub fn usable(c: &Corners) -> bool {
     })
 }
 
+/// A sheet, and how sure it is that it is one: 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Found {
+    pub corners: Corners,
+    pub sure: f32,
+}
+
 /// Find the sheet of paper. `None` if nothing in the photo looks like one.
 pub fn detect(photo: &RgbImage) -> Option<Corners> {
     let small = fit(photo.clone(), WORK_SIDE);
-    let gray = gaussian_blur_f32(&imageops::grayscale(&small), 1.5);
+    find(&imageops::grayscale(&small)).map(|f| f.corners)
+}
+
+/// The same in a small grey picture, its longest side about `WORK_SIDE`.
+pub(crate) fn find(small: &GrayImage) -> Option<Found> {
+    let gray = gaussian_blur_f32(small, 1.5);
     let (w, h) = gray.dimensions();
     if w < 50 || h < 50 {
         return None;
@@ -200,7 +220,7 @@ pub fn detect(photo: &RgbImage) -> Option<Corners> {
         }
     }
 
-    let mut best: Option<(f32, [(f32, f32); 4])> = None;
+    let mut best: Option<(f32, Corners, f32)> = None;
     for hull in shapes {
         if area_of(&hull) < 0.12 * all {
             continue;
@@ -214,7 +234,8 @@ pub fn detect(photo: &RgbImage) -> Option<Corners> {
         }
         let area = contour_area(&q.map(|p| Point::new(p.0 as f64, p.1 as f64))) as f32;
         // the area must really have that shape, and its sides must lie on edges of the photo
-        if !(0.9..1.12).contains(&(area_of(&hull) as f32 / area)) {
+        let shape = area_of(&hull) as f32 / area;
+        if !(0.9..1.12).contains(&shape) {
             continue;
         }
         let support = support(&thick, &q);
@@ -223,10 +244,10 @@ pub fn detect(photo: &RgbImage) -> Option<Corners> {
         }
         let score = area * support * support;
         if best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, q));
+            best = Some((score, q, sure(&gray, &thick, &q, shape)));
         }
     }
-    let (_, q) = best?;
+    let (_, q, sure) = best?;
     // a little inside: a rim of table looks worse than a hair less paper
     let c = (
         q.iter().map(|p| p.0).sum::<f32>() / 4.0,
@@ -237,7 +258,73 @@ pub fn detect(photo: &RgbImage) -> Option<Corners> {
         (c.0 + (p.0 - c.0) * k, c.1 + (p.1 - c.1) * k)
     });
     let f = |v: f32, m: u32| (v / (m - 1) as f32).clamp(0.0, 1.0);
-    Some(q.map(|p| (f(p.0, w), f(p.1, h))))
+    Some(Found {
+        corners: q.map(|p| (f(p.0, w), f(p.1, h))),
+        sure,
+    })
+}
+
+/// How sure it is that this is a sheet, all of it: from corner to corner each side lies on an edge, or it
+/// is lighter inside than outside, which also shows pale paper on pale wood; and the shape is filled.
+fn sure(gray: &GrayImage, edges: &GrayImage, q: &[(f32, f32); 4], shape: f32) -> f32 {
+    const N: usize = 40;
+    let c = (
+        q.iter().map(|p| p.0).sum::<f32>() / 4.0,
+        q.iter().map(|p| p.1).sum::<f32>() / 4.0,
+    );
+    let at = |x: f32, y: f32| {
+        (x >= 0.0 && y >= 0.0 && x < gray.width() as f32 && y < gray.height() as f32)
+            .then(|| gray.get_pixel(x as u32, y as u32).0[0] as i32)
+    };
+    let (mut lighter, mut n) = (0, 0);
+    let sides: [f32; 4] = std::array::from_fn(|i| {
+        let (a, b) = (q[i], q[(i + 1) % 4]);
+        let len = dist(a, b).max(1.0);
+        // away from the middle of the sheet
+        let mut out = ((b.1 - a.1) / len, (a.0 - b.0) / len);
+        if (a.0 - c.0) * out.0 + (a.1 - c.1) * out.1 < 0.0 {
+            out = (-out.0, -out.1);
+        }
+        let mut good = 0;
+        for s in 0..N {
+            // the very corners are often bent or round
+            let t = 0.02 + 0.96 * s as f32 / (N - 1) as f32;
+            let (x, y) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            let step = match (
+                at(x - out.0 * 7.0, y - out.1 * 7.0),
+                at(x + out.0 * 7.0, y + out.1 * 7.0),
+            ) {
+                (Some(inside), Some(outside)) => {
+                    n += 1;
+                    inside > outside + 6
+                }
+                _ => false,
+            };
+            lighter += step as usize;
+            good += (step || on_edge(edges, x as i32, y as i32)) as usize;
+        }
+        good as f32 / N as f32
+    });
+    let weakest = sides.iter().copied().fold(1.0, f32::min);
+    let mean = sides.iter().sum::<f32>() / 4.0;
+    let filled = 1.0 - (1.0 - shape).abs();
+    // a frame or a table printed on a page has edges, too, but the same paper on both sides
+    let paper = lighter as f32 / n.max(1) as f32;
+    ((mean + weakest) / 2.0 * filled * (0.7 + 0.3 * paper)).clamp(0.0, 1.0)
+}
+
+/// Whether there is an edge at this place or right beside it.
+fn on_edge(edges: &GrayImage, x: i32, y: i32) -> bool {
+    (-1..=1).any(|dx| {
+        (-1..=1).any(|dy| {
+            let (x, y) = (x + dx, y + dy);
+            x >= 0
+                && y >= 0
+                && x < edges.width() as i32
+                && y < edges.height() as i32
+                && edges.get_pixel(x as u32, y as u32).0[0] > 0
+        })
+    })
 }
 
 /// Leave out the corner that matters least until four are left. Whether the result still has the
@@ -337,18 +424,8 @@ fn support(edges: &GrayImage, q: &[(f32, f32); 4]) -> f32 {
                 (a.1 + (b.1 - a.1) * t) as i32,
             );
             n += 1;
-            let near = (-1..=1).any(|dx| {
-                (-1..=1).any(|dy| {
-                    let (x, y) = (x + dx, y + dy);
-                    x >= 0
-                        && y >= 0
-                        && x < w
-                        && y < h
-                        && edges.get_pixel(x as u32, y as u32).0[0] > 0
-                })
-            });
             // half: the border says nothing about the sheet, but does not speak against it
-            hit += if near {
+            hit += if on_edge(edges, x, y) {
                 2
             } else if x <= 2 || y <= 2 || x >= w - 3 || y >= h - 3 {
                 1
@@ -460,6 +537,14 @@ pub fn render(page: &Page, side: u32) -> Result<DynamicImage> {
     })
 }
 
+/// What belongs to a photo: photo.jpg -> photo.jpg.corners
+pub(crate) fn beside(photo: &Path, what: &str) -> PathBuf {
+    let mut p = photo.as_os_str().to_owned();
+    p.push(".");
+    p.push(what);
+    p.into()
+}
+
 // ---- the scan being made; kept on disk so that Android may end the app at any time ----
 
 impl Store {
@@ -493,10 +578,20 @@ impl Store {
             .collect()
     }
 
-    /// Add a photo as the last page, or as the picture of the page `replace`.
-    pub fn add_scan_photo(&mut self, photo: &Path, replace: Option<i64>) -> Result<i64> {
+    /// Add a photo as the last page, or as the picture of the page `replace`. `seen`: where the scanner
+    /// saw the sheet just before.
+    pub fn add_scan_photo(
+        &mut self,
+        photo: &Path,
+        replace: Option<i64>,
+        seen: Option<Corners>,
+    ) -> Result<i64> {
         let img = fit(load(photo)?, self.scan_quality().0.max(MAX_SIDE));
-        let corners = detect(&img).unwrap_or(WHOLE);
+        // the photo is sharper, so it knows better; unless it takes something else for the sheet
+        let corners = match (detect(&img), seen) {
+            (Some(c), Some(s)) if far(&c, &s) > 0.08 => s,
+            (c, s) => c.or(s).unwrap_or(WHOLE),
+        };
         let name = format!("{}.jpg", util::unique());
         let data = jpeg(&DynamicImage::ImageRgb8(img), 90)?;
         util::store_file(&mut data.as_slice(), &self.scan_dir().join(&name))?;
@@ -522,6 +617,7 @@ impl Store {
     }
 
     /// Name a file for the camera to write into, and remember it: Android may end the app meanwhile.
+    /// The scanner writes further pages beside it, see `captured`.
     pub fn start_capture(&self, replace: Option<i64>) -> Result<PathBuf> {
         self.drop_capture()?;
         std::fs::create_dir_all(self.scan_dir())?;
@@ -558,27 +654,71 @@ impl Store {
         res
     }
 
-    /// Take over what the camera wrote. `None` if there is nothing, e.g. because the user went back.
+    /// Take over the next photo the camera wrote. `None` if there is none (any more), e.g. because the
+    /// user went back. Call it until then: each photo takes a moment, and its page can be shown.
     pub fn finish_capture(&mut self) -> Result<Option<i64>> {
-        let Some(name) = self.get("capture") else {
+        let photos = self.captured();
+        let Some(path) = photos.first() else {
+            self.drop_capture()?;
             return Ok(None);
         };
-        let path = self.scan_dir().join(name);
-        let res = if path.metadata().is_ok_and(|m| m.len() > 0) {
-            let replace = self.get("capture_for").and_then(|v| v.parse().ok());
-            self.add_scan_photo(&path, replace).map(Some)
-        } else {
-            Ok(None)
+        let replace = self.get("capture_for").and_then(|v| v.parse().ok());
+        let seen = std::fs::read(beside(path, "corners"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Corners>(&b).ok())
+            .filter(usable);
+        let res = self.add_scan_photo(path, replace, seen);
+        // also one that cannot be read, or it would be tried for ever
+        let gone = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(beside(path, "corners"));
+        if photos.len() == 1 || gone.is_err() {
+            self.drop_capture()?;
+        }
+        res.map(Some)
+    }
+
+    /// The photos written for the present capture, in their order: capture-x.jpg, capture-x.2.jpg, …
+    fn captured(&self) -> Vec<PathBuf> {
+        let Some(name) = self.get("capture") else {
+            return vec![];
         };
-        self.drop_capture()?;
-        res
+        let first = self.scan_dir().join(name);
+        let stem = first.with_extension("");
+        let mut l: Vec<(u32, PathBuf)> = self
+            .capture_files()
+            .into_iter()
+            .filter(|p| p.metadata().is_ok_and(|m| m.len() > 0))
+            .filter_map(|p| {
+                if p == first {
+                    return Some((1, p));
+                }
+                let n = p.file_name()?.to_str()?;
+                let n = n.strip_prefix(stem.file_name()?.to_str()?)?;
+                let n = n.strip_prefix('.')?.strip_suffix(".jpg")?.parse().ok()?;
+                Some((n, p))
+            })
+            .collect();
+        l.sort();
+        l.into_iter().map(|p| p.1).collect()
+    }
+
+    /// All there is of the present capture, also what was not written completely.
+    fn capture_files(&self) -> Vec<PathBuf> {
+        let stem = self.get("capture").map(|n| n.replace(".jpg", "."));
+        let (Some(stem), Ok(dir)) = (stem, std::fs::read_dir(self.scan_dir())) else {
+            return vec![];
+        };
+        dir.flatten()
+            .filter(|f| f.file_name().to_string_lossy().starts_with(&stem))
+            .map(|f| f.path())
+            .collect()
     }
 
     pub fn drop_capture(&self) -> Result<()> {
-        if let Some(name) = self.get("capture") {
-            let _ = std::fs::remove_file(self.scan_dir().join(name));
-            self.unset("capture")?;
+        for f in self.capture_files() {
+            let _ = std::fs::remove_file(f);
         }
+        self.unset("capture")?;
         self.unset("capture_receipt")
     }
 
@@ -818,13 +958,6 @@ pub mod tests {
     }
     pub const TILTED: Corners = [(0.18, 0.12), (0.85, 0.17), (0.80, 0.90), (0.10, 0.84)];
 
-    fn far(a: &Corners, b: &Corners) -> f32 {
-        a.iter()
-            .zip(b)
-            .map(|(p, q)| dist(*p, *q))
-            .fold(0.0, f32::max)
-    }
-
     #[test]
     fn finds_a_tilted_sheet() {
         for (table, shadow) in [(90, false), (40, false), (150, false), (70, true)] {
@@ -965,6 +1098,56 @@ pub mod tests {
         let view = crate::render::Viewer::open(&u.path, &u.mime).unwrap();
         assert_eq!(view.pages(), 2);
         assert!(s.save_scan("x", &About::default()).is_err());
+    }
+
+    #[test]
+    fn several_pages_from_the_scanner_come_in_their_order() {
+        let d = TempDir::new();
+        let s = Store::open(&d.0).unwrap();
+        let first = s.start_capture(None).unwrap();
+        let stem = first
+            .to_str()
+            .unwrap()
+            .strip_suffix(".jpg")
+            .unwrap()
+            .to_string();
+        let img = jpeg(&photo(TILTED, 70, false).into(), 90).unwrap();
+        std::fs::write(&first, &img).unwrap();
+        std::fs::write(format!("{stem}.jpg.corners"), "[[0,0],[1,0],[1,1],[0,1]]").unwrap();
+        // nothing can be found in the second one, but the scanner had seen something
+        let bare = jpeg(&RgbImage::from_pixel(800, 600, Rgb([90; 3])).into(), 90).unwrap();
+        let seen = [[0.2, 0.1], [0.8, 0.1], [0.8, 0.9], [0.2, 0.9]];
+        std::fs::write(format!("{stem}.2.jpg"), &bare).unwrap();
+        std::fs::write(
+            format!("{stem}.2.jpg.corners"),
+            serde_json::to_vec(&seen).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(format!("{stem}.3.jpg"), b"not a picture").unwrap();
+        std::fs::write(format!("{stem}.10.jpg"), &bare).unwrap();
+        // the app ended while this one was being written
+        std::fs::write(format!("{stem}.11.jpg.part"), &img[..500]).unwrap();
+        drop(s);
+        let mut s = Store::open(&d.0).unwrap();
+        s.sweep().unwrap();
+        let ids = [
+            s.finish_capture().unwrap().unwrap(),
+            s.finish_capture().unwrap().unwrap(),
+        ];
+        assert!(s.finish_capture().is_err(), "said, and then done with");
+        let last = s.finish_capture().unwrap().unwrap();
+        assert_eq!(s.finish_capture().unwrap(), None);
+        let pages = s.scan_pages().unwrap();
+        assert_eq!(
+            pages.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [ids[0], ids[1], last]
+        );
+        // where they differ too much, what was held still in front of the camera counts
+        assert_eq!(pages[0].corners, WHOLE);
+        assert_eq!(pages[1].corners[0], (0.2, 0.1));
+        assert_eq!(pages[2].corners, WHOLE);
+        assert_eq!(std::fs::read_dir(d.0.join("scan")).unwrap().count(), 3);
+        assert!(s.get("capture").is_none());
     }
 
     #[test]

@@ -24,13 +24,13 @@ import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
-import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.lang.ref.WeakReference;
+import java.nio.ByteBuffer;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
@@ -73,6 +73,15 @@ final class Bridge {
 
     static native void stop();
 
+    /** What the scanner looks for from now on: a QR code to be stored as this photo, or (empty) pages. */
+    static native void lookFor(String code);
+
+    /** One picture of the camera, only its brightness; the answer is described in android.rs. */
+    static native float[] look(ByteBuffer y, int stride, int width, int height, int turns, long ms);
+
+    /** A photo was taken of what the last picture showed. */
+    static native void taken();
+
     /** For the file picker: documents on this phone as JSON; those matching the words if there are any. */
     static native String library(String words);
 
@@ -94,13 +103,10 @@ final class Bridge {
             case "dark":
                 return (app.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                         == Configuration.UI_MODE_NIGHT_YES ? "1" : "";
-            case "photo": {
-                Uri uri = Files.uri(new File(a));
-                Intent i = new Intent(MediaStore.ACTION_IMAGE_CAPTURE).putExtra(MediaStore.EXTRA_OUTPUT, uri);
-                i.setClipData(ClipData.newRawUri("", uri));
-                i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                return ask(i, PHOTO, "There is no camera app on this phone.");
-            }
+            case "photo":
+                return ask(new Intent(app, ScanActivity.class)
+                        .putExtra(ScanActivity.PATH, a)
+                        .putExtra(ScanActivity.WHAT, b), PHOTO, "The scanner cannot be opened.");
             case "files":
                 return ask(open("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), FILES, null);
             case "pictures":

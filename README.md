@@ -44,8 +44,9 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
   mobile data; keep all of them or only those you open or mark.
 * **Uploads**: chosen files, files shared from other apps and scans wait in a queue and are sent as soon as there is a connection,
   also when the app is closed or the phone was restarted. A file is never uploaded twice.
-* **Scanning**: photograph the pages; the sheet is found and straightened, shadows are removed, and all pages become one PDF; title,
-  date, correspondent, type and tags can be set right there. All on the phone; the server recognises the text after the upload.
+* **Scanning**: point the camera at a page: its edges are marked while you move, and once the app is 90 % sure and the page lies still it takes the photo by
+  itself. Lay down the next page and go on; the same one is not taken twice. A button takes photos by hand, *Auto* can be switched off, and there is a light. Pages are
+  straightened, shadows removed, and all become one PDF; title, date, correspondent, type and tags can be set right there. All on the phone; the server recognises the text after the upload.
 * **Writing**: memos and letters, also without a connection; receipts from the QR code on the till (fetched from the shop, or read from an Austrian register code).
 * **Your phone**: app lock with finger, face or PIN, no screenshots, documents in the system's file picker, a widget, notifications about new documents and
   deadlines (the phone asks your server itself every few hours; no push service), several servers, own HTTP headers.

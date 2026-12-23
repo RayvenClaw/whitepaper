@@ -18,7 +18,7 @@ use std::{
 };
 use whitepaper_app::{
     ctl::{self, Ctl},
-    phone::{Event, Incoming, Phone},
+    phone::{Event, Incoming, Phone, Shot},
 };
 use whitepaper_mobile_core::{Engine, backup::Folder, sync::Connection, util};
 
@@ -74,6 +74,8 @@ pub struct FakePhone {
     pub dir: PathBuf,
     pub net: Mutex<Option<Connection>>,
     pub photo: Mutex<Option<Vec<u8>>>,
+    /// So many further pages the scanner takes before it is closed.
+    pub more_photos: Mutex<usize>,
     pub files: Mutex<Vec<(String, Vec<u8>)>>,
     pub scheduled: Mutex<(bool, bool)>,
     pub handed_over: Mutex<Option<(PathBuf, String, bool)>>,
@@ -107,9 +109,13 @@ impl Phone for FakePhone {
     fn dark(&self) -> bool {
         false
     }
-    fn take_photo(&self, to: &Path) -> anyhow::Result<()> {
+    fn take_photo(&self, to: &Path, what: Shot) -> anyhow::Result<()> {
         if let Some(p) = self.photo.lock().unwrap().as_ref() {
             std::fs::write(to, p)?;
+            let more = *self.more_photos.lock().unwrap();
+            for n in (0..more).filter(|_| what == Shot::Pages) {
+                std::fs::write(to.with_extension(format!("{}.jpg", n + 2)), p)?;
+            }
         }
         ctl::event(Event::Photo);
         Ok(())
@@ -229,6 +235,7 @@ impl Screen {
             dir: dir.to_path_buf(),
             net: Mutex::new(Some(Connection { free: true })),
             photo: Default::default(),
+            more_photos: Default::default(),
             files: Default::default(),
             scheduled: Default::default(),
             handed_over: Default::default(),

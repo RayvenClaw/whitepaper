@@ -553,15 +553,20 @@ fn a_day_with_the_app() {
     s.until("scan page", |s| {
         s.ctl.app.global::<Ui>().get_page() == Page::Scan
     });
-    // a page too many
+    // two pages too many, both taken before the scanner was closed
+    *s.phone.more_photos.lock().unwrap() = 1;
     s.tap("Next page");
-    s.wait("Page 3");
-    s.tap("Page 3");
-    s.wait("Remove page");
-    s.tap("Remove page");
-    s.wait("Remove this page?");
-    s.tap("Remove");
-    s.wait("Save 2 pages");
+    s.wait("Save 4 pages");
+    *s.phone.more_photos.lock().unwrap() = 0;
+    for (page, left) in [("Page 4", "Save 3 pages"), ("Page 3", "Save 2 pages")] {
+        s.until("taken over", |s| !s.ctl.app.global::<Ui>().get_scan_busy());
+        s.tap(page);
+        s.wait("Remove page");
+        s.tap("Remove page");
+        s.wait("Remove this page?");
+        s.tap("Remove");
+        s.wait(left);
+    }
     s.write("Document title", "Doctor's letter");
     day("Date", "December 2026", "2026-12-01");
     assert_eq!(ui().get_scan_date(), "2026-12-01");

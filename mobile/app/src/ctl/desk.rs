@@ -12,7 +12,9 @@ use whitepaper_mobile_core::{
 /// For the page "What's new".
 const NEWS: [(&str, &str); 1] = [(
     "This version",
-    "• Write memos and letters; they are filed as PDF. Letters fit window envelopes and have an address book.\n\
+    "• The app has a scanner of its own: it marks the edges of the page while you point the camera at it and takes \
+       the photo by itself once it is sure. Several pages follow each other without pressing anything.\n\
+     • Write memos and letters; they are filed as PDF. Letters fit window envelopes and have an address book.\n\
      • Get receipts from the QR code on the till.\n\
      • Deadlines on the start page, notifications about them and about new documents.\n\
      • Lock the app, forbid screenshots, or let other apps choose your documents.\n\
@@ -1126,7 +1128,7 @@ impl Ctl {
                 s.set("capture_receipt", "1")?;
                 Ok(p)
             })
-            .and_then(|p| self.phone.take_photo(&p));
+            .and_then(|p| self.phone.take_photo(&p, Shot::Code));
         if let Err(e) = r {
             self.toast(&util::say(&e));
         }

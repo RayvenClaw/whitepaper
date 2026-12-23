@@ -413,19 +413,24 @@ pub fn read_code(photo: &Path) -> Result<String> {
             img.clone()
         }
         .into_luma8();
-        let (w, h) = (g.width() as usize, g.height() as usize);
-        let mut p = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| {
-            g.get_pixel(x as u32, y as u32).0[0]
-        });
-        for c in p.detect_grids() {
-            if let Ok((_, t)) = c.decode() {
-                return Ok(t);
-            }
+        if let Some(t) = decode(&g) {
+            return Ok(t);
         }
     }
     bail!(
         "No QR code was found in the photo. Try again closer, with the whole code in the picture."
     )
+}
+
+/// The first QR code in a grey picture that can be read.
+pub fn decode(g: &image::GrayImage) -> Option<String> {
+    let (w, h) = (g.width() as usize, g.height() as usize);
+    let mut p = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| {
+        g.get_pixel(x as u32, y as u32).0[0]
+    });
+    p.detect_grids()
+        .into_iter()
+        .find_map(|c| c.decode().ok().map(|(_, t)| t))
 }
 
 /// What a till's QR code says.
@@ -718,6 +723,13 @@ mod tests {
         let code = s.finish_receipt().unwrap().unwrap();
         assert_eq!(code, "https://shop.example/r/4711?x=1");
         assert!(!p.exists() && s.get("capture").is_none());
+        // seen by the scanner while it is pointed at the code
+        let p = s.start_capture(None).unwrap();
+        let gray = image::imageops::grayscale(&img);
+        let small = image::imageops::thumbnail(&gray, 1280, 960);
+        assert!(!crate::live::code(&image::GrayImage::new(640, 480), &p).unwrap() && !p.exists());
+        assert!(crate::live::code(&small, &p).unwrap());
+        assert_eq!(s.finish_receipt().unwrap().unwrap(), code);
         let p = s.start_capture(None).unwrap();
         image::RgbImage::new(300, 300).save(&p).unwrap();
         assert!(

@@ -506,14 +506,16 @@ impl Store {
             .prepare("SELECT photo FROM scan_pages")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
+        // photos the camera may just be writing, see scan.rs
+        let capture = self.get("capture").map(|n| n.replace(".jpg", "."));
         for (dir, known) in [("uploads", uploads), ("scan", photos)] {
             let Ok(rd) = std::fs::read_dir(self.dir.join(dir)) else {
                 continue;
             };
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
-                // photos the camera may just be writing are named capture-…; see scan.rs
-                if !known.contains(&name) && !name.starts_with("capture") {
+                let now = capture.as_ref().is_some_and(|c| name.starts_with(c));
+                if !known.contains(&name) && !now {
                     let _ = std::fs::remove_file(e.path());
                 }
             }
