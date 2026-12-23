@@ -1,6 +1,6 @@
 //! The live scanner: looks at the pictures the camera sends while it is pointed at a sheet, says where the
 //! sheet is and when to take the photo. No Android here, so all of it can be tested with drawn pictures.
-use crate::scan::{self, Corners, Found, WORK_SIDE, far};
+use crate::scan::{self, Corners, Found, LIKELY, WORK_SIDE, far};
 use anyhow::Result;
 use image::{
     GrayImage, ImageFormat, Luma,
@@ -14,8 +14,6 @@ use std::{collections::VecDeque, path::Path};
 
 /// From here on the photo is taken without being asked for.
 pub const SURE: f32 = 0.9;
-/// Less than this is a guess: drawn, but it neither counts as still there nor as steady.
-const LIKELY: f32 = 0.75;
 /// So long, and in so many pictures, the sheet has to lie still: a moving one gives a blurred photo.
 const HOLD_MS: u64 = 700;
 const HOLD_FRAMES: usize = 4;
@@ -70,7 +68,7 @@ pub struct Live {
 impl Live {
     /// `gray`: the picture upright and small, see `upright`. `ms`: any clock that only goes forward.
     pub fn frame(&mut self, gray: &GrayImage, ms: u64) -> Sight {
-        let found = scan::find(gray);
+        let found = scan::find(&[gray]);
         if !found.is_some_and(|f| f.sure >= LIKELY) {
             let since = ms.saturating_sub(*self.seen.get_or_insert(ms));
             self.gone |= since >= GONE_MS;

@@ -169,31 +169,96 @@ pub(crate) struct Found {
     pub corners: Corners,
     pub sure: f32,
 }
+/// Less than this is a guess: a box printed on the page, or a wrong corner.
+pub(crate) const LIKELY: f32 = 0.75;
+
+/// Four points in pixels.
+type Quad = [(f32, f32); 4];
 
 /// Find the sheet of paper. `None` if nothing in the photo looks like one.
 pub fn detect(photo: &RgbImage) -> Option<Corners> {
     let small = fit(photo.clone(), WORK_SIDE);
-    find(&imageops::grayscale(&small)).map(|f| f.corners)
+    // white paper and light wood are equally bright, but wood has little blue: the weakest channel tells
+    // them apart
+    let weakest = GrayImage::from_fn(small.width(), small.height(), |x, y| {
+        let p = small.get_pixel(x, y).0;
+        Luma([p[0].min(p[1]).min(p[2])])
+    });
+    find(&[&imageops::grayscale(&small), &weakest])
+        // a page that fills the picture is better left whole than cut to a table on it
+        .filter(|f| f.sure >= LIKELY)
+        .map(|f| f.corners)
 }
 
-/// The same in a small grey picture, its longest side about `WORK_SIDE`.
-pub(crate) fn find(small: &GrayImage) -> Option<Found> {
-    let gray = gaussian_blur_f32(small, 1.5);
-    let (w, h) = gray.dimensions();
+/// One grey picture of the scene and the edges in it.
+struct View {
+    gray: GrayImage,
+    edges: GrayImage,
+    /// The same with the gaps closed where an edge is faint.
+    thick: GrayImage,
+}
+
+/// The same in small grey pictures of one scene, their longest side about `WORK_SIDE`.
+pub(crate) fn find(small: &[&GrayImage]) -> Option<Found> {
+    let (w, h) = small.first()?.dimensions();
     if w < 50 || h < 50 {
         return None;
     }
-    let edges = canny(&gray, 15.0, 45.0);
-    // closes gaps where the edge is faint
-    let thick = dilate(&edges, Norm::LInf, 2);
+    let views: Vec<View> = small
+        .iter()
+        .map(|g| {
+            let gray = gaussian_blur_f32(g, 1.5);
+            let edges = canny(&gray, 15.0, 45.0);
+            let thick = dilate(&edges, Norm::LInf, 2);
+            View { gray, edges, thick }
+        })
+        .collect();
+    let sure = |q: &Quad, shape: f32| views.iter().map(|v| sure(v, q, shape)).fold(0.0, f32::max);
+    let mut all: Vec<(f32, Quad, f32)> = views.iter().flat_map(outlines).collect();
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut seen = all.into_iter().map(|(_, q, shape)| (q, sure(&q, shape)));
+    let first = seen.next();
+    let (q, sure) = first
+        .into_iter()
+        .chain(seen)
+        .find(|f| f.1 >= LIKELY)
+        .or_else(|| {
+            let q = by_sides(&views)?;
+            Some((q, sure(&q, 1.0))).filter(|f| f.1 >= LIKELY)
+        })
+        .or(first)?;
+    // a little inside: a rim of table looks worse than a hair less paper
+    let c = middle(&q);
+    let q = q.map(|p| {
+        let k = 1.0 - 6.0 / dist(p, c).max(25.0);
+        (c.0 + (p.0 - c.0) * k, c.1 + (p.1 - c.1) * k)
+    });
+    let f = |v: f32, m: u32| (v / (m - 1) as f32).clamp(0.0, 1.0);
+    Some(Found {
+        corners: q.map(|p| (f(p.0, w), f(p.1, h))),
+        sure,
+    })
+}
+
+fn middle(q: &Quad) -> (f32, f32) {
+    (
+        q.iter().map(|p| p.0).sum::<f32>() / 4.0,
+        q.iter().map(|p| p.1).sum::<f32>() / 4.0,
+    )
+}
+
+/// Areas with four corners: how much each looks like a sheet, where it is, and how well it is filled.
+fn outlines(view: &View) -> Vec<(f32, Quad, f32)> {
+    let (gray, thick) = (&view.gray, &view.thick);
+    let (w, h) = gray.dimensions();
     // a light sheet on a darker table is one bright region, even with a broken outline
-    let bright = threshold(&gray, otsu_level(&gray), ThresholdType::Binary);
+    let bright = threshold(gray, otsu_level(gray), ThresholdType::Binary);
 
     let area_of = |h: &[Point<i32>]| contour_area(h);
     let all = (w * h) as f64;
     let mut shapes: Vec<Vec<Point<i32>>> = vec![];
     let mut cells: Vec<Vec<Point<i32>>> = vec![];
-    for mask in [&thick, &bright] {
+    for mask in [thick, &bright] {
         // a frame of background: a sheet touching the border still has a closed outline
         let mut framed = GrayImage::new(w + 2, h + 2);
         imageops::replace(&mut framed, mask, 1, 1);
@@ -220,7 +285,7 @@ pub(crate) fn find(small: &GrayImage) -> Option<Found> {
         }
     }
 
-    let mut best: Option<(f32, Corners, f32)> = None;
+    let mut found = vec![];
     for hull in shapes {
         if area_of(&hull) < 0.12 * all {
             continue;
@@ -238,47 +303,134 @@ pub(crate) fn find(small: &GrayImage) -> Option<Found> {
         if !(0.9..1.12).contains(&shape) {
             continue;
         }
-        let support = support(&thick, &q);
+        let support = support(thick, &q);
         if support < 0.6 {
             continue;
         }
-        let score = area * support * support;
-        if best.as_ref().is_none_or(|b| score > b.0) {
-            best = Some((score, q, sure(&gray, &thick, &q, shape)));
-        }
+        found.push((area * support * support, q, shape));
     }
-    let (_, q, sure) = best?;
-    // a little inside: a rim of table looks worse than a hair less paper
-    let c = (
-        q.iter().map(|p| p.0).sum::<f32>() / 4.0,
-        q.iter().map(|p| p.1).sum::<f32>() / 4.0,
-    );
-    let q = q.map(|p| {
-        let k = 1.0 - 6.0 / dist(p, c).max(25.0);
-        (c.0 + (p.0 - c.0) * k, c.1 + (p.1 - c.1) * k)
-    });
-    let f = |v: f32, m: u32| (v / (m - 1) as f32).clamp(0.0, 1.0);
-    Some(Found {
-        corners: q.map(|p| (f(p.0, w), f(p.1, h))),
-        sure,
-    })
+    found
 }
 
-/// How sure it is that this is a sheet, all of it: from corner to corner each side lies on an edge, or it
-/// is lighter inside than outside, which also shows pale paper on pale wood; and the shape is filled.
-fn sure(gray: &GrayImage, edges: &GrayImage, q: &[(f32, f32); 4], shape: f32) -> f32 {
+/// A sheet that nearly fills the picture often has no closed outline: writing runs into the edge, or a
+/// corner curls. Look for each of its sides by itself: a straight edge near the border with something
+/// darker beyond it. A side that is not found is the border of the picture.
+fn by_sides(views: &[View]) -> Option<Quad> {
+    let (w, h) = views.first()?.gray.dimensions();
+    let near: Vec<GrayImage> = views
+        .iter()
+        .map(|v| dilate(&v.edges, Norm::LInf, 1))
+        .collect();
+    let hit = |x: f32, y: f32| {
+        let (x, y) = (x as u32, y as u32);
+        x < w && y < h && near.iter().any(|e| e.get_pixel(x, y).0[0] > 0)
+    };
+    let (fw, fh) = ((w - 1) as f32, (h - 1) as f32);
+    let side = |i: usize| {
+        // the line that leaves the border by `p` at its start and by `q` at its end
+        let line = |p: f32, q: f32| match i {
+            0 => ((0.0, p), (fw, q)),
+            1 => ((fw - p, 0.0), (fw - q, fh)),
+            2 => ((fw, fh - p), (0.0, fh - q)),
+            _ => ((p, fh), (q, 0.0)),
+        };
+        let (deep, len) = if i.is_multiple_of(2) {
+            (fh, fw)
+        } else {
+            (fw, fh)
+        };
+        let reach = (deep * 0.3) as i32;
+        let slant = (len * 0.14) as i32;
+        let mut all = vec![];
+        for p in (4..reach).step_by(2) {
+            for q in ((p - slant).max(4)..(p + slant).min(reach)).step_by(2) {
+                let (a, b) = line(p as f32, q as f32);
+                let n = (0..60)
+                    .filter(|s| {
+                        let t = (*s as f32 + 0.5) / 60.0;
+                        hit(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
+                    })
+                    .count();
+                if n >= 33 {
+                    all.push((n, a, b));
+                }
+            }
+        }
+        all.sort_by_key(|l| std::cmp::Reverse(l.0));
+        all.into_iter()
+            .take(60)
+            .find(|(_, a, b)| views.iter().any(|v| step(&v.gray, *a, *b) >= 10))
+            .map_or(line(0.0, 0.0), |(_, a, b)| (a, b))
+    };
+    let lines: [_; 4] = std::array::from_fn(side);
+    let mut q = [(0.0, 0.0); 4];
+    for (i, corner) in q.iter_mut().enumerate() {
+        let ((p, p2), (r, r2)) = (lines[(i + 3) % 4], lines[i]);
+        let (d, e) = ((p2.0 - p.0, p2.1 - p.1), (r2.0 - r.0, r2.1 - r.1));
+        let det = d.0 * e.1 - d.1 * e.0;
+        if det.abs() < 1.0 {
+            return None;
+        }
+        let t = ((r.0 - p.0) * e.1 - (r.1 - p.1) * e.0) / det;
+        *corner = (p.0 + d.0 * t, p.1 + d.1 * t);
+    }
+    plausible(&q).then_some(q)
+}
+
+/// How much brighter the ground is on the inner side of a line that goes clockwise around a sheet, as the
+/// middle of many places. The brightest nearby is the ground: writing next to the edge does not count.
+fn step(gray: &GrayImage, a: (f32, f32), b: (f32, f32)) -> i32 {
+    let (w, h) = (gray.width() as f32, gray.height() as f32);
+    let len = dist(a, b).max(1.0);
+    let into = (-(b.1 - a.1) / len, (b.0 - a.0) / len);
+    let mut all: Vec<i32> = (0..50)
+        .filter_map(|s| {
+            let t = 0.05 + 0.9 * s as f32 / 49.0;
+            let (x, y) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            let ground = |from: i32, to: i32| {
+                (from..to)
+                    .step_by(2)
+                    .filter_map(|d| {
+                        let (x, y) = (x + into.0 * d as f32, y + into.1 * d as f32);
+                        (x >= 0.0 && y >= 0.0 && x < w && y < h)
+                            .then(|| gray.get_pixel(x as u32, y as u32).0[0] as i32)
+                    })
+                    .max()
+            };
+            Some(ground(5, 17)? - ground(-17, -4)?)
+        })
+        .collect();
+    if all.len() < 25 {
+        return 0;
+    }
+    all.sort_unstable();
+    all[all.len() / 2]
+}
+
+/// How sure it is that this is a sheet: from corner to corner each side lies on an edge, or it is lighter
+/// inside than outside, which also shows pale paper on pale wood; and the shape is filled. Sides that are
+/// the border of the picture say nothing; at least two have to be inside of it.
+fn sure(view: &View, q: &Quad, shape: f32) -> f32 {
     const N: usize = 40;
-    let c = (
-        q.iter().map(|p| p.0).sum::<f32>() / 4.0,
-        q.iter().map(|p| p.1).sum::<f32>() / 4.0,
-    );
+    let gray = &view.gray;
+    let (w, h) = (gray.width() as f32, gray.height() as f32);
+    let c = middle(q);
     let at = |x: f32, y: f32| {
-        (x >= 0.0 && y >= 0.0 && x < gray.width() as f32 && y < gray.height() as f32)
+        (x >= 0.0 && y >= 0.0 && x < w && y < h)
             .then(|| gray.get_pixel(x as u32, y as u32).0[0] as i32)
     };
     let (mut lighter, mut n) = (0, 0);
-    let sides: [f32; 4] = std::array::from_fn(|i| {
+    let sides: [Option<f32>; 4] = std::array::from_fn(|i| {
         let (a, b) = (q[i], q[(i + 1) % 4]);
+        let border = |p: (f32, f32)| match i {
+            0 => p.1 <= 4.0,
+            1 => p.0 >= w - 5.0,
+            2 => p.1 >= h - 5.0,
+            _ => p.0 <= 4.0,
+        };
+        if border(a) && border(b) {
+            return None;
+        }
         let len = dist(a, b).max(1.0);
         // away from the middle of the sheet
         let mut out = ((b.1 - a.1) / len, (a.0 - b.0) / len);
@@ -290,10 +442,14 @@ fn sure(gray: &GrayImage, edges: &GrayImage, q: &[(f32, f32); 4], shape: f32) ->
             // the very corners are often bent or round
             let t = 0.02 + 0.96 * s as f32 / (N - 1) as f32;
             let (x, y) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
-            let step = match (
-                at(x - out.0 * 7.0, y - out.1 * 7.0),
-                at(x + out.0 * 7.0, y + out.1 * 7.0),
-            ) {
+            // the lightest nearby is the ground: a line or writing beside the edge does not count
+            let ground = |from: i32, to: i32| {
+                (from..=to)
+                    .step_by(3)
+                    .filter_map(|d| at(x + out.0 * d as f32, y + out.1 * d as f32))
+                    .max()
+            };
+            let step = match (ground(-10, -4), ground(5, 14)) {
                 (Some(inside), Some(outside)) => {
                     n += 1;
                     inside > outside + 6
@@ -301,12 +457,18 @@ fn sure(gray: &GrayImage, edges: &GrayImage, q: &[(f32, f32); 4], shape: f32) ->
                 _ => false,
             };
             lighter += step as usize;
-            good += (step || on_edge(edges, x as i32, y as i32)) as usize;
+            good += (step || on_edge(&view.thick, x as i32, y as i32)) as usize;
         }
-        good as f32 / N as f32
+        Some(good as f32 / N as f32)
     });
-    let weakest = sides.iter().copied().fold(1.0, f32::min);
-    let mean = sides.iter().sum::<f32>() / 4.0;
+    let free: Vec<f32> = sides.iter().flatten().copied().collect();
+    // from edge to edge at the top and the bottom only: a letterhead and its footer
+    let banded = sides[1].is_none() && sides[3].is_none();
+    if free.len() < 2 || banded {
+        return 0.0;
+    }
+    let weakest = free.iter().copied().fold(1.0, f32::min);
+    let mean = free.iter().sum::<f32>() / free.len() as f32;
     let filled = 1.0 - (1.0 - shape).abs();
     // a frame or a table printed on a page has edges, too, but the same paper on both sides
     let paper = lighter as f32 / n.max(1) as f32;
@@ -979,6 +1141,72 @@ pub mod tests {
         let edge: Corners = [(0.0, 0.0), (0.9, 0.0), (0.9, 0.95), (0.0, 0.95)];
         let c = detect(&photo(edge, 60, false)).unwrap();
         assert!(far(&c, &edge) < 0.03, "{c:?}");
+    }
+
+    #[test]
+    fn finds_a_sheet_that_nearly_fills_the_photo_with_writing_up_to_its_edges() {
+        let at: Corners = [(0.05, 0.04), (0.95, 0.06), (0.96, 0.96), (0.03, 0.95)];
+        let mut img = photo(at, 120, false);
+        let (w, h) = img.dimensions();
+        // strokes that run over the left and the right edge break the outline into pieces
+        for y in (120..1500).step_by(46) {
+            for x in (20..w - 20).filter(|x| *x < 190 || *x > w - 190) {
+                for d in 0..5 {
+                    let y = y + d + (x / 6) % 9;
+                    if y < h && (x / 23) % 3 != 0 {
+                        img.put_pixel(x, y, Rgb([55, 55, 70]));
+                    }
+                }
+            }
+        }
+        let c = detect(&img).unwrap();
+        assert!(far(&c, &at) < 0.035, "{c:?}");
+    }
+
+    #[test]
+    fn a_page_that_fills_the_photo_is_not_cut_to_what_is_printed_on_it() {
+        let page = |f: &dyn Fn(u32, u32) -> Option<[u8; 3]>| {
+            RgbImage::from_fn(1200, 1600, |x, y| {
+                let text = y % 44 > 30 && (150..1050).contains(&x) && (x / 11) % 5 != 0;
+                let text = text && (100..1500).contains(&y);
+                Rgb(match f(x, y) {
+                    _ if text => [50, 50, 50],
+                    Some(c) => c,
+                    None => [250, 250, 250],
+                })
+            })
+        };
+        let within = |x: u32, y: u32, d: u32| {
+            (110 + d..1090 - d).contains(&x) && (90 + d..1510 - d).contains(&y)
+        };
+        let frame = page(&|x, y| (within(x, y, 0) && !within(x, y, 5)).then_some([30; 3]));
+        assert_eq!(detect(&frame), None);
+        let table = page(&|x, y| {
+            let line = (x - 110.min(x)) % 196 < 4 || (y - 90.min(y)) % 142 < 4;
+            (within(x, y, 0) && line).then_some([60; 3])
+        });
+        assert_eq!(detect(&table), None);
+        // a tinted box between two paragraphs, and a letterhead from edge to edge
+        let tinted = page(&|x, y| {
+            let b = (120..1080).contains(&x) && (500..1000).contains(&y);
+            b.then_some([221, 228, 238])
+        });
+        assert_eq!(detect(&tinted), None);
+        let head = page(&|_, y| (y < 260).then_some([8, 70, 130]));
+        assert_eq!(detect(&head), None);
+    }
+
+    #[test]
+    fn tells_white_paper_from_light_wood_by_its_colour() {
+        let mut img = photo(TILTED, 200, false);
+        // as bright as the paper in the shade, but yellow
+        for p in img.pixels_mut() {
+            if p.0[0] < 215 && p.0[0] > 180 {
+                p.0 = [236, 226, 170];
+            }
+        }
+        let c = detect(&img).unwrap();
+        assert!(far(&c, &TILTED) < 0.025, "{c:?}");
     }
 
     #[test]

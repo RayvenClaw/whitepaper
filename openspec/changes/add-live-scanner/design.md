@@ -2,14 +2,19 @@
 
 ## How sure is "90 %"
 
-For the best four-sided shape in the picture: the share of each side, from corner to corner, that lies on an edge or is lighter inside
+For a four-sided shape in the picture: the share of each side, from corner to corner, that lies on an edge or is lighter inside
 than outside, the mean of all sides and the weakest one counting half each; times how well the shape is filled; times 0.7 to 1 by how much of the
 outline has lighter paper inside. The last factor keeps tables and frames printed on a page apart from a page: these have
-the same paper on both sides.
+the same paper on both sides. "Lighter" compares the lightest spots nearby, so that a line or writing beside the edge does not count.
+
+Closed outlines are looked at first, the largest and clearest in front. Writing that runs into the edge or a curled corner leaves none; then each
+side is looked for by itself, as the server does for uploaded photos.
 
 Measured with 47 pictures (photos of letters, receipts, books and handwriting on wood, cloth and in shadow, and pages that fill the
-picture): every page that was wholly in the picture and whose corners were found right got 0.91 or more, everything else 0.8 or less. The one exception is a white panel on a coloured
-flyer that fills the picture.
+picture): the 27 sheets that are wholly in the picture were all found and got 0.89 or more, what is printed on pages 0.7 or less. The one
+exception is a white panel on a coloured flyer that fills the picture.
+
+Below 0.75 a photo is left whole. Before, a page added from pictures could be cut to a table on it.
 
 ## When the photo is taken
 
