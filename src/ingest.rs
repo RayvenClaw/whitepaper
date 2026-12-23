@@ -124,22 +124,41 @@ pub async fn record_done_task(
 }
 
 pub fn spawn_background(st: AppState) {
-    let pool = st.pool.clone();
     tokio::spawn(async move {
-        // crash recovery: tasks interrupted mid-flight are retried, up to 3 attempts
-        let _ = crate::sql::query(
-            "UPDATE tasks SET status = 'PENDING' WHERE status = 'STARTED' AND attempts < 3",
-        )
-        .execute(&pool)
-        .await;
-        let _ = crate::sql::query("UPDATE tasks SET status = 'FAILURE', result = 'Interrupted too many times', date_done = ? WHERE status = 'STARTED'").bind(chrono::Utc::now().to_rfc3339()).execute(&pool).await;
-        let _ = classifier::load(&pool).await;
+        // before any work: a task just begun would look like an interrupted one and be done twice
+        if let Err(e) = recover(&st).await {
+            tracing::error!("cannot tidy up after the last run: {e:#}");
+        }
+        let _ = classifier::load(&st.pool).await;
+        for _ in 0..st.cfg.task_workers {
+            tokio::spawn(worker(st.clone()));
+        }
+        tokio::spawn(consume_watcher(st.clone()));
+        tokio::spawn(maintenance(st));
     });
-    for _ in 0..st.cfg.task_workers {
-        tokio::spawn(worker(st.clone()));
+}
+
+/// What a crash left behind. Call it while no task is being done.
+pub async fn recover(st: &AppState) -> Result<()> {
+    // without a file name: its files were still being written. The task takes it in again.
+    let half: Vec<i64> = crate::sql::scalar("SELECT id FROM documents WHERE filename = ''")
+        .fetch_all(&st.pool)
+        .await?;
+    for id in half {
+        tracing::warn!("document {id} was not taken in completely; it is taken in again");
+        crate::files::purge_document(st, id).await?;
     }
-    tokio::spawn(consume_watcher(st.clone()));
-    tokio::spawn(maintenance(st));
+    // interrupted tasks are retried, up to 3 attempts
+    crate::sql::query(
+        "UPDATE tasks SET status = 'PENDING' WHERE status = 'STARTED' AND attempts < 3",
+    )
+    .execute(&st.pool)
+    .await?;
+    crate::sql::query("UPDATE tasks SET status = 'FAILURE', result = 'Interrupted too many times', date_done = ? WHERE status = 'STARTED'")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&st.pool)
+        .await?;
+    Ok(())
 }
 
 async fn maintenance(st: AppState) {
@@ -1048,6 +1067,11 @@ async fn consume(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)
         || st.cfg.consumption_dir.as_path() != Path::new("")
             && source.starts_with(&st.cfg.consumption_dir)
     {
+        // The last commits may still be in memory only. This puts them on the disk, as the files are
+        // already: from here on the source is not needed even if the power fails.
+        crate::sql::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .fetch_optional(&st.pool)
+            .await?;
         let _ = tokio::fs::remove_file(&source).await;
     }
     Ok((format!("Success. New document id {id} created"), Some(id)))
@@ -1173,6 +1197,7 @@ async fn store_document(
     // write files, then record names; undo on failure
     let ext = ext_for(mime, name);
     let write = async {
+        let _names = crate::files::names().await;
         let (orig_name, arch_name) = crate::files::initial_names(st, id, &ext, has_archive).await?;
         let (op, ap) = (
             st.cfg.originals_dir().join(&orig_name),
@@ -1181,12 +1206,12 @@ async fn store_document(
         if let Some(p) = op.parent() {
             tokio::fs::create_dir_all(p).await?;
         }
-        tokio::fs::write(&op, bytes).await?;
+        crate::files::replace(op, bytes.to_vec()).await?;
         if let (Some(p), Some(data)) = (&ap, &ex.archive) {
             if let Some(d) = p.parent() {
                 tokio::fs::create_dir_all(d).await?;
             }
-            tokio::fs::write(p, data).await?;
+            crate::files::replace(p.clone(), data.clone()).await?;
         }
         if let Some(t) = &ex.thumb {
             tokio::fs::create_dir_all(st.cfg.thumbs_dir()).await?;
@@ -1199,7 +1224,7 @@ async fn store_document(
                 img.height(),
                 image::ExtendedColorType::Rgb8,
             )?;
-            tokio::fs::write(tp, buf).await?;
+            crate::files::replace(tp, buf).await?;
         }
         crate::sql::query("UPDATE documents SET filename = ?, archive_filename = ? WHERE id = ?")
             .bind(&orig_name)
@@ -1242,6 +1267,7 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
     let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, &m2, &n2, &known)).await??;
     crops::suggest(&st.pool, id, &ex.crops).await?;
     // Reading can take minutes: the document may have been renamed or deleted meanwhile.
+    let names = crate::files::names().await;
     let old: Option<String> =
         crate::sql::scalar("SELECT archive_filename FROM documents WHERE id = ?")
             .bind(id)
@@ -1291,6 +1317,7 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
     {
         let _ = tokio::fs::remove_file(st.cfg.archive_dir().join(a)).await;
     }
+    drop(names);
     crate::search::reindex_document(&st.pool, id).await?;
     Ok((format!("Success. Document {id} reprocessed"), Some(id)))
 }

@@ -2342,6 +2342,72 @@ mod tests {
         b
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn documents_of_one_name_never_share_a_file() {
+        let (_app, st, _d) = app().await;
+        let sp =
+            crate::sql::query("INSERT INTO storage_paths (name, path) VALUES ('s', 'all/{title}')")
+                .execute(&st.pool)
+                .await
+                .unwrap()
+                .last_insert_rowid();
+        for i in 0..200 {
+            let n = format!("{i}.txt");
+            let p = st.cfg.data_dir.join("tmp").join(&n);
+            std::fs::write(&p, format!("number {i}")).unwrap();
+            let o = json!({"title": "Same", "storage_path": sp});
+            crate::ingest::enqueue_file(&st, &p, &n, None, o, true, "api_upload")
+                .await
+                .unwrap();
+        }
+        let workers = (0..8).map(|_| {
+            let st = st.clone();
+            tokio::spawn(async move { work(&st).await })
+        });
+        for w in workers.collect::<Vec<_>>() {
+            w.await.unwrap();
+        }
+        let rows = crate::sql::query("SELECT filename, content FROM documents")
+            .fetch_all(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 200);
+        for r in rows {
+            let (f, text): (String, String) = (r.get("filename"), r.get("content"));
+            let on_disk = std::fs::read_to_string(st.cfg.originals_dir().join(&f)).unwrap();
+            assert_eq!(on_disk.trim(), text.trim(), "{f}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_leaves_no_half_documents() {
+        let (_app, st, _d) = app().await;
+        let p = st.cfg.data_dir.join("tmp/a.txt");
+        std::fs::write(&p, "whole").unwrap();
+        crate::ingest::enqueue_file(&st, &p, "a.txt", None, json!({}), true, "api_upload")
+            .await
+            .unwrap();
+        // as if the server had been stopped after the entry was made, before the files were there
+        crate::sql::query("UPDATE tasks SET status = 'STARTED', attempts = 1")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        crate::sql::query("INSERT INTO documents (title, content, mime_type, checksum, created, modified, added, filename) VALUES ('a', 'whole', 'text/plain', 'x', '2026-01-01', '', '', '')")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        crate::ingest::recover(&st).await.unwrap();
+        work(&st).await;
+        let names: Vec<String> = crate::sql::scalar("SELECT filename FROM documents")
+            .fetch_all(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(names.len(), 1);
+        let kept = std::fs::read(st.cfg.originals_dir().join(&names[0])).unwrap();
+        assert_eq!(kept, b"whole");
+        assert!(!p.exists(), "only now is the upload gone");
+    }
+
     #[tokio::test]
     async fn a_new_time_of_change_comes_with_the_new_file() {
         use crate::sheet::tests::{TILTED, photo};

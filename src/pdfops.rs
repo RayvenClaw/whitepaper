@@ -191,7 +191,7 @@ async fn queue_new(
     let dir = st.cfg.data_dir.join("tmp");
     tokio::fs::create_dir_all(&dir).await?;
     let p = dir.join(format!("{}.pdf", uuid::Uuid::new_v4()));
-    tokio::fs::write(&p, bytes).await?;
+    crate::files::replace(p.clone(), bytes).await?;
     crate::ingest::enqueue_file(st, &p, name, Some(u.id), overrides, true, "manual").await?;
     Ok(())
 }

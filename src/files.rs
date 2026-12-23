@@ -192,6 +192,13 @@ fn ext_of(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Held from choosing a free name until a file has it: otherwise two documents with the same title,
+/// taken in at the same time, would choose the same one, and the second would replace the first.
+static NAMES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub async fn names() -> tokio::sync::MutexGuard<'static, ()> {
+    NAMES.lock().await
+}
+
 /// Desired relative name (without collision handling) for a document, or None when naming is by id.
 async fn desired(st: &AppState, id: i64, ext: &str) -> Result<Option<String>> {
     let tpl: Option<String> = crate::sql::scalar("SELECT s.path FROM documents d JOIN storage_paths s ON s.id = d.storage_path_id WHERE d.id = ?").bind(id).fetch_optional(&st.pool).await?
@@ -253,6 +260,7 @@ fn prune_empty_dirs(mut dir: PathBuf, root: &Path) {
 
 /// Re-apply the filename template after metadata changed. Moves are rolled back if the DB update fails.
 pub async fn refresh_filename(st: &AppState, id: i64) -> Result<()> {
+    let _names = names().await;
     let Some(r) =
         crate::sql::query("SELECT filename, archive_filename FROM documents WHERE id = ?")
             .bind(id)
@@ -263,6 +271,10 @@ pub async fn refresh_filename(st: &AppState, id: i64) -> Result<()> {
     };
     let cur: String = r.get("filename");
     let cur_arch: Option<String> = r.get("archive_filename");
+    if cur.is_empty() {
+        // still being taken in; it gets its name there
+        return Ok(());
+    }
     let (odir, adir) = (st.cfg.originals_dir(), st.cfg.archive_dir());
     let Some(want) = desired(st, id, &ext_of(&cur)).await? else {
         return Ok(());
@@ -321,7 +333,7 @@ pub async fn refresh_filename(st: &AppState, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Choose the stored filename for a freshly ingested original.
+/// Choose the stored filename for a freshly ingested original. Hold `names` until it is written.
 pub async fn initial_names(
     st: &AppState,
     id: i64,
@@ -356,7 +368,12 @@ pub async fn replace(path: PathBuf, data: Vec<u8>) -> Result<()> {
         let done = std::fs::File::create(&tmp).and_then(|mut f| {
             f.write_all(&data)?;
             f.sync_all()?;
-            std::fs::rename(&tmp, &path)
+            std::fs::rename(&tmp, &path)?;
+            // the new name has to survive a power cut, too; not every file system can do this
+            if let Some(d) = path.parent().and_then(|d| std::fs::File::open(d).ok()) {
+                let _ = d.sync_all();
+            }
+            Ok(())
         });
         if done.is_err() {
             let _ = std::fs::remove_file(&tmp);
