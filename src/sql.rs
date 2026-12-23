@@ -43,6 +43,7 @@ fn open(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
     c.execute_batch(
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
     )?;
+    c.create_collation(crate::names::COLLATION, crate::names::compare)?;
     c.set_prepared_statement_cache_capacity(64);
     Ok(c)
 }

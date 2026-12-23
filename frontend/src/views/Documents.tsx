@@ -22,7 +22,21 @@ import {
   tags,
 } from "../session";
 import { Permissions } from "../sharing";
-import { attempt, errMsg, fmtDate, Head, Link, Modal, Pager, Seg, Thumb, Tick, toast, useTicked } from "../ui";
+import {
+  attempt,
+  errMsg,
+  fmtDate,
+  Head,
+  Link,
+  Modal,
+  Pager,
+  Seg,
+  SortHead,
+  Thumb,
+  Tick,
+  toast,
+  useTicked,
+} from "../ui";
 
 const ORDER: [string, string][] = [
   ["-created", "Created (newest)"],
@@ -531,17 +545,12 @@ function HeadCell({ c, ordering, onSort }: { c: Column; ordering: string; onSort
   const by = COLUMNS.find(([k]) => k === c)?.[2];
   const name = c === "preview" ? <span class="sr">Preview</span> : headOf(c);
   if (!by) return <th class={classOf(c)}>{name}</th>;
-  const down = ordering === `-${by}`;
-  const on = down || ordering === by;
   // the newest and the highest number first, names from A
   const first = ["created", "added", "modified", "page_count", "archive_serial_number"].includes(by) ? `-${by}` : by;
   return (
-    <th class={classOf(c)} aria-sort={on ? (down ? "descending" : "ascending") : undefined}>
-      <button type="button" class="sorter" onClick={() => onSort(on ? (down ? by : `-${by}`) : first)}>
-        {name}
-        {on && <Icon name={down ? "down" : "up"} />}
-      </button>
-    </th>
+    <SortHead by={by} first={first} order={ordering} onOrder={onSort} class={classOf(c)}>
+      {name}
+    </SortHead>
   );
 }
 

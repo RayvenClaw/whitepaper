@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import { TagField } from "../about";
+import { TagChips, TagField } from "../about";
 import { api, blobUrl, type Doc, download, type Entity, fileChanged, fileUrl, type Page } from "../api";
 import { CfInput } from "../cf";
-import { tagColors } from "../colors";
 import { CropProposals, CropTool, recutting } from "../crops";
 import { recount } from "../menu";
 import { parsePages } from "../pages";
@@ -423,26 +422,7 @@ export default function DocDetail({ id }: { id: number }) {
                   onChange={(t) => set("tags", t)}
                 />
               ) : (
-                <div class="chips">
-                  {sorted(tags.value).map((t) => {
-                    const on = form.tags?.includes(t.id);
-                    return (
-                      <button
-                        type="button"
-                        key={t.id}
-                        class={`chip${on ? " on" : ""}`}
-                        aria-pressed={!!on}
-                        disabled={!edit}
-                        style={on ? tagColors(t) : undefined}
-                        onClick={() =>
-                          set("tags", on ? form.tags!.filter((x) => x !== t.id) : [...(form.tags ?? []), t.id])
-                        }
-                      >
-                        {t.name}
-                      </button>
-                    );
-                  })}
-                </div>
+                <TagChips value={form.tags ?? []} disabled={!edit} onChange={(t) => set("tags", t)} />
               )}
             </fieldset>
             {(cfs.length > 0 || (edit && customFields.value.length > 0)) && (

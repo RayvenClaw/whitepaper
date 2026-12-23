@@ -124,6 +124,6 @@ check("restore refuses to overwrite existing data", p.returncode != 0 and "alrea
 import sqlite3
 for d in (to1, to2, to3):
     if not os.path.exists(d + "/data/whitepaper.db"): check("restored database present in " + d, False); continue
-    c = sqlite3.connect(d + "/data/whitepaper.db"); n = c.execute("select count(*) from documents").fetchone()[0]
+    c = sqlite3.connect(d + "/data/whitepaper.db"); n = c.execute("select count(*) from documents where deleted_at is null").fetchone()[0]
     check(f"restored database has all {docs_before} documents ({os.path.basename(d)})", n == docs_before, n)
 print(f"\n{ok} passed, {bad} failed"); sys.exit(1 if bad else 0)

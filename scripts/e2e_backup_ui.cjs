@@ -29,7 +29,7 @@ const check = (n, ok, x = "") => { ok ? passed++ : failed++; console.log(`${ok ?
   await p.click("button[role=tab]:has-text('Overview')");
   await p.click("button:has-text('Back up now')"); await p.waitForFunction(() => !!document.querySelector("table .st.success"), null, { timeout: 120000 });
   const row = await p.locator("table >> nth=0").innerText();
-  check("manual backup finished on both targets and is marked encrypted", /Proxmox/.test(row) && /Local/.test(row) && /encrypted/.test(row), row);
+  check("manual backup finished on both targets and is marked encrypted", /Proxmox/.test(row) && /Local/.test(row) && /encrypted/i.test(row), row);
   await p.click("button[role=tab]:has-text('Settings')"); await p.click("button:has-text('List snapshots')"); await p.waitForSelector("table >> text=host/");
   check("snapshots listed from the server", (await p.locator("td:has-text('host/')").count()) >= 1);
   await p.screenshot({ path: "/tmp/ui-e2e/backup.png", fullPage: true });

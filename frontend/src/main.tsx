@@ -6,7 +6,18 @@ import { activeKey, type Entry, groups, menuViews, recount, SETTINGS, startHref 
 import { prefs } from "./prefs";
 import { match, mayLeave, navigate, path } from "./router";
 import { viewHref } from "./rules";
-import { appName, can, loadEntities, loadViews, type Me, me, queue, savedViews, waiting } from "./session";
+import {
+  appName,
+  can,
+  forgetEntities,
+  loadEntities,
+  loadViews,
+  type Me,
+  me,
+  queue,
+  savedViews,
+  waiting,
+} from "./session";
 import { adoptServerTheme, applyAppearance, setAppearance, setTheme, type Theme, theme } from "./theme";
 import { Async, attempt, errMsg, Link, Logo, Toasts, toast } from "./ui";
 import { upload, uploads } from "./uploads";
@@ -312,6 +323,7 @@ function App() {
       me.value = null;
       queue.value = null;
       waiting.value = {};
+      forgetEntities();
       uploads.value = [];
       document.title = "whitepaper";
     }

@@ -417,7 +417,7 @@ export function DocumentPage() {
         </Rows>
         <Pick
           label="Choosing tags"
-          hint="With many tags the list is easier to use."
+          hint="Of more than 40 tags the most used are shown, and a field finds the others."
           value={p.tagPicker}
           options={[
             ["all", "All of them to click on"],

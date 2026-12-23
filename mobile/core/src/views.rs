@@ -172,21 +172,21 @@ pub fn order(view: &Value) -> &'static str {
         ("added", false) => "d.added DESC, d.id DESC",
         ("modified", true) => "d.modified, d.id DESC",
         ("modified", false) => "d.modified DESC, d.id DESC",
-        ("title", true) => "d.title COLLATE NOCASE, d.id DESC",
-        ("title", false) => "d.title COLLATE NOCASE DESC, d.id DESC",
+        ("title", true) => "d.title COLLATE names, d.id DESC",
+        ("title", false) => "d.title COLLATE names DESC, d.id DESC",
         ("archive_serial_number", true) => "d.asn, d.id DESC",
         ("archive_serial_number", false) => "d.asn DESC, d.id DESC",
         ("correspondent__name", true) => {
-            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE NOCASE, d.id DESC"
+            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE names, d.id DESC"
         }
         ("correspondent__name", false) => {
-            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE NOCASE DESC, d.id DESC"
+            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE names DESC, d.id DESC"
         }
         ("document_type__name", true) => {
-            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE NOCASE, d.id DESC"
+            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE names, d.id DESC"
         }
         ("document_type__name", false) => {
-            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE NOCASE DESC, d.id DESC"
+            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE names DESC, d.id DESC"
         }
         _ => "d.created DESC, d.id DESC",
     }

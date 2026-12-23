@@ -11,3 +11,4 @@ mobile/core/*
 !mobile/core/src
 mobile/core/src/*
 !mobile/core/src/compose.rs
+!mobile/core/src/names.rs

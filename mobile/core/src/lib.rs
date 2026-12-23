@@ -8,6 +8,7 @@ pub mod door;
 pub mod export;
 pub mod gate;
 pub mod live;
+pub mod names;
 pub mod places;
 pub mod render;
 pub mod scan;

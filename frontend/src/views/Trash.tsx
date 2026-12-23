@@ -1,29 +1,38 @@
 import { useEffect, useState } from "preact/hooks";
-import { api, type Doc, type Page } from "../api";
+import { ApiError, api, type Doc, type Page } from "../api";
 import { can, me } from "../session";
-import { errMsg, fmtDate, Head, Tick, toast, useTicked } from "../ui";
+import { errMsg, fmtDate, Head, Pager, Tick, toast, useTicked } from "../ui";
 
 type Trashed = Doc & { deleted_at: string };
 
+const SIZE = 100;
+
 export default function Trash() {
-  const [list, setDocs] = useState<Trashed[]>();
-  const docs = list ?? [];
+  const [page, setPage] = useState(1);
+  const [data, setData] = useState<Page<Trashed>>();
+  const docs = data?.results ?? [];
+  const count = data?.count ?? 0;
   const [sel, setSel, toggle] = useTicked(docs.map((d) => d.id));
-  const load = () =>
-    api<Page<Trashed>>("/api/trash/?page_size=200")
-      .then((r) => {
-        setDocs(r.results);
-        setSel(new Set());
-      })
-      .catch((e) => toast(errMsg(e), true));
+  const load = async () => {
+    try {
+      setData(await api<Page<Trashed>>(`/api/trash/?page=${page}&page_size=${SIZE}`));
+      setSel(new Set());
+    } catch (e) {
+      // nothing is left on this page
+      if (e instanceof ApiError && e.status === 404 && page > 1) setPage(1);
+      else toast(errMsg(e), true);
+    }
+  };
   useEffect(() => {
     void load();
-  }, []);
+  }, [page]);
   const act = async (action: "restore" | "empty", ids = [...sel]) => {
     if (
       action === "empty" &&
       !confirm(
-        ids.length ? `Permanently delete ${ids.length} document(s)?` : "Permanently delete everything in the trash?",
+        ids.length
+          ? `Permanently delete ${ids.length} document(s)?`
+          : `Permanently delete everything in the trash (${count} document(s))?`,
       )
     )
       return;
@@ -43,7 +52,7 @@ export default function Trash() {
           Restore selected
         </button>
         {can("delete_document") && (
-          <button class="danger" disabled={!docs.length} onClick={() => act("empty", [...sel])}>
+          <button class="danger" disabled={!count} onClick={() => act("empty", [...sel])}>
             {sel.size ? "Delete selected" : "Empty trash"}
           </button>
         )}
@@ -80,7 +89,7 @@ export default function Trash() {
                 <td class="nowrap">{fmtDate(d.deleted_at)}</td>
               </tr>
             ))}
-            {list && !docs.length && (
+            {data && !docs.length && (
               <tr>
                 <td colspan={3} class="muted">
                   The trash is empty.
@@ -90,6 +99,7 @@ export default function Trash() {
           </tbody>
         </table>
       </div>
+      {count > SIZE && <Pager page={page} count={count} size={SIZE} onPage={setPage} />}
     </>
   );
 }

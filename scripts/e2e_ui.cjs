@@ -271,6 +271,21 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
     check(`emergency folder: ${b}`, head === (b === "Download ZIP" ? "PK\x03\x04" : "%PDF"), head);
   }
 
+  // ---- many labels: found by typing, sorted by name and by use
+  await p.evaluate(async () => { for (const name of ["Zoo", "Österreich", "Orange", ...Array.from({ length: 42 }, (_, i) => `Folder ${i + 1}`)]) await fetch("/api/tags/", { method: "POST", headers: { "Content-Type": "application/json", "X-Requested-With": "whitepaper" }, body: JSON.stringify({ name }) }); });
+  await p.goto(base + "/manage/tags"); await p.waitForSelector("tbody td:has-text('Zoo')");
+  const tagNames = async () => (await p.locator("tbody td:first-child").allInnerTexts()).map((x) => x.split("\n")[0].trim());
+  const at = (l, x) => l.indexOf(x); let l = await tagNames();
+  check("names are sorted like people do", at(l, "Folder 2") < at(l, "Folder 10") && at(l, "Orange") < at(l, "Österreich") && at(l, "Österreich") < at(l, "Zoo"), l.join());
+  const uses = async () => (await p.locator("tbody td[data-label=Documents]").allInnerTexts()).map(Number);
+  await p.click("th button:has-text('Documents')"); let u = await uses(); const most = u.every((x, i) => !i || u[i - 1] >= x);
+  await p.click("th button:has-text('Documents')"); u = await uses();
+  check("a list is sorted by its headings", most && u.every((x, i) => !i || u[i - 1] <= x) && (await p.getAttribute("th:has-text('Documents')", "aria-sort")) === "ascending");
+  await p.goto(base + "/documents"); await p.click("table.docs tbody tr a >> nth=0"); await p.waitForSelector("[aria-label='Find a tag']");
+  await p.fill("[aria-label='Find a tag']", "osterr"); await p.keyboard.press("Enter");
+  check("a tag is found by typing", (await p.locator("[aria-label='Chosen tags'] >> text=Österreich").count()) === 1);
+  await p.click("form .savebar button:has-text('Save') >> nth=0"); await p.waitForSelector(".toast"); check("and saved", /Saved/.test(await toastText()));
+
   // ---- security: password change, 2FA, sessions
   await p.goto(base + "/settings/security"); await p.waitForSelector("text=Active sessions");
   const newPass = pass + "-changed";

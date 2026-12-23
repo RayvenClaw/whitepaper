@@ -68,24 +68,30 @@ pub async fn docs_to_json(
         return Ok(vec![]);
     }
     let ids: Vec<i64> = rows.iter().map(|r| r.get("id")).collect();
-    let ph = vec!["?"; ids.len()].join(",");
+    let list = id_list(&ids);
     let mut tags: HashMap<i64, Vec<i64>> = HashMap::new();
-    for r in ids.iter().fold(crate::sql::query(format!("SELECT document_id, tag_id FROM document_tags WHERE document_id IN ({ph}) ORDER BY tag_id")), |q, i| q.bind(*i)).fetch_all(&st.pool).await? {
+    for r in crate::sql::query(format!(
+        "SELECT document_id, tag_id FROM document_tags WHERE document_id {IN_IDS} ORDER BY tag_id"
+    ))
+    .bind(&list)
+    .fetch_all(&st.pool)
+    .await?
+    {
         tags.entry(r.get(0)).or_default().push(r.get(1));
     }
     let mut notes: HashMap<i64, Vec<Value>> = HashMap::new();
-    let nrows = ids.iter().fold(crate::sql::query(format!("SELECT id, document_id, note, format, created, user_id FROM notes WHERE document_id IN ({ph}) ORDER BY created DESC")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?;
+    let nrows = crate::sql::query(format!("SELECT id, document_id, note, format, created, user_id FROM notes WHERE document_id {IN_IDS} ORDER BY created DESC")).bind(&list).fetch_all(&st.pool).await?;
     for r in nrows {
         let uj = user_json(st, r.get("user_id")).await?;
         notes.entry(r.get("document_id")).or_default().push(json!({"id": r.get::<i64,_>("id"), "note": r.get::<String,_>("note"), "format": r.get::<String,_>("format"), "created": r.get::<String,_>("created"), "user": uj}));
     }
     let mut cfs: HashMap<i64, Vec<Value>> = HashMap::new();
-    let crow = ids.iter().fold(crate::sql::query(format!("SELECT i.document_id, i.field_id, i.value, f.data_type FROM custom_field_instances i JOIN custom_fields f ON f.id = i.field_id WHERE i.document_id IN ({ph}) ORDER BY i.id")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?;
+    let crow = crate::sql::query(format!("SELECT i.document_id, i.field_id, i.value, f.data_type FROM custom_field_instances i JOIN custom_fields f ON f.id = i.field_id WHERE i.document_id {IN_IDS} ORDER BY i.id")).bind(&list).fetch_all(&st.pool).await?;
     for r in crow {
         let raw: Option<String> = r.get("value");
         cfs.entry(r.get("document_id")).or_default().push(json!({"value": parse_cf_value(&r.get::<String,_>("data_type"), &raw), "field": r.get::<i64,_>("field_id")}));
     }
-    let shared: std::collections::HashSet<i64> = ids.iter().fold(crate::sql::scalar::<i64>(&format!("SELECT DISTINCT object_id FROM object_perms WHERE object_type='document' AND object_id IN ({ph})")), |q, i| q.bind(*i)).fetch_all(&st.pool).await?.into_iter().collect();
+    let shared: std::collections::HashSet<i64> = crate::sql::scalar::<i64>(format!("SELECT DISTINCT object_id FROM object_perms WHERE object_type='document' AND object_id {IN_IDS}")).bind(&list).fetch_all(&st.pool).await?.into_iter().collect();
     let mut out = vec![];
     for r in rows {
         let id: i64 = r.get("id");
@@ -244,40 +250,37 @@ pub async fn list(
     // `all` is deprecated in API v10; building it for huge result sets dominates the request time, so v10
     // omits it above ALL_LIMIT results (see compat-exceptions.md). Older versions always get it.
     const ALL_LIMIT: i64 = 10_000;
-    let all: Vec<i64> = if ver.0 >= 10 && count > ALL_LIMIT {
-        vec![]
-    } else {
-        bind_scalar(
-            crate::sql::scalar(format!(
-                "SELECT d.id FROM documents d{join}{where_sql} ORDER BY {}",
-                dq.order
-            )),
-            &binds,
-        )
-        .fetch_all(&st.pool)
-        .await?
-    };
-    let sql = format!(
-        "SELECT d.* FROM documents d{join}{where_sql} ORDER BY {} LIMIT {} OFFSET {}",
-        dq.order,
-        pg.size,
-        (pg.page - 1) * pg.size
+    let mut sorted = format!(
+        "SELECT d.id FROM documents d{join}{where_sql} ORDER BY {}",
+        dq.order
     );
-    let rows = bind_all(crate::sql::query(&sql), &binds)
+    let short = ver.0 >= 10 && count > ALL_LIMIT;
+    if short {
+        sorted.push_str(&format!(" LIMIT {} OFFSET {}", pg.size, pg.skip()));
+    }
+    let mut ids: Vec<i64> = bind_scalar(crate::sql::scalar(sorted), &binds)
         .fetch_all(&st.pool)
         .await?;
+    let all = if short {
+        vec![]
+    } else {
+        let page = ids.iter().skip(pg.skip() as usize).take(pg.size as usize);
+        let page = page.copied().collect();
+        std::mem::replace(&mut ids, page)
+    };
+    // sorting only the ids and then reading the documents of this page is many times faster than sorting whole
+    // documents with their text
+    let rows = rows_in_order(&st, &ids).await?;
     let mut hits = HashMap::new();
     if let (Some(q), false) = (&dq.fts, rows.is_empty()) {
-        let ids: Vec<i64> = rows.iter().map(|r| r.get("id")).collect();
-        let ph = vec!["?"; ids.len()].join(",");
         let sql = format!(
-            "SELECT rowid, snippet(documents_fts, 1, '<span class=\"match\">', '</span>', ' ... ', 12) AS hl, bm25(documents_fts, 10.0, 1.0, 4.0, 3.0, 3.0, 2.0, 1.0) AS score FROM documents_fts WHERE documents_fts MATCH ? AND rowid IN ({ph})"
+            "SELECT rowid, snippet(documents_fts, 1, '<span class=\"match\">', '</span>', ' ... ', 12) AS hl, bm25(documents_fts, 10.0, 1.0, 4.0, 3.0, 3.0, 2.0, 1.0) AS score FROM documents_fts WHERE documents_fts MATCH ? AND rowid {IN_IDS}"
         );
-        let mut rank = (pg.page - 1) * pg.size;
+        let mut rank = pg.skip();
         let mut by_id: HashMap<i64, (String, f64)> = HashMap::new();
-        for r in ids
-            .iter()
-            .fold(crate::sql::query(&sql).bind(q.as_str()), |q, i| q.bind(*i))
+        for r in crate::sql::query(&sql)
+            .bind(q.as_str())
+            .bind(id_list(&ids))
             .fetch_all(&st.pool)
             .await?
         {
@@ -325,6 +328,16 @@ pub async fn list(
         env["selection_data"] = selection_json(&st, &ids).await?;
     }
     Ok(Json(env))
+}
+
+/// The documents with these ids, in the order of the ids.
+pub async fn rows_in_order(st: &AppState, ids: &[i64]) -> ApiResult<Vec<Row>> {
+    let rows = crate::sql::query(format!("SELECT * FROM documents WHERE id {IN_IDS}"))
+        .bind(id_list(ids))
+        .fetch_all(&st.pool)
+        .await?;
+    let mut by_id: HashMap<i64, Row> = rows.into_iter().map(|r| (r.get("id"), r)).collect();
+    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
 }
 
 pub async fn load_row(
@@ -980,52 +993,45 @@ pub async fn selection_data(
 }
 
 pub async fn selection_json(st: &AppState, ids: &[i64]) -> ApiResult<Value> {
-    let ph = if ids.is_empty() {
-        "-1".into()
-    } else {
-        vec!["?"; ids.len()].join(",")
-    };
-    let bind = |sql: String| {
-        let mut q = crate::sql::query(sql);
-        for i in ids {
-            q = q.bind(*i);
-        }
-        q
-    };
+    let list = id_list(ids);
+    // the + keeps SQLite from going through all ids again for every label
     let mut out = json!({});
     for (key, sql) in [
         (
             "selected_correspondents",
             format!(
-                "SELECT c.id AS id, count(d.id) AS n FROM correspondents c LEFT JOIN documents d ON d.correspondent_id = c.id AND d.id IN ({ph}) GROUP BY c.id"
+                "SELECT c.id AS id, count(d.id) AS n FROM correspondents c LEFT JOIN documents d ON d.correspondent_id = c.id AND +d.id {IN_IDS} GROUP BY c.id"
             ),
         ),
         (
             "selected_tags",
             format!(
-                "SELECT t.id AS id, count(dt.document_id) AS n FROM tags t LEFT JOIN document_tags dt ON dt.tag_id = t.id AND dt.document_id IN ({ph}) GROUP BY t.id"
+                "SELECT t.id AS id, count(dt.document_id) AS n FROM tags t LEFT JOIN document_tags dt ON dt.tag_id = t.id AND +dt.document_id {IN_IDS} GROUP BY t.id"
             ),
         ),
         (
             "selected_document_types",
             format!(
-                "SELECT c.id AS id, count(d.id) AS n FROM document_types c LEFT JOIN documents d ON d.document_type_id = c.id AND d.id IN ({ph}) GROUP BY c.id"
+                "SELECT c.id AS id, count(d.id) AS n FROM document_types c LEFT JOIN documents d ON d.document_type_id = c.id AND +d.id {IN_IDS} GROUP BY c.id"
             ),
         ),
         (
             "selected_storage_paths",
             format!(
-                "SELECT c.id AS id, count(d.id) AS n FROM storage_paths c LEFT JOIN documents d ON d.storage_path_id = c.id AND d.id IN ({ph}) GROUP BY c.id"
+                "SELECT c.id AS id, count(d.id) AS n FROM storage_paths c LEFT JOIN documents d ON d.storage_path_id = c.id AND +d.id {IN_IDS} GROUP BY c.id"
             ),
         ),
         (
             "selected_custom_fields",
             format!(
-                "SELECT c.id AS id, count(i.document_id) AS n FROM custom_fields c LEFT JOIN custom_field_instances i ON i.field_id = c.id AND i.document_id IN ({ph}) GROUP BY c.id"
+                "SELECT c.id AS id, count(i.document_id) AS n FROM custom_fields c LEFT JOIN custom_field_instances i ON i.field_id = c.id AND +i.document_id {IN_IDS} GROUP BY c.id"
             ),
         ),
     ] {
-        let rows = bind(sql).fetch_all(&st.pool).await?;
+        let rows = crate::sql::query(sql)
+            .bind(&list)
+            .fetch_all(&st.pool)
+            .await?;
         out[key] = rows
             .iter()
             .map(|r| json!({"id": r.get::<i64,_>("id"), "document_count": r.get::<i64,_>("n")}))

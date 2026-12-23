@@ -411,17 +411,15 @@ pub async fn users_list(
     }
     let w = qb.where_sql();
     let ids: Vec<i64> = bind_scalar(
-        crate::sql::scalar(format!("SELECT id FROM users{w} ORDER BY username")),
+        crate::sql::scalar(format!(
+            "SELECT id FROM users{w} ORDER BY username COLLATE names"
+        )),
         &qb.binds,
     )
     .fetch_all(&st.pool)
     .await?;
     let mut out = vec![];
-    for id in ids
-        .iter()
-        .skip(((pg.page - 1) * pg.size) as usize)
-        .take(pg.size as usize)
-    {
+    for id in ids.iter().skip(pg.skip() as usize).take(pg.size as usize) {
         out.push(user_by_id(&st, *id).await?);
     }
     Ok(Json(envelope(
@@ -661,14 +659,14 @@ pub async fn groups_list(
     uri: Uri,
     Query(p): Query<Params>,
 ) -> ApiResult<Json<Value>> {
-    let rows = crate::sql::query("SELECT * FROM groups ORDER BY name")
+    let rows = crate::sql::query("SELECT * FROM groups ORDER BY name COLLATE names")
         .fetch_all(&st.pool)
         .await?;
     let pg = page_params(&p);
     let all: Vec<i64> = rows.iter().map(|r| r.get("id")).collect();
     let res = rows
         .iter()
-        .skip(((pg.page - 1) * pg.size) as usize)
+        .skip(pg.skip() as usize)
         .take(pg.size as usize)
         .map(group_json)
         .collect();
@@ -806,18 +804,16 @@ pub async fn cf_list(
     }
     let w = qb.where_sql();
     let rows = bind_all(
-        crate::sql::query(format!("SELECT * FROM custom_fields{w} ORDER BY name")),
+        crate::sql::query(format!(
+            "SELECT * FROM custom_fields{w} ORDER BY name COLLATE names"
+        )),
         &qb.binds,
     )
     .fetch_all(&st.pool)
     .await?;
     let pg = page_params(&p);
     let mut res = vec![];
-    for r in rows
-        .iter()
-        .skip(((pg.page - 1) * pg.size) as usize)
-        .take(pg.size as usize)
-    {
+    for r in rows.iter().skip(pg.skip() as usize).take(pg.size as usize) {
         res.push(cf_json(&st, r).await?);
     }
     Ok(Json(envelope(
@@ -951,7 +947,7 @@ pub async fn sv_list(
 ) -> ApiResult<Json<Value>> {
     u.require("view_savedview")?;
     let rows = crate::sql::query(format!(
-        "SELECT * FROM saved_views s WHERE {} ORDER BY name",
+        "SELECT * FROM saved_views s WHERE {} ORDER BY name COLLATE names",
         u.visible("savedview", "s")
     ))
     .fetch_all(&st.pool)
@@ -959,7 +955,7 @@ pub async fn sv_list(
     let pg = page_params(&p);
     let res = rows
         .iter()
-        .skip(((pg.page - 1) * pg.size) as usize)
+        .skip(pg.skip() as usize)
         .take(pg.size as usize)
         .map(|r| sv_json(r, &u, ver.0))
         .collect();
@@ -1429,8 +1425,15 @@ fn task_filters(u: &AuthUser, p: &Params, ver: u32) -> Qb {
     if let Some(v) = p.get1("task_id") {
         qb.push("task_id = ?", vec![Bind::Text(v.into())]);
     }
-    if let Some(v) = p.get1("status") {
-        qb.push("status = ?", vec![Bind::Text(v.to_uppercase())]);
+    // given more than once: any of them
+    let status: Vec<Bind> = p
+        .iter()
+        .filter(|(k, _)| k == "status")
+        .map(|(_, v)| Bind::Text(v.to_uppercase()))
+        .collect();
+    if !status.is_empty() {
+        let ph = vec!["?"; status.len()].join(",");
+        qb.push(format!("status IN ({ph})"), status);
     }
     if let Some(v) = p.get1("is_complete") {
         qb.push(
@@ -1525,7 +1528,7 @@ pub async fn tasks_list(
         crate::sql::query(format!(
             "SELECT * FROM tasks{w} ORDER BY {order} LIMIT {} OFFSET {}",
             pg.size,
-            (pg.page - 1) * pg.size
+            pg.skip()
         )),
         &qb.binds,
     )
@@ -1584,8 +1587,8 @@ pub async fn tasks_ack(
         if ids.is_empty() {
             return Ok(Json(json!({"result": 0})));
         }
-        w.push(format!("id IN ({})", vec!["?"; ids.len()].join(",")));
-        binds.extend(ids.into_iter().map(Bind::Int));
+        w.push(format!("id {IN_IDS}"));
+        binds.push(Bind::Text(id_list(&ids)));
     } else {
         w.push("acknowledged = 0".into());
     }
@@ -1748,7 +1751,9 @@ pub async fn trash_list(
     let vis = u.visible("document", "d");
     let pg = page_params(&p);
     let all: Vec<i64> = crate::sql::scalar(format!("SELECT d.id FROM documents d WHERE d.deleted_at IS NOT NULL AND {vis} ORDER BY d.deleted_at DESC")).fetch_all(&st.pool).await?;
-    let page_rows = crate::sql::query(format!("SELECT d.* FROM documents d WHERE d.deleted_at IS NOT NULL AND {vis} ORDER BY d.deleted_at DESC LIMIT {} OFFSET {}", pg.size, (pg.page - 1) * pg.size)).fetch_all(&st.pool).await?;
+    let page = all.iter().skip(pg.skip() as usize).take(pg.size as usize);
+    let page: Vec<i64> = page.copied().collect();
+    let page_rows = documents::rows_in_order(&st, &page).await?;
     let res = documents::docs_to_json(
         &st,
         &u,

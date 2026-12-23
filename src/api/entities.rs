@@ -201,7 +201,7 @@ impl Entity {
         for f in spec.split(',').filter(|s| !s.is_empty()) {
             let (desc, f) = f.strip_prefix('-').map(|x| (true, x)).unwrap_or((false, f));
             let col = match f {
-                "name" => "t.name COLLATE NOCASE".to_string(),
+                "name" => "t.name COLLATE names".to_string(),
                 "id" | "match" | "matching_algorithm" | "is_insensitive" | "color" | "path"
                 | "is_inbox_tag" => format!("t.{f}"),
                 "document_count" => "document_count".to_string(),
@@ -214,7 +214,7 @@ impl Entity {
             parts.push(format!("{col} {}", if desc { "DESC" } else { "ASC" }));
         }
         if parts.is_empty() {
-            "t.name COLLATE NOCASE ASC".into()
+            "t.name COLLATE names ASC".into()
         } else {
             parts.join(", ")
         }
@@ -257,7 +257,7 @@ impl Entity {
             self.select(),
             self.order(p),
             pg.size,
-            (pg.page - 1) * pg.size
+            pg.skip()
         );
         let rows = bind_all(crate::sql::query(&sql), &qb.binds)
             .fetch_all(&st.pool)

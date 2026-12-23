@@ -1,6 +1,7 @@
 // Who may see a document: public share links, and permissions for users and groups.
 import { useEffect, useState } from "preact/hooks";
 import { api, type Doc, type Group, type Page, type ShareLink, type User } from "./api";
+import { has } from "./names";
 import { prefs } from "./prefs";
 import { can, me } from "./session";
 import { attempt, copyText, fmtDate, fmtDateTime, Link, Modal, toast } from "./ui";
@@ -50,7 +51,7 @@ export function ShareLinks({ document: doc, filter = "" }: { document?: number; 
       toast("Link revoked");
       await load();
     });
-  const rows = links?.filter((s) => (s.document_title ?? "").toLowerCase().includes(filter.toLowerCase()));
+  const rows = links?.filter((s) => has(s.document_title ?? "", filter));
   return (
     <>
       {doc && can("add_sharelink") && (

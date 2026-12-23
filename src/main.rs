@@ -20,6 +20,9 @@ mod matching;
 mod mfa;
 mod migrate;
 mod mime;
+// how names are sorted, in the app too
+#[path = "../mobile/core/src/names.rs"]
+mod names;
 mod ocr;
 mod pdfgen;
 mod pdfops;

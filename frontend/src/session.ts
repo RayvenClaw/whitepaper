@@ -91,8 +91,10 @@ export async function loadViews() {
   savedViews.value = await all("saved_views", "view_savedview");
 }
 
+/** Whether the lists above are here yet: an empty one means nothing before. */
+export const loaded = signal(false);
 export async function loadEntities() {
-  void loadViews();
+  const views = loadViews();
   customFields.value = await all("custom_fields", "view_customfield");
   [tags.value, correspondents.value, docTypes.value, storagePaths.value] = await Promise.all([
     all<Entity>("tags", "view_tag"),
@@ -100,6 +102,13 @@ export async function loadEntities() {
     all<Entity>("document_types", "view_documenttype"),
     all<Entity>("storage_paths", "view_storagepath"),
   ]);
+  await views;
+  loaded.value = true;
+}
+/** What the account saw is nothing for the one who signs in next. */
+export function forgetEntities() {
+  loaded.value = false;
+  for (const list of [tags, correspondents, docTypes, storagePaths, customFields, savedViews]) list.value = [];
 }
 
 export const nameOf = (list: Entity[], id: number | null | undefined) =>

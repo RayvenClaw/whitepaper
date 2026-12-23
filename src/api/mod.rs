@@ -778,6 +778,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn names_are_sorted_the_way_people_do() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let names = ["Zoo", "Österreich", "rent 10", "Rent 2", "orange"];
+        let want = ["orange", "Österreich", "Rent 2", "rent 10", "Zoo"];
+        for n in names {
+            for kind in ["tags", "correspondents", "custom_fields", "saved_views"] {
+                let b = json!({"name": n, "data_type": "string", "filter_rules": [], "sort_field": "created",
+                    "sort_reverse": true, "show_on_dashboard": false, "show_in_sidebar": false});
+                let (s, _, j) = call(
+                    &app,
+                    "POST",
+                    &format!("/api/{kind}/"),
+                    Some(&t),
+                    Some(b),
+                    None,
+                )
+                .await;
+                assert_eq!(s, StatusCode::CREATED, "{kind} {j}");
+            }
+            crate::sql::query("INSERT INTO documents (title, content, mime_type, checksum, created, modified, added, filename, correspondent_id) VALUES (?1,'','x',?1,'2024-01-01','','','x',(SELECT id FROM correspondents WHERE name = ?1))")
+                .bind(n).execute(&st.pool).await.unwrap();
+        }
+        let get = async |uri: &str, key: &str| -> Vec<String> {
+            let (s, _, j) = call(&app, "GET", uri, Some(&t), None, None).await;
+            assert_eq!(s, StatusCode::OK, "{uri} {j}");
+            let list = j["results"].as_array().unwrap().iter();
+            list.map(|e| e[key].as_str().unwrap().to_string()).collect()
+        };
+        for kind in ["tags", "correspondents", "custom_fields", "saved_views"] {
+            assert_eq!(get(&format!("/api/{kind}/"), "name").await, want, "{kind}");
+        }
+        let mut back = want;
+        back.reverse();
+        for (by, want) in [
+            ("title", want),
+            ("-title", back),
+            ("correspondent__name", want),
+            ("-correspondent__name", back),
+        ] {
+            let uri = format!("/api/documents/?ordering={by}");
+            assert_eq!(get(&uri, "title").await, want, "{by}");
+        }
+        // page by page it is the same order
+        let uri = "/api/documents/?ordering=title&page_size=2&page=2";
+        assert_eq!(get(uri, "title").await, want[2..4]);
+    }
+
+    /// More documents than SQLite takes `?` in one statement, and than `all` is given for.
+    #[tokio::test]
+    async fn a_large_archive_can_be_listed() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        crate::sql::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 33000) INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename) SELECT i, 'Page ' || i, '', 'x', i, '2024-01-01', '', '', 'x' FROM n")
+            .execute(&st.pool).await.unwrap();
+        let get = async |q: &str, version: Option<&str>| {
+            let uri = format!("/api/documents/?ordering=title&fields=id&{q}");
+            let (s, _, j) = call(&app, "GET", &uri, Some(&t), None, version).await;
+            assert_eq!(s, StatusCode::OK, "{uri} {j}");
+            j
+        };
+        let ids = |j: &Value| -> Vec<i64> {
+            let list = j["results"].as_array().unwrap().iter();
+            list.map(|d| d["id"].as_i64().unwrap()).collect()
+        };
+        let whole = get("page_size=100000&include_selection_data=true", None).await;
+        assert_eq!(ids(&whole), (1..=33000).collect::<Vec<_>>());
+        let late = get("page=1320&page_size=25", None).await;
+        assert_eq!(ids(&late), (32976..=33000).collect::<Vec<_>>());
+        assert_eq!(late["all"], json!([]));
+        // older clients get all ids with every page
+        let old = get("page=2&page_size=10", Some("application/json; version=9")).await;
+        assert_eq!(ids(&old), (11..=20).collect::<Vec<_>>());
+        assert_eq!(old["all"].as_array().unwrap().len(), 33000);
+        // no page beyond the last one, however far
+        for page in ["1321", "9223372036854775807"] {
+            let uri = format!("/api/documents/?page={page}");
+            let (s, _, _) = call(&app, "GET", &uri, Some(&t), None, None).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{page}");
+        }
+        crate::sql::query("UPDATE documents SET deleted_at = printf('2026-01-01T%06d', id)")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        let uri = "/api/trash/?page=2&page_size=10";
+        let (_, _, trash) = call(&app, "GET", uri, Some(&t), None, None).await;
+        assert_eq!(trash["count"], 33000);
+        assert_eq!(ids(&trash), (32981..=32990).rev().collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn tasks_can_be_listed_by_several_statuses() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        for s in ["PENDING", "STARTED", "SUCCESS", "FAILURE", "REVOKED"] {
+            crate::sql::query("INSERT INTO tasks (task_id, task_name, trigger_source, status, date_created) VALUES (?1, 'consume_file', 'web_ui', ?1, '2026-01-01')")
+                .bind(s).execute(&st.pool).await.unwrap();
+        }
+        for (q, n) in [
+            ("", 5),
+            ("status=failure", 1),
+            ("status=failure&status=revoked", 2),
+            ("is_complete=false", 2),
+        ] {
+            let uri = format!("/api/tasks/?{q}");
+            let (_, _, j) = call(&app, "GET", &uri, Some(&t), None, None).await;
+            assert_eq!(j["count"], n, "{q}");
+        }
+    }
+
+    #[tokio::test]
     async fn documents_filters_search_and_permissions() {
         let (app, st, _d) = app().await;
         let t = login(&app).await;

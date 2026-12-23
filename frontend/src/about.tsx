@@ -1,6 +1,8 @@
 // The labels a new document gets, wherever it comes from.
+import { useState } from "preact/hooks";
 import type { Entity } from "./api";
 import { tagColors } from "./colors";
+import { FEW, shortlist } from "./names";
 import { type About, type Look, sorted } from "./prefs";
 import { correspondents, docTypes, tags } from "./session";
 
@@ -107,6 +109,78 @@ export function TagField({
         </span>
       )}
     </label>
+  );
+}
+
+/** All tags to click on. When there are many, the chosen ones come first and a field finds the others. */
+export function TagChips({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: number[];
+  disabled?: boolean;
+  onChange: (t: number[]) => void;
+}) {
+  const [find, setFind] = useState("");
+  const [all, setAll] = useState(false);
+  const list = sorted(tags.value);
+  const chip = (t: Entity) => {
+    const on = value.includes(t.id);
+    return (
+      <button
+        type="button"
+        key={t.id}
+        class={`chip${on ? " on" : ""}`}
+        aria-pressed={on}
+        disabled={disabled}
+        style={on ? tagColors(t) : undefined}
+        onClick={() => onChange(on ? value.filter((x) => x !== t.id) : [...value, t.id])}
+      >
+        {t.name}
+      </button>
+    );
+  };
+  if (list.length <= FEW) return <div class="chips">{list.map(chip)}</div>;
+  const chosen = list.filter((t) => value.includes(t.id));
+  const others = list.filter((t) => !value.includes(t.id));
+  const { shown, more } = shortlist(others, find, all ? others.length : FEW);
+  return (
+    <>
+      <div class="chips" role="group" aria-label="Chosen tags">
+        {chosen.map(chip)}
+        {!chosen.length && <span class="muted">None chosen</span>}
+      </div>
+      {!disabled && (
+        <>
+          <input
+            type="search"
+            class="find"
+            placeholder={`Find one of ${list.length} tags…`}
+            aria-label="Find a tag"
+            value={find}
+            onInput={(e) => setFind(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter") return;
+              // Enter takes the first one found; it must not save the document
+              e.preventDefault();
+              if (!find.trim() || !shown.length) return;
+              onChange([...value, shown[0].id]);
+              setFind("");
+            }}
+          />
+          <div class="chips" role="group" aria-label="Other tags">
+            {shown.map(chip)}
+            {more > 0 && (
+              <button type="button" class="chip more-chip" onClick={() => setAll(true)}>
+                {more} more…
+              </button>
+            )}
+            {!shown.length && <span class="muted">No other tag is called that.</span>}
+          </div>
+        </>
+      )}
+    </>
   );
 }
 

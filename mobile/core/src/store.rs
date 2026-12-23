@@ -317,6 +317,7 @@ impl Store {
         std::fs::create_dir_all(dir)?;
         let mut db = Connection::open(dir.join("library.db"))?;
         db.busy_timeout(Duration::from_secs(20))?;
+        db.create_collation(crate::names::COLLATION, crate::names::compare)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         // FULL: a queued upload must survive the battery being pulled
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -589,7 +590,7 @@ impl Store {
     pub fn views(&self) -> Result<Vec<SavedView>> {
         let raw: Vec<(i64, String, String)> = self
             .db
-            .prepare("SELECT id, name, raw FROM entities WHERE kind = 'saved_views' ORDER BY name COLLATE NOCASE")?
+            .prepare("SELECT id, name, raw FROM entities WHERE kind = 'saved_views' ORDER BY name COLLATE names")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         raw.into_iter()
@@ -623,7 +624,7 @@ impl Store {
             (Order::Created, Some(v)) => views::order(v),
             (Order::Created, _) => "d.created DESC, d.id DESC",
             (Order::Added, _) => "d.added DESC, d.id DESC",
-            (Order::Title, _) => "d.title COLLATE NOCASE, d.id DESC",
+            (Order::Title, _) => "d.title COLLATE names, d.id DESC",
         };
         // turned round as a whole, whatever a view sorts by
         let turned;
@@ -788,7 +789,7 @@ impl Store {
         Ok(self
             .db
             .prepare(&format!(
-                "SELECT e.id, e.name, coalesce(json_extract(e.raw, '$.color'), ''), {count}, coalesce(json_extract(e.raw, '$.is_inbox_tag'), 0) FROM entities e WHERE e.kind = ? ORDER BY e.name COLLATE NOCASE"
+                "SELECT e.id, e.name, coalesce(json_extract(e.raw, '$.color'), ''), {count}, coalesce(json_extract(e.raw, '$.is_inbox_tag'), 0) FROM entities e WHERE e.kind = ? ORDER BY e.name COLLATE names"
             ))?
             .query_map([kind], |r| {
                 Ok(Entity {

@@ -139,7 +139,7 @@ impl Store {
                 address: new.trim().to_string(),
             });
         }
-        l.sort_by_key(|c| c.name().to_lowercase());
+        l.sort_by(|a, b| crate::names::compare(a.name(), b.name()));
         self.set_json("contacts", &l)
     }
 
@@ -226,7 +226,7 @@ impl Store {
     pub fn date_fields(&self) -> Result<Vec<(i64, String)>> {
         Ok(self
             .db
-            .prepare("SELECT id, name FROM entities WHERE kind = 'custom_fields' AND json_extract(raw, '$.data_type') = 'date' ORDER BY name COLLATE NOCASE")?
+            .prepare("SELECT id, name FROM entities WHERE kind = 'custom_fields' AND json_extract(raw, '$.data_type') = 'date' ORDER BY name COLLATE names")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?)
     }

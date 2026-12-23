@@ -2,7 +2,8 @@ import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import { api, type CustomField, type Entity, type SavedView } from "../api";
 import { CF_TYPES } from "../cf";
-import { prefs, setPrefs, sorted } from "../prefs";
+import { has } from "../names";
+import { prefs, setPrefs } from "../prefs";
 import { navigate } from "../router";
 import { viewHref } from "../rules";
 import {
@@ -12,6 +13,7 @@ import {
   dashboardViews,
   docTypes,
   loadEntities,
+  loaded,
   loadViews,
   savedViews,
   setDashboardViews,
@@ -19,7 +21,7 @@ import {
   tags,
 } from "../session";
 import { ShareLinks } from "../sharing";
-import { attempt, errMsg, Head, Link, Modal, Tabs, toast } from "../ui";
+import { attempt, errMsg, Head, Link, Modal, SortHead, Tabs, toast } from "../ui";
 
 const KINDS = [
   { key: "tags", label: "Tags", one: "tag", filter: "tag", list: tags, perm: "tag" },
@@ -50,6 +52,14 @@ const KINDS = [
 ] as const;
 const ALGO = ["None", "Any word", "All words", "Exact", "Regular expression", "Fuzzy", "Auto"];
 
+/** `list` comes sorted by name. */
+const inOrder = <T extends { document_count: number }>(list: T[], order: string): T[] => {
+  if (order === "name") return list;
+  if (order === "-name") return [...list].reverse();
+  const turn = order === "-count" ? -1 : 1;
+  return [...list].sort((a, b) => turn * (a.document_count - b.document_count));
+};
+
 type Filter = { filter: string; onFilter: (f: string) => void };
 /** Above each list: looking for something in it, and making something new. */
 const Bar = ({ filter, onFilter, children }: Filter & { children?: ComponentChildren }) => (
@@ -65,9 +75,14 @@ const Bar = ({ filter, onFilter, children }: Filter & { children?: ComponentChil
   </div>
 );
 
+/** Why a list is empty: still on its way, nothing fits the filter, or there is `none`. */
+const Empty = ({ any, none }: { any: boolean; none: string }) => (
+  <>{!loaded.value ? "Loading…" : any ? "Nothing here is called that." : none}</>
+);
+
 /** Views are created from the document list's filters, so here they are only opened, shown and removed. */
 function Views({ filter, onFilter }: Filter) {
-  const rows = savedViews.value.filter((v) => v.name.toLowerCase().includes(filter.toLowerCase()));
+  const rows = savedViews.value.filter((v) => has(v.name, filter));
   const del = (v: SavedView) =>
     confirm(`Delete the view “${v.name}”? The documents in it are not touched.`) &&
     attempt(async () => {
@@ -131,7 +146,10 @@ function Views({ filter, onFilter }: Filter) {
             {!rows.length && (
               <tr>
                 <td colspan={4} class="muted">
-                  {savedViews.value.length ? "Nothing here." : "No saved views. Use “Save view” in the document list."}
+                  <Empty
+                    any={savedViews.value.length > 0}
+                    none="No saved views. Use “Save view” in the document list."
+                  />
                 </td>
               </tr>
             )}
@@ -146,7 +164,8 @@ type FieldDraft = Partial<CustomField> & { options: { id?: string; label: string
 
 function CustomFields({ filter, onFilter }: Filter) {
   const [edit, setEdit] = useState<FieldDraft | null>(null);
-  const rows = customFields.value.filter((f) => f.name.toLowerCase().includes(filter.toLowerCase()));
+  const [order, setOrder] = useState("name");
+  const rows = inOrder(customFields.value, order).filter((f) => has(f.name, filter));
   const save = () =>
     attempt(async () => {
       if (!edit) return;
@@ -192,9 +211,13 @@ function CustomFields({ filter, onFilter }: Filter) {
         <table class="stack">
           <thead>
             <tr>
-              <th>Name</th>
+              <SortHead by="name" order={order} onOrder={setOrder}>
+                Name
+              </SortHead>
               <th>Type</th>
-              <th>Documents</th>
+              <SortHead by="count" first="-count" order={order} onOrder={setOrder}>
+                Documents
+              </SortHead>
               <th>
                 <span class="sr">Actions</span>
               </th>
@@ -235,7 +258,7 @@ function CustomFields({ filter, onFilter }: Filter) {
             {!rows.length && (
               <tr>
                 <td colspan={4} class="muted">
-                  {customFields.value.length ? "Nothing here." : "No custom fields yet."}
+                  <Empty any={customFields.value.length > 0} none="No custom fields yet." />
                 </td>
               </tr>
             )}
@@ -341,7 +364,8 @@ export default function Manage({ part }: { part?: string }) {
   const kind = kinds.find((k) => k.key === part) ?? kinds[0] ?? KINDS[0];
   const [edit, setEdit] = useState<Partial<Entity> | null>(null);
   const [filter, setFilter] = useState("");
-  const rows = sorted(kind.list.value).filter((e) => e.name.toLowerCase().includes(filter.toLowerCase()));
+  const [order, setOrder] = useState(prefs().byUse ? "-count" : "name");
+  const rows = inOrder(kind.list.value, order).filter((e) => has(e.name, filter));
   const save = async () => {
     if (!edit) return;
     try {
@@ -420,9 +444,13 @@ export default function Manage({ part }: { part?: string }) {
           <table class="stack">
             <thead>
               <tr>
-                <th>Name</th>
+                <SortHead by="name" order={order} onOrder={setOrder}>
+                  Name
+                </SortHead>
                 <th>Matching</th>
-                <th>Documents</th>
+                <SortHead by="count" first="-count" order={order} onOrder={setOrder}>
+                  Documents
+                </SortHead>
                 <th>
                   <span class="sr">Actions</span>
                 </th>
@@ -462,7 +490,7 @@ export default function Manage({ part }: { part?: string }) {
               {!rows.length && (
                 <tr>
                   <td colspan={4} class="muted">
-                    Nothing here.
+                    <Empty any={kind.list.value.length > 0} none={`No ${kind.label.toLowerCase()} yet.`} />
                   </td>
                 </tr>
               )}

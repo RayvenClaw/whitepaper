@@ -41,3 +41,19 @@ Each page of the settings, each list under "Manage" and each part of the backup 
 #### Scenario: Link to a page
 - **WHEN** an administrator opens `/settings/server`
 - **THEN** the settings of the server are shown
+
+### Requirement: Large archives
+Names SHALL be sorted without regard to case and accents and with numbers by their value, everywhere alike. A list that does not show
+everything SHALL say how many there are and lead to the others. Every tag SHALL be found by typing a part of its name.
+
+#### Scenario: Hundreds of tags
+- **WHEN** a user with 600 tags types "osterr" on the page of a document and presses Enter
+- **THEN** the tag "Österreich" is chosen, and nothing is saved yet
+
+#### Scenario: Many failed tasks
+- **WHEN** 300 uploads have failed
+- **THEN** the page of the tasks counts 300, shows them page by page, and dismisses all of them at once
+
+#### Scenario: Whole archive in one answer
+- **WHEN** a client asks for all documents of an archive with 35 000
+- **THEN** it gets them

@@ -3,6 +3,7 @@ import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { blobUrl, fileUrl } from "./api";
 import { formatDay, formatTime } from "./dates";
+import { Icon } from "./icons";
 import { prefs } from "./prefs";
 import { navigate } from "./router";
 import { appName } from "./session";
@@ -344,6 +345,37 @@ export const Tick = ({
     onClick={(e) => onToggle(id, e.shiftKey)}
   />
 );
+
+/**
+ * A heading that sorts by its column; a second click turns the order round. A `-` before an order is the same
+ * from the other end, and `first` the one a click starts with.
+ */
+export function SortHead({
+  by,
+  first = by,
+  order,
+  onOrder,
+  class: cls,
+  children,
+}: {
+  by: string;
+  first?: string;
+  order: string;
+  onOrder: (o: string) => void;
+  class?: string;
+  children: ComponentChildren;
+}) {
+  const down = order === `-${by}`;
+  const on = down || order === by;
+  return (
+    <th class={cls} aria-sort={on ? (down ? "descending" : "ascending") : undefined}>
+      <button type="button" class="sorter" onClick={() => onOrder(on ? (down ? by : `-${by}`) : first)}>
+        {children}
+        {on && <Icon name={down ? "down" : "up"} />}
+      </button>
+    </th>
+  );
+}
 
 export const PAGE_SIZES = [10, 25, 50, 100, 200];
 

@@ -19,6 +19,8 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | Resetting a user's password (administrator, `user passwd`) | Also revokes the user's API tokens | A stolen token would survive the reset |
 | `checksum` | SHA-256 (upstream: MD5) | Imports re-hash files; clients treat it as opaque |
 | `all` in document lists (API v10) | Omitted when more than 10 000 documents match; versions < 10 always include it | Upstream deprecated `all` in v10; building it for huge results dominated list latency |
+| Sorting by a name or title | Accents make no difference ("Österreich" stands among the O) and numbers count by their value ("Invoice 2" before "Invoice 10"); upstream sorts by the lower-case text | Lists are read by people; the page a document is on is up to the server |
+| `status` of tasks | Can be given more than once: any of them | The web UI lists failed and revoked tasks together |
 | `created` for API versions < 9 | `YYYY-MM-DDT00:00:00Z` | Documents carry a date, not a time |
 | Document versions (`update_version`, `merge_as_versions`, `versions/{id}`, `?version=`) | Every document has exactly one (root) version; the endpoints answer 400 | File versioning is out of v1 scope |
 | `run_zone_ocr`, OCR templates, share link bundles, `email` | Routes exist; actions answer 400 / objects are stored only | Dropped features |

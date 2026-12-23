@@ -192,9 +192,22 @@ fn enc(s: &str) -> String {
     o
 }
 
+/// A condition for a list of ids of any length, which is bound as one text (`id_list`): SQLite takes no more
+/// than 32 766 `?`, and an archive may have more documents.
+pub const IN_IDS: &str = "IN (SELECT value FROM json_each(?))";
+pub fn id_list(ids: &[i64]) -> String {
+    json!(ids).to_string()
+}
+
 pub struct Page {
     pub page: i64,
     pub size: i64,
+}
+impl Page {
+    /// How many there are on the pages before.
+    pub fn skip(&self) -> i64 {
+        (self.page - 1).saturating_mul(self.size)
+    }
 }
 
 pub fn page_params(p: &Params) -> Page {

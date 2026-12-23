@@ -374,17 +374,17 @@ fn order_sql(p: &Params, searching: bool) -> String {
             "created" => "d.created".to_string(),
             "added" => "d.added".to_string(),
             "modified" => "d.modified".to_string(),
-            "title" => "d.title COLLATE NOCASE".to_string(),
+            "title" => "d.title COLLATE names".to_string(),
             "correspondent__name" | "correspondent" => {
-                "(SELECT name FROM correspondents WHERE id = d.correspondent_id) COLLATE NOCASE"
+                "(SELECT name FROM correspondents WHERE id = d.correspondent_id) COLLATE names"
                     .to_string()
             }
             "document_type__name" | "document_type" => {
-                "(SELECT name FROM document_types WHERE id = d.document_type_id) COLLATE NOCASE"
+                "(SELECT name FROM document_types WHERE id = d.document_type_id) COLLATE names"
                     .to_string()
             }
             "storage_path__name" => {
-                "(SELECT name FROM storage_paths WHERE id = d.storage_path_id) COLLATE NOCASE"
+                "(SELECT name FROM storage_paths WHERE id = d.storage_path_id) COLLATE names"
                     .to_string()
             }
             "archive_serial_number" => "d.archive_serial_number".to_string(),
@@ -393,7 +393,7 @@ fn order_sql(p: &Params, searching: bool) -> String {
             "page_count" => "d.page_count".to_string(),
             "id" => "d.id".to_string(),
             "score" if searching => "s.score".to_string(),
-            "original_filename" => "d.original_filename COLLATE NOCASE".to_string(),
+            "original_filename" => "d.original_filename COLLATE names".to_string(),
             _ => continue,
         };
         // bm25 scores are negative: smaller is better, so "-score" (best first) is ascending

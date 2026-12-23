@@ -1,7 +1,7 @@
-import { useEffect, useState } from "preact/hooks";
-import { api, type Page, type Task } from "../api";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { ApiError, api, type Page, type Task } from "../api";
 import { recount } from "../menu";
-import { attempt, errMsg, fmtDateTime, Head, Link, Seg, toast } from "../ui";
+import { attempt, errMsg, fmtDateTime, Head, Link, Pager, Seg, toast } from "../ui";
 
 const result = (t: Task) =>
   t.result_data?.error_message ??
@@ -9,31 +9,62 @@ const result = (t: Task) =>
   (t.result_data?.document_id ? `Created document #${t.result_data.document_id}` : "");
 
 type Show = "all" | "open" | "failed";
-const SHOWS: Record<Show, (t: Task) => boolean> = {
-  all: () => true,
-  open: (t) => t.status === "pending" || t.status === "started",
-  failed: (t) => t.status === "failure" || t.status === "revoked",
+const TASKS = "/api/tasks/?acknowledged=false";
+const SHOWS: Record<Show, string> = {
+  all: "",
+  open: "&is_complete=false",
+  failed: "&status=failure&status=revoked",
 };
+interface Counts {
+  all: number;
+  needs_attention: number;
+  in_progress: number;
+}
+const SIZE = 50;
 
 export default function Tasks() {
   const [show, setShow] = useState<Show>("all");
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const load = (quiet = false) =>
-    api<Page<Task>>("/api/tasks/?acknowledged=false&page_size=100")
-      .then((r) => setTasks(r.results))
-      .catch((e) => quiet || toast(errMsg(e), true));
+  const [page, setPage] = useState(1);
+  const [data, setData] = useState<Page<Task>>();
+  const [counts, setCounts] = useState<Counts>();
+  const rows = data?.results ?? [];
+  const url = `${TASKS}${SHOWS[show]}&page=${page}&page_size=${SIZE}`;
+  // an answer that comes after another page or kind was chosen is not wanted any more
+  const wanted = useRef("");
+  const load = async (quiet = false) => {
+    try {
+      const [d, c] = await Promise.all([
+        api<Page<Task>>(url),
+        api<Counts>("/api/tasks/status_counts/?acknowledged=false"),
+      ]);
+      if (wanted.current !== url) return;
+      setData(d);
+      setCounts(c);
+    } catch (e) {
+      if (wanted.current !== url) return;
+      // the last ones of this page were dismissed meanwhile
+      if (e instanceof ApiError && e.status === 404 && page > 1) setPage(1);
+      else if (!quiet) toast(errMsg(e), true);
+    }
+  };
   useEffect(() => {
+    wanted.current = url;
     void load();
     const t = setInterval(() => load(true), 3000);
-    return () => clearInterval(t);
-  }, []);
-  const finished = tasks.filter((t) => ["success", "failure", "revoked"].includes(t.status));
-  const rows = tasks.filter(SHOWS[show]);
+    return () => {
+      clearInterval(t);
+      wanted.current = "";
+    };
+  }, [show, page]);
+  const finished = counts ? counts.all - counts.in_progress : 0;
   const dismiss = () =>
     attempt(async () => {
-      await api("/api/tasks/acknowledge/", { method: "POST", json: { tasks: finished.map((t) => t.id) } });
+      // all of them, not only those of this page
+      const { all } = await api<Page<Task>>(`${TASKS}&is_complete=true&page_size=1`);
+      await api("/api/tasks/acknowledge/", { method: "POST", json: { tasks: all } });
       recount();
-      void load();
+      if (page > 1) setPage(1);
+      else await load();
     });
   return (
     <>
@@ -44,13 +75,16 @@ export default function Tasks() {
           options={(
             [
               ["all", "All"],
-              ["open", "Running"],
-              ["failed", "Failed"],
+              ["open", "Running", counts?.in_progress],
+              ["failed", "Failed", counts?.needs_attention],
             ] as const
-          ).map(([k, l]) => [k, k === "all" ? l : `${l} (${tasks.filter(SHOWS[k]).length})`] as const)}
-          onChange={setShow}
+          ).map(([k, l, n]) => [k, n === undefined ? l : `${l} (${n})`] as const)}
+          onChange={(k) => {
+            setShow(k);
+            setPage(1);
+          }}
         />
-        <button disabled={!finished.length} onClick={dismiss}>
+        <button disabled={!finished} onClick={dismiss}>
           Dismiss finished
         </button>
       </Head>
@@ -81,7 +115,7 @@ export default function Tasks() {
                 </td>
               </tr>
             ))}
-            {!rows.length && (
+            {data && !rows.length && (
               <tr>
                 <td colspan={4} class="muted">
                   No tasks.
@@ -91,6 +125,7 @@ export default function Tasks() {
           </tbody>
         </table>
       </div>
+      {data && data.count > SIZE && <Pager page={page} count={data.count} size={SIZE} onPage={setPage} />}
     </>
   );
 }

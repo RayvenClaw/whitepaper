@@ -28,7 +28,7 @@ use std::{
 use whitepaper_mobile_core::{
     Engine, Store,
     api::{self, NetError},
-    backup, places, render, scan,
+    backup, names, places, render, scan,
     store::{About, DocDetail, Entity, Filter, Order, SavedView},
     sync::{Outcome, Progress},
     tls, util,
@@ -1364,7 +1364,7 @@ impl Ctl {
             .filter(|(k, _)| k.0 == kind)
             .map(|(_, e)| e.clone())
             .collect();
-        l.sort_by_key(|e| e.name.to_lowercase());
+        l.sort_by(|a, b| names::compare(&a.name, &b.name));
         l
     }
 
