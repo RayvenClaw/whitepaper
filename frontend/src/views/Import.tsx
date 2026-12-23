@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, api, apiFetch, authed } from "../api";
 import { nextPart, PART } from "../parts";
 import { loadEntities } from "../session";
-import { attempt, copyText, errMsg, Head, Link, toast } from "../ui";
+import { attempt, copyText, errMsg, Head, Link, toast, Verbatim } from "../ui";
 
 interface Summary {
   documents: number;
@@ -266,7 +266,7 @@ export default function Import() {
           <section>
             <h2>1. Export</h2>
             <p>Run this where paperless-ngx runs. The ZIP file is then in its export folder.</p>
-            <pre class="content">{EXPORT}</pre>
+            <Verbatim label="Command">{EXPORT}</Verbatim>
             <button onClick={() => copyText(EXPORT)}>Copy</button>
           </section>
           <section>

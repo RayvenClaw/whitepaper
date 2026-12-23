@@ -2,22 +2,11 @@ import { type JSX, render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { ApiError, api, authed, login, logout } from "./api";
 import { Icon, type IconName } from "./icons";
-import { activeKey, type Entry, groups, menuViews, SETTINGS, startHref } from "./menu";
+import { activeKey, type Entry, groups, menuViews, recount, SETTINGS, startHref } from "./menu";
 import { prefs } from "./prefs";
 import { match, mayLeave, navigate, path } from "./router";
 import { viewHref } from "./rules";
-import {
-  appName,
-  can,
-  countWaiting,
-  loadEntities,
-  loadViews,
-  type Me,
-  me,
-  queue,
-  savedViews,
-  waiting,
-} from "./session";
+import { appName, can, loadEntities, loadViews, type Me, me, queue, savedViews, waiting } from "./session";
 import { adoptServerTheme, applyAppearance, setAppearance, setTheme, type Theme, theme } from "./theme";
 import { Async, attempt, errMsg, Link, Logo, Toasts, toast } from "./ui";
 import { upload, uploads } from "./uploads";
@@ -202,7 +191,7 @@ function Shell() {
   const [menu, setMenu] = useState(false);
   useEffect(() => {
     setMenu(false);
-    if (prefs().menuCounts) void countWaiting();
+    recount();
   }, [path.value]);
   const [drag, setDrag] = useState(false);
   // files dropped anywhere are uploaded; the upload page's own drop zone answers first (defaultPrevented)

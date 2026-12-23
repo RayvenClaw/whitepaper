@@ -85,7 +85,9 @@ function Views({ filter, onFilter }: Filter) {
               <th>Name</th>
               <th>In the menu</th>
               <th>On the dashboard</th>
-              <th></th>
+              <th>
+                <span class="sr">Actions</span>
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -193,7 +195,9 @@ function CustomFields({ filter, onFilter }: Filter) {
               <th>Name</th>
               <th>Type</th>
               <th>Documents</th>
-              <th></th>
+              <th>
+                <span class="sr">Actions</span>
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -419,7 +423,9 @@ export default function Manage({ part }: { part?: string }) {
                 <th>Name</th>
                 <th>Matching</th>
                 <th>Documents</th>
-                <th></th>
+                <th>
+                  <span class="sr">Actions</span>
+                </th>
               </tr>
             </thead>
             <tbody>

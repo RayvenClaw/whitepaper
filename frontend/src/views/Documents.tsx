@@ -5,6 +5,7 @@ import { CfInput, showCf } from "../cf";
 import { tagColors } from "../colors";
 import { ActiveFilters, addId, MoreFilters } from "../filters";
 import { Icon } from "../icons";
+import { recount } from "../menu";
 import { COLUMNS, type Column, columnsOf, prefs, setPrefs, sorted } from "../prefs";
 import { navigate, params } from "../router";
 import { type Filters, toApi, toRules, viewHref } from "../rules";
@@ -21,7 +22,7 @@ import {
   tags,
 } from "../session";
 import { Permissions } from "../sharing";
-import { attempt, errMsg, fmtDate, Head, Link, Modal, Pager, Seg, Thumb, toast } from "../ui";
+import { attempt, errMsg, fmtDate, Head, Link, Modal, Pager, Seg, Thumb, Tick, toast, useTicked } from "../ui";
 
 const ORDER: [string, string][] = [
   ["-created", "Created (newest)"],
@@ -115,7 +116,7 @@ export default function Documents({ path }: { path: string }) {
   // a custom field may be gone since its column was chosen
   const columns = columnsOf(prefs()).filter((c) => headOf(c) !== undefined);
   const [data, setData] = useState<Page<Doc>>();
-  const [sel, setSel] = useState<Set<number>>(new Set());
+  const [sel, setSel, toggle] = useTicked(data?.results.map((d) => d.id) ?? []);
   const [q, setQ] = useState(p.get("query") ?? "");
   const [busy, setBusy] = useState(false);
   const [dialog, setDialog] = useState<"permissions" | "field" | "merge" | null>(null);
@@ -229,6 +230,7 @@ export default function Documents({ path }: { path: string }) {
     try {
       await api("/api/documents/bulk_edit/", { method: "POST", json: { documents: [...sel], method, parameters } });
       toast("Done");
+      recount();
       load();
     } catch (e) {
       toast(errMsg(e), true);
@@ -242,11 +244,6 @@ export default function Documents({ path }: { path: string }) {
         body: JSON.stringify({ documents: [...sel], content: "archive", compression: "deflated" }),
       }),
     );
-  const toggle = (id: number) => {
-    const n = new Set(sel);
-    n.has(id) ? n.delete(id) : n.add(id);
-    setSel(n);
-  };
 
   return (
     <>
@@ -456,12 +453,7 @@ export default function Documents({ path }: { path: string }) {
           <ul class="tiles">
             {data?.results.map((d) => (
               <li key={d.id} class={sel.has(d.id) ? "sel" : ""}>
-                <input
-                  type="checkbox"
-                  aria-label={`Select ${d.title}`}
-                  checked={sel.has(d.id)}
-                  onChange={() => toggle(d.id)}
-                />
+                <Tick id={d.id} name={d.title} on={sel.has(d.id)} onToggle={toggle} />
                 {columns.includes("preview") && (
                   <Link href={`/documents/${d.id}`} class="sheet" title={d.title}>
                     <Thumb id={d.id} title="" />
@@ -503,12 +495,7 @@ export default function Documents({ path }: { path: string }) {
                 {data?.results.map((d) => (
                   <tr key={d.id} class={sel.has(d.id) ? "sel" : ""}>
                     <td class="check">
-                      <input
-                        type="checkbox"
-                        aria-label={`Select ${d.title}`}
-                        checked={sel.has(d.id)}
-                        onChange={() => toggle(d.id)}
-                      />
+                      <Tick id={d.id} name={d.title} on={sel.has(d.id)} onToggle={toggle} />
                     </td>
                     {columns.map((c) => (
                       <td key={c} class={classOf(c)} data-label={headOf(c)}>

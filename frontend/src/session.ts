@@ -14,6 +14,14 @@ export const can = (perm: string) => !!me.value && (me.value.user.is_superuser |
 export const appName = () => (me.value?.settings.app_title as string | null | undefined) || "whitepaper";
 
 let saving: Promise<unknown> = Promise.resolve();
+/** Changes that the server has not confirmed yet. */
+let open = 0;
+// closed or loaded anew right after a change: the browser still sends this one, and nobody waits for it
+addEventListener("pagehide", () => {
+  if (!open || !me.value) return;
+  const json = { settings: me.value.settings };
+  void api("/api/ui_settings/", { method: "POST", json, keepalive: true }).catch(() => {});
+});
 /**
  * Change some of the account's UI settings. It shows at once. What the server has is read again before it is
  * replaced, one change after the other, so that nothing set in another tab or by another app is lost.
@@ -21,6 +29,7 @@ let saving: Promise<unknown> = Promise.resolve();
 export function saveSettings(change: (s: Settings) => Settings): Promise<void> {
   if (!me.value) return Promise.resolve();
   me.value = { ...me.value, settings: change(me.value.settings) };
+  open++;
   const run = saving.then(async () => {
     const now = (await api<Me>("/api/ui_settings/")).settings;
     try {
@@ -31,7 +40,7 @@ export function saveSettings(change: (s: Settings) => Settings): Promise<void> {
       throw e;
     }
   });
-  saving = run.catch(() => {});
+  saving = run.catch(() => {}).finally(() => open--);
   return run;
 }
 

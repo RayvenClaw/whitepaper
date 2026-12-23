@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Page, type Task } from "../api";
+import { recount } from "../menu";
 import { attempt, errMsg, fmtDateTime, Head, Link, Seg, toast } from "../ui";
 
 const result = (t: Task) =>
@@ -31,6 +32,7 @@ export default function Tasks() {
   const dismiss = () =>
     attempt(async () => {
       await api("/api/tasks/acknowledge/", { method: "POST", json: { tasks: finished.map((t) => t.id) } });
+      recount();
       void load();
     });
   return (

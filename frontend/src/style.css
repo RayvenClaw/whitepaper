@@ -1079,6 +1079,8 @@ tr.sel {
   border-color: var(--accent);
 }
 .tiles li > input {
+  width: 1.5rem;
+  height: 1.5rem;
   position: absolute;
   top: 1rem;
   left: 1rem;
@@ -1190,6 +1192,13 @@ tr.sel {
 }
 .end {
   margin-left: auto;
+}
+/* What is reached with the keyboard does not end up behind what stays in sight. */
+:root:has(.savebar) {
+  scroll-padding-bottom: 5rem;
+}
+:root:has(.bulk) {
+  scroll-padding-top: 8rem;
 }
 /* Saving stays in reach while the form is longer than the screen. */
 .savebar {
@@ -1927,8 +1936,15 @@ input[role="switch"]:disabled {
   aside:not(.open) > :not(.top) {
     display: none;
   }
+  .brand .logo span {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
   .menubtn {
     display: inline-flex;
+    flex: none;
   }
   .foot {
     position: static;

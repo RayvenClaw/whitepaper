@@ -103,7 +103,9 @@ export function ShareLinks({ document: doc, filter = "" }: { document?: number; 
                 {!doc && <th>Document</th>}
                 <th>Created</th>
                 <th>Valid until</th>
-                <th></th>
+                <th>
+                  <span class="sr">Actions</span>
+                </th>
               </tr>
             </thead>
             <tbody>

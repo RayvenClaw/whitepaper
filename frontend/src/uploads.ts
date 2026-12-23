@@ -1,6 +1,7 @@
 // Uploads live outside the upload page, so they go on (and stay listed) while the user looks at something else.
 import { signal } from "@preact/signals";
 import { ApiError, api, apiFetch, type Page, type Task } from "./api";
+import { recount } from "./menu";
 import { type About, prefs } from "./prefs";
 import { errMsg } from "./ui";
 
@@ -27,6 +28,7 @@ function poll() {
     for (const it of open()) {
       try {
         const t = (await api<Page<Task>>(`/api/tasks/?task_id=${it.taskId}`)).results[0];
+        if (t && !["pending", "started"].includes(t.status)) recount();
         if (t)
           patch(it.id, {
             status: t.status,

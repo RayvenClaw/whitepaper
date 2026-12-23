@@ -53,6 +53,23 @@ describe("setPrefs", () => {
     await Promise.all([setPrefs({ byUse: true }), setPrefs({ pageSize: 50 })]);
     expect(server).toEqual({ language: "de", whitepaper: { cards: 4, byUse: true, pageSize: 50 } });
   });
+  it("sends a change that is still on its way when the page is closed, and only then", async () => {
+    server = {};
+    me.value = account({ whitepaper: {} });
+    const sent: RequestInit[] = [];
+    const real = fetch;
+    vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
+      if (init.keepalive) sent.push(init);
+      return real(url, init);
+    });
+    const done = setPrefs({ listView: "cards" });
+    dispatchEvent(new Event("pagehide"));
+    await done;
+    expect(sent.map((i) => JSON.parse(String(i.body)).settings.whitepaper)).toEqual([{ listView: "cards" }]);
+    await new Promise((r) => setTimeout(r));
+    dispatchEvent(new Event("pagehide"));
+    expect(sent.length).toBe(1);
+  });
   it("undefined goes back to the beginning", async () => {
     server = { whitepaper: { cards: 4 } };
     me.value = account({ whitepaper: { cards: 4 } });

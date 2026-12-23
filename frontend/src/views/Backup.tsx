@@ -1,7 +1,20 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, download, saveBlob } from "../api";
 import { navigate, setGuard } from "../router";
-import { attempt, copyText, errMsg, fmtBytes, fmtDate, fmtDateTime, Head, Link, Modal, Tabs, toast } from "../ui";
+import {
+  attempt,
+  copyText,
+  errMsg,
+  fmtBytes,
+  fmtDate,
+  fmtDateTime,
+  Head,
+  Link,
+  Modal,
+  Tabs,
+  toast,
+  Verbatim,
+} from "../ui";
 
 interface Retention {
   enabled: boolean;
@@ -316,7 +329,9 @@ export default function Backup({ part }: { part?: string }) {
                     <th>Archive</th>
                     <th>Size</th>
                     <th>Created</th>
-                    <th></th>
+                    <th>
+                      <span class="sr">Actions</span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
@@ -560,7 +575,9 @@ export default function Backup({ part }: { part?: string }) {
                     <tr>
                       <th>Snapshot</th>
                       <th>Size</th>
-                      <th></th>
+                      <th>
+                        <span class="sr">Encryption</span>
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -704,7 +721,7 @@ export default function Backup({ part }: { part?: string }) {
             <b>Restoring is an offline step</b>, so a backup can never overwrite a running system.
           </p>
           <p>Stop whitepaper, restore into an empty directory, then start it pointing there:</p>
-          <pre class="content">{`# from a local archive
+          <Verbatim label="Commands">{`# from a local archive
 whitepaper restore --from whitepaper-backup-….tar.zst[.age] --to /restore   # passphrase: PAPERLESS_BACKUP_PASSPHRASE or --passphrase-file
 
 # from Proxmox Backup Server (set PAPERLESS_BACKUP_PBS_PASSWORD)
@@ -712,7 +729,7 @@ whitepaper restore --pbs-snapshot host/${s.pbs.backup_id || "whitepaper"}/2026-0
   --repository ${s.pbs.repository || "user@pbs@host:datastore"} --fingerprint ${s.pbs.fingerprint ? `${s.pbs.fingerprint.slice(0, 11)}…` : "<fingerprint>"} \\
   [--keyfile whitepaper-pbs-encryption-key.json] --to /restore
 
-PAPERLESS_DATA_DIR=/restore/data PAPERLESS_MEDIA_ROOT=/restore/media whitepaper serve`}</pre>
+PAPERLESS_DATA_DIR=/restore/data PAPERLESS_MEDIA_ROOT=/restore/media whitepaper serve`}</Verbatim>
         </section>
       )}
 

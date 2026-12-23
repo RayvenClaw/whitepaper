@@ -67,7 +67,9 @@ function PermissionTable({
       <table class="perms">
         <thead>
           <tr>
-            <th></th>
+            <th>
+              <span class="sr">About</span>
+            </th>
             {ACTIONS.map((a) => (
               <th key={a}>{a}</th>
             ))}
@@ -199,7 +201,9 @@ export default function Admin() {
                 <th>User</th>
                 <th>Name</th>
                 <th>Role</th>
-                <th></th>
+                <th>
+                  <span class="sr">Actions</span>
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -240,7 +244,9 @@ export default function Admin() {
               <tr>
                 <th>Group</th>
                 <th>Members</th>
-                <th></th>
+                <th>
+                  <span class="sr">Actions</span>
+                </th>
               </tr>
             </thead>
             <tbody>

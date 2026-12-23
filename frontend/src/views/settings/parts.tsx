@@ -28,7 +28,7 @@ export function Card({
           <button
             type="button"
             class="quiet"
-            aria-label={`Put “${title}” back to how it was`}
+            aria-label={`Reset “${title}”`}
             onClick={() =>
               typeof resets === "function" ? resets() : set(Object.fromEntries(resets.map((k) => [k, undefined])))
             }

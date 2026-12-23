@@ -297,6 +297,54 @@ export function Modal({
   );
 }
 
+/** Text as it is, which may be longer or wider than its box. */
+export const Verbatim = ({ label, children }: { label: string; children: ComponentChildren }) => (
+  // biome-ignore lint/a11y/noNoninteractiveTabindex: what scrolls has to be reachable with the keyboard
+  <pre class="content" role="region" aria-label={label} tabIndex={0}>
+    {children}
+  </pre>
+);
+
+/**
+ * Rows ticked in a list. With Shift, all from the one ticked before to this one follow it, as in other programs.
+ */
+export function useTicked(ids: number[]) {
+  const [ticked, setTicked] = useState<Set<number>>(new Set());
+  const before = useRef<number | null>(null);
+  const toggle = (id: number, range = false) => {
+    const next = new Set(ticked);
+    const on = !next.has(id);
+    const [a, b] = [ids.indexOf(before.current ?? -1), ids.indexOf(id)];
+    const all = range && a >= 0 && b >= 0 ? ids.slice(Math.min(a, b), Math.max(a, b) + 1) : [id];
+    for (const x of all) on ? next.add(x) : next.delete(x);
+    before.current = id;
+    setTicked(next);
+  };
+  return [ticked, setTicked, toggle] as const;
+}
+
+/** The box before a row, see `useTicked`. */
+export const Tick = ({
+  id,
+  name,
+  on,
+  onToggle,
+}: {
+  id: number;
+  name: string;
+  on: boolean;
+  onToggle: ReturnType<typeof useTicked>[2];
+}) => (
+  <input
+    type="checkbox"
+    aria-label={`Select ${name}`}
+    checked={on}
+    // Shift would select the text in between
+    onMouseDown={(e) => e.shiftKey && e.preventDefault()}
+    onClick={(e) => onToggle(id, e.shiftKey)}
+  />
+);
+
 export const PAGE_SIZES = [10, 25, 50, 100, 200];
 
 export function Pager({

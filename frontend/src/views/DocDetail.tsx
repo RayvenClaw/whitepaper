@@ -4,6 +4,7 @@ import { api, blobUrl, type Doc, download, type Entity, fileChanged, fileUrl, ty
 import { CfInput } from "../cf";
 import { tagColors } from "../colors";
 import { CropProposals, CropTool, recutting } from "../crops";
+import { recount } from "../menu";
 import { parsePages } from "../pages";
 import { type Panel, prefs, sorted } from "../prefs";
 import { navigate, setGuard } from "../router";
@@ -21,7 +22,7 @@ import {
   tags,
 } from "../session";
 import { Permissions, ShareLinks } from "../sharing";
-import { attempt, errMsg, fmtDate, Link, Modal, Seg, Thumb, toast } from "../ui";
+import { attempt, errMsg, fmtDate, Link, Modal, Seg, Thumb, toast, Verbatim } from "../ui";
 
 const toForm = (d: Doc): Partial<Doc> => ({
   title: d.title,
@@ -159,6 +160,7 @@ export default function DocDetail({ id }: { id: number }) {
     try {
       adopt(await api<Doc>(`/api/documents/${id}/`, { method: "PATCH", json: { ...form, ...checked, ...patch } }));
       toast("Saved");
+      recount();
       return true;
     } catch (e) {
       toast(errMsg(e), true);
@@ -567,7 +569,7 @@ export default function DocDetail({ id }: { id: number }) {
           <Similar id={id} open={open("similar")} />
           <details open={open("content")}>
             <summary>Content</summary>
-            <pre class="content">{doc.content || "(no text extracted)"}</pre>
+            <Verbatim label="Content">{doc.content || "(no text extracted)"}</Verbatim>
           </details>
         </section>
       </div>

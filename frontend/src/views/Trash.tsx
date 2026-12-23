@@ -1,14 +1,14 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Doc, type Page } from "../api";
 import { can, me } from "../session";
-import { errMsg, fmtDate, Head, toast } from "../ui";
+import { errMsg, fmtDate, Head, Tick, toast, useTicked } from "../ui";
 
 type Trashed = Doc & { deleted_at: string };
 
 export default function Trash() {
   const [list, setDocs] = useState<Trashed[]>();
   const docs = list ?? [];
-  const [sel, setSel] = useState<Set<number>>(new Set());
+  const [sel, setSel, toggle] = useTicked(docs.map((d) => d.id));
   const load = () =>
     api<Page<Trashed>>("/api/trash/?page_size=200")
       .then((r) => {
@@ -34,11 +34,6 @@ export default function Trash() {
     } catch (e) {
       toast(errMsg(e), true);
     }
-  };
-  const toggle = (id: number) => {
-    const n = new Set(sel);
-    n.has(id) ? n.delete(id) : n.add(id);
-    setSel(n);
   };
   const days = me.value?.settings.trash_delay as number | undefined;
   return (
@@ -79,12 +74,7 @@ export default function Trash() {
             {docs.map((d) => (
               <tr key={d.id} class={sel.has(d.id) ? "sel" : ""}>
                 <td>
-                  <input
-                    type="checkbox"
-                    aria-label={`Select ${d.title}`}
-                    checked={sel.has(d.id)}
-                    onChange={() => toggle(d.id)}
-                  />
+                  <Tick id={d.id} name={d.title} on={sel.has(d.id)} onToggle={toggle} />
                 </td>
                 <td>{d.title}</td>
                 <td class="nowrap">{fmtDate(d.deleted_at)}</td>

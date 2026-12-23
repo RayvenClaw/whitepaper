@@ -4,7 +4,7 @@ import type { IconName } from "./icons";
 import { arrange, type Prefs, prefs } from "./prefs";
 import { params } from "./router";
 import { viewHref } from "./rules";
-import { can, me, savedViews } from "./session";
+import { can, countWaiting, me, savedViews } from "./session";
 
 export interface Entry {
   key: string;
@@ -53,6 +53,11 @@ export const MENU: { title: string; entries: Entry[] }[] = [
 export const SETTINGS: Entry = { key: "settings", href: "/settings", label: "Settings", icon: "settings" };
 
 const allowed = ({ perm }: Entry) => !perm || (perm === "@admin" ? !!me.value?.user.is_superuser : can(perm));
+
+/** After something that may have changed the numbers in the menu. */
+export const recount = () => {
+  if (me.value && prefs().menuCounts) void countWaiting();
+};
 
 /** The groups with the entries this account may use, in the chosen order, hidden ones included. */
 export const groups = (p: Pick<Prefs, "menuOrder"> = prefs()) =>

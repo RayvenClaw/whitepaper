@@ -103,6 +103,16 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.click(".queue button:has-text('Next')"); await p.waitForSelector(".queue:has-text('2 of 3')");
   check("next document of the list", true);
 
+  // ---- several at once with Shift; the menu counts what waits
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  await p.locator("tbody input[type=checkbox]").nth(0).click(); await p.locator("tbody input[type=checkbox]").nth(2).click({ modifiers: ["Shift"] });
+  check("Shift ticks all in between", /^3 selected/.test(await p.locator(".bulk b").innerText()));
+  await p.evaluate(() => fetch("/api/tags/", { method: "POST", headers: { "X-Requested-With": "whitepaper", "Content-Type": "application/json" }, body: JSON.stringify({ name: "Eingang", is_inbox_tag: true }) })); await p.reload(); await p.waitForSelector("table.docs tbody tr a");
+  await p.locator("tbody input[type=checkbox]").nth(0).click(); await p.selectOption(".bulk select[aria-label='Add tag']", { label: "Eingang" });
+  const counted = (n) => p.waitForFunction((n) => { const c = [...document.querySelectorAll("aside a")].find((a) => /Inbox/.test(a.textContent))?.querySelector(".count"); return n ? c?.textContent.startsWith(String(n)) : !c; }, n, { timeout: 5000 }).then(() => true, () => false);
+  const up = await counted(1); await p.click("aside a:has-text('Inbox')"); await p.waitForSelector("h1:has-text('Inbox')"); await p.waitForFunction(() => document.querySelectorAll("table.docs tbody tr a").length === 1); await p.click("table.docs tbody tr a"); await p.click("button:has-text('Remove from inbox')");
+  check("the menu counts what is in the inbox, and at once", up && (await counted(0)));
+
   // ---- bulk edit, trash, restore
   await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
   await p.check(".listhead input[type=checkbox]"); await p.waitForSelector(".bulk");
@@ -217,13 +227,15 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   const titles = await p.locator("table.docs td.c-title a").allInnerTexts();
   check("a click on a heading sorts by it", titles.length > 1 && titles.join() === [...titles].sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase())).join(), titles.join());
   await p.click("button[aria-label=Cards]"); await p.waitForSelector(".tiles li"); await p.screenshot({ path: `${shots}/cards.png` });
-  check("the same documents as cards", (await p.locator(".tiles li").count()) === titles.length); await p.click("button[aria-label=Table]");
+  check("the same documents as cards", (await p.locator(".tiles li").count()) === titles.length); await kept("cards", (s) => s.whitepaper.listView === "cards");
+  await p.click("button[aria-label=Table]"); await p.reload(); await p.waitForSelector("table.docs, .tiles");
+  check("a change right before the page is loaded anew is kept", await kept("table", (s) => s.whitepaper.listView === "table"));
   await p.goto(base + "/settings/server"); await p.getByLabel("Name of this archive").fill("Familienarchiv"); await p.keyboard.press("Tab"); await p.waitForSelector("aside .brand:has-text('Familienarchiv')");
   await p.getByLabel("Delete for good after").fill("5"); await p.keyboard.press("Tab"); await kept("trash", (s) => s.trash_delay === 5); await p.goto(base + "/trash");
   check("settings of the server take effect at once", await p.waitForSelector("text=can be restored for 5 days", { timeout: 5000 }).then(() => true, () => false));
   await p.goto(base + "/settings/server"); await p.getByLabel("Template").fill("{{ created_year }}/{{ title }}"); const sample = await p.waitForSelector("text=The newest document would be", { timeout: 5000 }).then((e) => e.innerText(), () => "");
   check("a file name template shows what comes out of it", /\d{4}\/\S/.test(sample), sample);
-  for (const [page, card] of [["appearance", "Colours"], ["appearance", "Layout"], ["appearance", "Date and time"], ["menu", "Entries"], ["menu", "Start page"], ["list", "Columns"]]) { await p.goto(`${base}/settings/${page}`); await p.click(`button[aria-label^='Put “${card}”']`); await p.waitForTimeout(250); }
+  for (const [page, card] of [["appearance", "Colours"], ["appearance", "Layout"], ["appearance", "Date and time"], ["menu", "Entries"], ["menu", "Start page"], ["list", "Columns"]]) { await p.goto(`${base}/settings/${page}`); await p.click(`button[aria-label='Reset “${card}”']`); await p.waitForTimeout(250); }
   await p.goto(base + "/settings/server"); await p.click("button:has-text(\"Back to the server's own\")"); await p.getByLabel("Name of this archive").fill(""); await p.keyboard.press("Tab"); await p.waitForSelector("aside .brand:has-text('whitepaper')");
   check("Reset puts everything back", (await root("accent")) === null && (await p.locator("aside a:has-text('Write')").count()) === 1 && (await kept("reset", (s) => s.trash_delay === 30 && !s.whitepaper.columns && !s.whitepaper.start)));
 
