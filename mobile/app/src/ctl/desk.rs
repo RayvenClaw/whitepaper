@@ -43,30 +43,29 @@ pub(super) fn note(e: &Event) {
 
 /// Something that is about to be filed.
 enum Pending {
-    Files(Vec<Incoming>),
-    /// A memo made from a receipt.
-    Receipt(Memo),
-    /// A receipt from the shop: title, name, kind and content.
-    Fetched(String, String, &'static str, Vec<u8>),
+    /// With a title if there is one better than the file's name.
+    Files(Vec<Incoming>, String),
     Memo(Memo),
     Letter(Letter),
 }
 impl Pending {
     fn count(&self) -> usize {
         match self {
-            Pending::Files(l) => l.len(),
+            Pending::Files(l, _) => l.len(),
             _ => 1,
         }
     }
     fn title(&self) -> String {
         match self {
-            Pending::Files(_) => String::new(),
-            Pending::Receipt(m) | Pending::Memo(m) => m.title.clone(),
-            Pending::Fetched(t, ..) => t.clone(),
+            Pending::Files(_, t) => t.clone(),
+            Pending::Memo(m) => m.title.clone(),
             Pending::Letter(l) => l.subject.clone(),
         }
     }
 }
+
+/// How files that wait for an answer are remembered: path, name and kind of each, title, labels.
+type Kept = (Vec<[String; 3]>, String, About);
 
 enum SaveJob {
     Emergency(i64, String),
@@ -893,7 +892,7 @@ impl Ctl {
     // ---- filing ----
 
     pub(super) fn file_files(self: &Rc<Self>, l: Vec<Incoming>) {
-        self.file(Pending::Files(l), self.defaults());
+        self.file(Pending::Files(l, String::new()), self.defaults());
     }
 
     /// Put it into the queue, or ask for details first if the user wants that.
@@ -904,14 +903,13 @@ impl Ctl {
             .store()
             .is_ok_and(|s| s.flag("upload_details", false));
         let name = match &what {
-            Pending::Files(l) => l
+            Pending::Files(l, _) => l
                 .iter()
                 .map(|f| f.name.as_str())
                 .collect::<Vec<_>>()
                 .join(", "),
             Pending::Letter(_) => "Letter".into(),
             Pending::Memo(_) => "Memo".into(),
-            _ => "Receipt".into(),
         };
         // nothing gets lost: what is still being asked about goes as it is
         if self.desk.pending.borrow().is_some() {
@@ -933,25 +931,25 @@ impl Ctl {
 
     /// Files that wait for an answer are remembered, as Android may end the app meanwhile.
     fn keep_pending(&self) {
-        let l: Vec<[String; 3]> = match &*self.desk.pending.borrow() {
-            Some(Pending::Files(l)) => l
-                .iter()
-                .map(|f| [f.path.display().to_string(), f.name.clone(), f.mime.clone()])
-                .collect(),
-            _ => vec![],
+        let kept: Option<Kept> = match &*self.desk.pending.borrow() {
+            Some(Pending::Files(l, title)) => Some((
+                l.iter()
+                    .map(|f| [f.path.display().to_string(), f.name.clone(), f.mime.clone()])
+                    .collect(),
+                title.clone(),
+                self.desk.about.borrow().clone(),
+            )),
+            _ => None,
         };
-        let _ = self.engine.store().and_then(|s| {
-            if l.is_empty() {
-                s.unset("pending_files")
-            } else {
-                s.set_json("pending_files", &l)
-            }
+        let _ = self.engine.store().and_then(|s| match kept {
+            Some(k) => s.set_json("pending_files", &k),
+            None => s.unset("pending_files"),
         });
     }
 
     /// Those of the last time: ask again.
     pub(super) fn take_up_pending(self: &Rc<Self>) {
-        let l: Vec<[String; 3]> = self
+        let (l, title, about): Kept = self
             .engine
             .store()
             .map(|s| s.json("pending_files"))
@@ -966,7 +964,7 @@ impl Ctl {
             .filter(|f| f.path.is_file())
             .collect();
         if !l.is_empty() {
-            self.file_files(l);
+            self.file(Pending::Files(l, title), about);
         }
     }
 
@@ -1003,12 +1001,12 @@ impl Ctl {
             move |s| {
                 let title = Some(title).filter(|t| !t.is_empty());
                 Ok(match what {
-                    Pending::Files(l) => {
+                    Pending::Files(l, _) => {
                         let done = enqueue(s, l, title.as_deref(), &about);
                         s.unset("pending_files")?;
                         done
                     }
-                    Pending::Memo(mut m) | Pending::Receipt(mut m) => {
+                    Pending::Memo(mut m) => {
                         m.title = title.unwrap_or(m.title);
                         s.file_memo(&m, &about)?;
                         (1, None)
@@ -1019,10 +1017,6 @@ impl Ctl {
                         if let Some(t) = title {
                             s.rename_upload(id, &t)?;
                         }
-                        (1, None)
-                    }
-                    Pending::Fetched(_, name, mime, data) => {
-                        s.enqueue_about(&mut &data[..], &name, mime, title.as_deref(), &about)?;
                         (1, None)
                     }
                 })
@@ -1068,7 +1062,7 @@ impl Ctl {
             "Do not add",
             true,
             |c| {
-                if let Some(Pending::Files(l)) = c.desk.pending.take() {
+                if let Some(Pending::Files(l, _)) = c.desk.pending.take() {
                     for f in l {
                         let _ = std::fs::remove_file(f.path);
                     }
@@ -1153,8 +1147,18 @@ impl Ctl {
                     Err(e) => c.toast(&util::say(&e)),
                     Ok(None) => {}
                     Ok(Some(Receipt::Said(m, day))) => {
-                        let about = c.receipt_about(day);
-                        c.file(Pending::Receipt(m), about)
+                        let r = compose::memo(&m).and_then(|pdf| {
+                            c.file_receipt(
+                                m.title.clone(),
+                                "Receipt.pdf",
+                                "application/pdf",
+                                &pdf,
+                                day,
+                            )
+                        });
+                        if let Err(e) = r {
+                            c.toast(&util::say(&e));
+                        }
                     }
                     Ok(Some(Receipt::Link(u))) => {
                         let host = u.host_str().unwrap_or_default().to_string();
@@ -1169,6 +1173,28 @@ impl Ctl {
                 }
             },
         );
+    }
+
+    /// From here on it is a file like those shared from other apps, and as safe.
+    fn file_receipt(
+        self: &Rc<Self>,
+        title: String,
+        name: &str,
+        mime: &str,
+        data: &[u8],
+        day: Option<String>,
+    ) -> Result<()> {
+        let dir = places::base(&self.engine.dir).join("incoming");
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(util::unique());
+        util::store_file(&mut &data[..], &path)?;
+        let f = Incoming {
+            path,
+            name: name.into(),
+            mime: mime.into(),
+        };
+        self.file(Pending::Files(vec![f], title), self.receipt_about(day));
+        Ok(())
     }
 
     fn receipt_about(&self, day: Option<String>) -> About {
@@ -1202,8 +1228,10 @@ impl Ctl {
                     } else {
                         format!("Receipt.{ext}")
                     };
-                    let about = c.receipt_about(Some(util::today()));
-                    c.file(Pending::Fetched(title, name, mime, data), about);
+                    let r = c.file_receipt(title, &name, mime, &data, Some(util::today()));
+                    if let Err(e) = r {
+                        c.toast(&util::say(&e));
+                    }
                 }
                 Ok(Got::Page) => c.toast_with(
                     "This shop shows the receipt on a web page only.",

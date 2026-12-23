@@ -16,7 +16,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     fs::File,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc, Mutex,
@@ -28,7 +28,7 @@ use std::{
 use whitepaper_mobile_core::{
     Engine, Store,
     api::{self, NetError},
-    backup, render, scan,
+    backup, places, render, scan,
     store::{About, DocDetail, Entity, Filter, Order, SavedView},
     sync::{Outcome, Progress},
     tls, util,
@@ -2387,10 +2387,11 @@ impl Ctl {
     }
 
     fn reschedule(&self) {
-        let backups = self
-            .engine
-            .store()
-            .is_ok_and(|s| s.get("backup_every").is_some_and(|e| e != "off"));
+        let backups = places::dirs(&places::base(&self.engine.dir))
+            .iter()
+            .any(|d| {
+                Store::open(d).is_ok_and(|s| s.get("backup_every").is_some_and(|e| e != "off"))
+            });
         self.phone.schedule(self.waiting(), backups);
         let hours = self
             .engine
@@ -2928,6 +2929,24 @@ fn report_backup(done: usize, total: usize) {
     }
 }
 
+/// The scheduled backup of the library in `dir`.
+fn back_up_if_due(dir: &Path, phone: &dyn Phone) -> Result<()> {
+    let mut s = Store::open(dir)?;
+    if backup::due(&s)
+        && let Some(f) = phone.folder()
+    {
+        let pass = s.get("backup_passphrase");
+        let keep = s
+            .get("backup_keep")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5);
+        let never = AtomicBool::new(false);
+        let r = backup::to_folder(&mut s, &*f, pass.as_deref(), keep, &never, &|_, _| {});
+        backup::remember(&s, true, &r)?;
+    }
+    Ok(())
+}
+
 /// What a background job does: sync, then a scheduled backup if one is due. Returns whether work is left.
 pub fn background(e: &Engine, phone: &dyn Phone) -> bool {
     let conn = phone.network();
@@ -2938,28 +2957,18 @@ pub fn background(e: &Engine, phone: &dyn Phone) -> bool {
     if let Ok(s) = e.store() {
         desk::tell(&s, phone);
     }
-    let left = || -> Result<bool> {
-        let mut s = e.store()?;
-        if backup::due(&s)
-            && let Some(f) = phone.folder()
-        {
-            let pass = s.get("backup_passphrase");
-            let keep = s
-                .get("backup_keep")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(5);
-            e.exclusive(|| {
-                let r = backup::to_folder(
-                    &mut s,
-                    &*f,
-                    pass.as_deref(),
-                    keep,
-                    &AtomicBool::new(false),
-                    &|_, _| {},
-                );
-                backup::remember(&s, true, &r)
-            })?;
+    // the open one first; trouble with one server's is no reason to leave out the others
+    let mut trouble = e.exclusive(|| back_up_if_due(&e.dir, phone)).err();
+    for dir in places::dirs(&places::base(&e.dir)) {
+        if dir != e.dir {
+            trouble = trouble.or(back_up_if_due(&dir, phone).err());
         }
+    }
+    let left = || -> Result<bool> {
+        if let Some(e) = trouble {
+            return Err(e);
+        }
+        let s = e.store()?;
         let n = s.counts()?;
         Ok(n.uploads + n.edits > 0 && s.get("token").is_some() && !s.flag("signed_out", false))
     };

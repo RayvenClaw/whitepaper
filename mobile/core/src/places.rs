@@ -87,6 +87,11 @@ fn ids(base: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The directories of all libraries.
+pub fn dirs(base: &Path) -> Vec<PathBuf> {
+    ids(base).iter().map(|i| dir_of(base, i)).collect()
+}
+
 pub fn list(base: &Path) -> Result<Vec<Place>> {
     let now = active_id(base);
     ids(base)
@@ -115,7 +120,21 @@ pub fn choose(base: &Path, id: &str) -> Result<()> {
 }
 
 /// Make room for another server; it is not chosen yet.
+///
+/// One that was added before and never used is taken again, so that trying does not pile them up.
 pub fn add(base: &Path) -> Result<String> {
+    for id in ids(base).into_iter().filter(|i| !i.is_empty()) {
+        let s = Store::open(&dir_of(base, &id))?;
+        let n = s.counts()?;
+        if s.get("server").is_none()
+            && s.get("root").is_none()
+            && n.docs == 0
+            && s.uploads()?.is_empty()
+            && s.scan_pages()?.is_empty()
+        {
+            return Ok(id);
+        }
+    }
     let n = ids(base)
         .iter()
         .filter_map(|i| i.parse::<u32>().ok())
@@ -186,6 +205,7 @@ mod tests {
         first.set("lock", "1").unwrap();
         assert_eq!(active(b), b);
         let id = add(b).unwrap();
+        assert_eq!(add(b).unwrap(), id, "not yet used");
         choose(b, &id).unwrap();
         let dir = active(b);
         assert_eq!(

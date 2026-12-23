@@ -196,6 +196,38 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   check("theme survives reload without flash", (await p.evaluate(() => document.documentElement.dataset.theme)) === "dark");
   await p.screenshot({ path: `${shots}/dark.png` });
 
+  // ---- writing: memo, letter, notes; default labels; deadlines; emergency folder
+  const send = (m, u, j) => p.evaluate(async ([m, u, j]) => { const r = await fetch(u, { method: m, headers: { "X-Requested-With": "whitepaper", "Content-Type": "application/json", Accept: "application/json; version=10" }, body: j && JSON.stringify(j) }); return r.json().catch(() => null); }, [m, u, j]);
+  const filed = (n) => p.waitForFunction((n) => document.querySelectorAll(".uploads .st.success").length >= n, n, { timeout: 120000 });
+  const folder = await send("POST", "/api/tags/", { name: "Notfall" });
+  const due = await send("POST", "/api/custom_fields/", { name: "Fällig", data_type: "date" });
+  await p.goto(base + "/settings"); await p.click("button[role=tab]:has-text('Documents')"); await p.waitForSelector("text=New documents get");
+  await p.locator(".about select").last().selectOption({ label: "Notfall" }); await p.waitForSelector(".picked .tag");
+  await p.getByLabel("Custom field that says").selectOption({ label: "Fällig" }); await p.waitForTimeout(500);
+  await p.goto(base + "/write"); await p.selectOption("[aria-label=Template]", "Checklist");
+  await p.getByLabel("Title").fill("Einkaufszettel"); await p.locator("textarea").fill("## Größeres\n- [ ] Milch 😀\n- [x] Brot");
+  await p.waitForSelector("text=cannot be printed"); await p.reload();
+  check("draft of a memo survives a reload", (await p.getByLabel("Title").inputValue()) === "Einkaufszettel");
+  await p.click("button:has-text('Save as PDF')"); await filed(1);
+  await p.goto(base + "/write?kind=letter");
+  await p.getByLabel("To", { exact: true }).fill("Stadtwerke\nHauptstr. 5\n1020 Wien"); await p.getByLabel("From", { exact: true }).fill("Eva Muster\n1010 Wien");
+  await p.getByLabel("Subject").fill("Kündigung 4711"); await p.getByLabel("Text", { exact: true }).fill("Sehr geehrte Damen und Herren,\n\nhiermit kündige ich."); await p.reload();
+  check("draft of a letter keeps the sender", (await p.getByLabel("From", { exact: true }).inputValue()).startsWith("Eva Muster"));
+  await p.click("button:has-text('Save as PDF')"); await filed(1);
+  await p.goto(base + "/write"); await p.setInputFiles("input[type=file]", [{ name: "k.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ title: "Aus Keep", listContent: [{ text: "Eier", isChecked: true }] })) }]); await filed(1);
+  const tagged = (await send("GET", `/api/documents/?tags__id__all=${folder.id}&page_size=100`)).results;
+  check("memo, letter and note are filed with the default tag", ["Einkaufszettel", "Kündigung 4711", "Aus Keep"].every((t) => tagged.some((d) => d.title === t)), tagged.map((d) => d.title).join(", "));
+  check("their text can be searched", /kündige ich/.test(tagged.find((d) => d.title === "Kündigung 4711")?.content ?? ""));
+  await send("PATCH", `/api/documents/${tagged[0].id}/`, { custom_fields: [{ field: due.id, value: new Date(Date.now() + 2 * 864e5).toISOString().slice(0, 10) }] });
+  await p.goto(base + "/dashboard");
+  check("deadline is on the dashboard", await p.waitForSelector(`section:has(h2:has-text('Deadlines')) a:has-text('${tagged[0].title}')`, { timeout: 10000 }).then(() => true, () => false));
+  await p.goto(base + "/emergency"); await p.locator("main select").selectOption({ label: "Notfall" }); await p.waitForSelector(`text=${tagged.length} documents`);
+  for (const b of ["Download ZIP", "Page to print"]) {
+    const [d] = await Promise.all([p.waitForEvent("download"), p.click(`button:has-text('${b}')`)]);
+    const head = require("fs").readFileSync(await d.path()).subarray(0, 4).toString("latin1");
+    check(`emergency folder: ${b}`, head === (b === "Download ZIP" ? "PK\x03\x04" : "%PDF"), head);
+  }
+
   // ---- security: password change, 2FA, sessions
   await p.goto(base + "/settings"); await p.click("button[role=tab]:has-text('Security')");
   const newPass = pass + "-changed";

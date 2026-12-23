@@ -27,7 +27,7 @@ The app SHALL tell once about each new document and each approaching deadline, o
 - **THEN** one notification is shown, and none for the same date later
 
 ### Requirement: Several servers
-Each server SHALL have a library, queue and settings of its own on the phone. Uploads waiting for a server that is not open SHALL still be sent in the background.
+Each server SHALL have a library, queue and settings of its own on the phone. Uploads waiting for a server that is not open SHALL still be sent in the background, and its scheduled backups SHALL still be made, apart from those of the others.
 
 #### Scenario: Change of server
 - **WHEN** another server is chosen
@@ -39,3 +39,10 @@ Headers set by the user SHALL be sent to the user's server only, never to anothe
 #### Scenario: Redirect elsewhere
 - **WHEN** the server redirects to another host
 - **THEN** the request fails with an explanation
+
+### Requirement: Files waiting for an answer
+Files, pictures and receipts for which the app still asks for details SHALL survive the app being closed.
+
+#### Scenario: Closed while asking
+- **WHEN** Android ends the app while it asks for the details of a receipt
+- **THEN** it asks again at the next start, with the same title, date and labels

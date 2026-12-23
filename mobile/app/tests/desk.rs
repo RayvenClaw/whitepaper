@@ -20,6 +20,28 @@ fn page(s: &Screen, name: &str) {
     s.stretched(name);
 }
 
+/// A photo of an Austrian receipt's QR code.
+fn receipt() -> Vec<u8> {
+    const CODE: &str = include_str!("receipt.txt");
+    let rows: Vec<&str> = CODE.lines().collect();
+    let img = image::GrayImage::from_fn(900, 900, |x, y| {
+        let at = |v: u32| (v as usize).checked_sub(100).map(|v| v / 12);
+        let ink = at(y)
+            .zip(at(x))
+            .and_then(|(r, c)| rows.get(r)?.as_bytes().get(c))
+            .is_some_and(|b| *b == b'#');
+        image::Luma([if ink { 30 } else { 230 }])
+    });
+    let mut b = vec![];
+    image::DynamicImage::ImageLuma8(img)
+        .into_rgb8()
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+            &mut b, 90,
+        ))
+        .unwrap();
+    b
+}
+
 #[test]
 fn everything_beside_the_library() {
     let queue = init();
@@ -172,7 +194,6 @@ fn everything_beside_the_library() {
     drop(s);
     let s = Screen::start(&queue, &dir);
     let ui = || s.ctl.app.global::<Ui>();
-    let desk = || s.ctl.app.global::<Desk>();
     s.wait("Before it is filed");
     *s.phone.net.lock().unwrap() = None;
     s.ctl.event(Event::Shortcut("memo".into()));
@@ -191,6 +212,34 @@ fn everything_beside_the_library() {
         .unwrap()
         .set("upload_details", "0")
         .unwrap();
+
+    // ---- a receipt: its code says it all; also when the app is ended while it asks ----
+    s.engine
+        .store()
+        .unwrap()
+        .set("upload_details", "1")
+        .unwrap();
+    *s.phone.photo.lock().unwrap() = Some(receipt());
+    s.tap("Add");
+    s.pump(300);
+    s.tap("Scan receipt");
+    s.wait("Before it is filed");
+    drop(s);
+    let s = Screen::start(&queue, &dir);
+    let ui = || s.ctl.app.global::<Ui>();
+    let desk = || s.ctl.app.global::<Desk>();
+    s.wait("Before it is filed");
+    assert_eq!(desk().get_file_title(), "Receipt 22 Dec 2026, 27,10 €");
+    assert_eq!(desk().get_file_date(), "2026-12-22");
+    s.tap("File it");
+    s.wait("Receipt 22 Dec 2026, 27,10 €: ");
+    s.ctl.back();
+    s.engine
+        .store()
+        .unwrap()
+        .set("upload_details", "0")
+        .unwrap();
+    *s.phone.net.lock().unwrap() = None;
 
     // ---- notes from elsewhere ----
     s.tap("Settings");
@@ -402,5 +451,13 @@ fn everything_beside_the_library() {
     s.tap(&first);
     s.pump(50);
     assert_eq!(places::active(&dir), dir);
+
+    // ---- scheduled backups cover the servers that are not open, too ----
+    for d in [&dir, &other] {
+        let s = whitepaper_mobile_core::Store::open(d).unwrap();
+        s.set("backup_every", "daily").unwrap();
+    }
+    whitepaper_app::ctl::background(&s.engine, &*s.phone);
+    assert_eq!(std::fs::read_dir(base.join("auto")).unwrap().count(), 2);
     let _ = std::fs::remove_dir_all(&base);
 }
