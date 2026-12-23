@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, api, type Doc, download, type Entity, type Page, qs } from "../api";
 import { CfInput } from "../cf";
 import { ActiveFilters, addId, MoreFilters } from "../filters";
+import { type Column, prefs, sorted } from "../prefs";
 import { navigate, params } from "../router";
 import { type Filters, toApi, toRules, viewHref } from "../rules";
 import {
@@ -33,6 +34,7 @@ const ORDER: [string, string][] = [
 export default function Documents({ path }: { path: string }) {
   const p = params(path);
   const page = Number(p.get("page") ?? 1);
+  const shows = (c: Column) => !prefs().hiddenColumns.includes(c);
   const [data, setData] = useState<Page<Doc>>();
   const [sel, setSel] = useState<Set<number>>(new Set());
   const [q, setQ] = useState(p.get("query") ?? "");
@@ -57,7 +59,8 @@ export default function Documents({ path }: { path: string }) {
   // only an order the user chose is in the address: otherwise a search sorts by relevance, a plain list by date
   const chosen = p.get("ordering") ?? "";
   const ranked = !!(f.query || similar);
-  const ordering = chosen && (ranked || chosen !== "-score") ? chosen : ranked ? "-score" : "-created";
+  const ordering =
+    chosen && (ranked || chosen !== "-score") ? chosen : ranked ? "-score" : prefs().ordering || "-created";
   const [more, setMore] = useState(!!(f.from || f.to || f.notag || f.cf));
 
   // a saved view, the menu or the Back button changes the query without this page being opened anew
@@ -359,11 +362,11 @@ export default function Documents({ path }: { path: string }) {
                     }
                   />
                 </th>
-                <th></th>
+                {shows("preview") && <th></th>}
                 <th>Title</th>
-                <th>Correspondent</th>
-                <th>Type</th>
-                <th>Tags</th>
+                {shows("correspondent") && <th>Correspondent</th>}
+                {shows("type") && <th>Type</th>}
+                {shows("tags") && <th>Tags</th>}
                 <th>Created</th>
               </tr>
             </thead>
@@ -378,27 +381,31 @@ export default function Documents({ path }: { path: string }) {
                       onChange={() => toggle(d.id)}
                     />
                   </td>
-                  <td>
-                    <Thumb id={d.id} title="" />
-                  </td>
+                  {shows("preview") && (
+                    <td>
+                      <Thumb id={d.id} title="" />
+                    </td>
+                  )}
                   <td>
                     <Link href={`/documents/${d.id}`}>{d.title}</Link>
                     {d.__search_hit__ && (
                       <div class="hl" dangerouslySetInnerHTML={{ __html: sanitizeHl(d.__search_hit__.highlights) }} />
                     )}
                   </td>
-                  <td>{nameOf(correspondents.value, d.correspondent)}</td>
-                  <td>{nameOf(docTypes.value, d.document_type)}</td>
-                  <td>
-                    {d.tags.map((t) => {
-                      const tg = tags.value.find((x) => x.id === t);
-                      return (
-                        <span key={t} class="tag" style={{ background: tg?.color, color: tg?.text_color }}>
-                          {tg?.name ?? `#${t}`}
-                        </span>
-                      );
-                    })}
-                  </td>
+                  {shows("correspondent") && <td>{nameOf(correspondents.value, d.correspondent)}</td>}
+                  {shows("type") && <td>{nameOf(docTypes.value, d.document_type)}</td>}
+                  {shows("tags") && (
+                    <td>
+                      {d.tags.map((t) => {
+                        const tg = tags.value.find((x) => x.id === t);
+                        return (
+                          <span key={t} class="tag" style={{ background: tg?.color, color: tg?.text_color }}>
+                            {tg?.name ?? `#${t}`}
+                          </span>
+                        );
+                      })}
+                    </td>
+                  )}
                   <td class="nowrap">{fmtDate(d.created_date)}</td>
                 </tr>
               ))}
@@ -451,7 +458,7 @@ function Pick({
     >
       <option value="">{label}…</option>
       {none && <option value="none">— {none} —</option>}
-      {list.map((t) => (
+      {sorted(list).map((t) => (
         <option key={t.id} value={t.id}>
           {t.name}
         </option>

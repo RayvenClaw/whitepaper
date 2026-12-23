@@ -96,6 +96,10 @@ pub struct Client {
     refused: tls::Refused,
     /// Set when connected through the port for paired phones.
     met: Option<door::LastMet>,
+    /// Sent along with every request, e.g. for a gate in front of the server.
+    headers: header::HeaderMap,
+    /// There are such headers, so requests must not be led to another server.
+    stay: Arc<AtomicBool>,
 }
 
 /// What a download brought.
@@ -126,6 +130,33 @@ pub fn normalize(address: &str) -> Result<String, String> {
         .unwrap_or(path)
         .trim_end_matches('/');
     Ok(format!("{}{path}", u.origin().ascii_serialization()))
+}
+
+/// Check a header the user typed.
+pub fn own_header(
+    name: &str,
+    value: &str,
+) -> Result<(header::HeaderName, header::HeaderValue), String> {
+    let n = header::HeaderName::from_bytes(name.trim().as_bytes())
+        .map_err(|_| "This is not a valid header name.".to_string())?;
+    const OURS: [header::HeaderName; 9] = [
+        header::AUTHORIZATION,
+        header::ACCEPT,
+        header::ACCEPT_ENCODING,
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::TRANSFER_ENCODING,
+        header::HOST,
+        header::RANGE,
+        header::CONNECTION,
+    ];
+    if OURS.contains(&n) {
+        return Err(format!("The app sets “{n}” itself."));
+    }
+    let mut v = header::HeaderValue::from_str(value.trim())
+        .map_err(|_| "This is not a valid header value.".to_string())?;
+    v.set_sensitive(true);
+    Ok((n, v))
 }
 
 fn error_text(v: &Value) -> Option<String> {
@@ -224,6 +255,8 @@ impl Client {
     ) -> Net<Client> {
         let (cfg, refused) = tls::config(data_dir, pin)?;
         let secure = base.starts_with("https:");
+        let stay = Arc::new(AtomicBool::new(false));
+        let stays = stay.clone();
         let http = builder(cfg)
             // never from https to a readable connection
             .redirect(reqwest::redirect::Policy::custom(move |a| {
@@ -231,6 +264,12 @@ impl Client {
                     a.error("too many redirects")
                 } else if secure && a.url().scheme() != "https" {
                     a.error("the server redirects to an unencrypted address")
+                } else if stays.load(Ordering::Relaxed)
+                    && a.previous().first().map(|u| u.host_str()) != Some(a.url().host_str())
+                {
+                    a.error(
+                        "the server redirects to another one, which must not get your own headers",
+                    )
                 } else {
                     a.follow()
                 }
@@ -243,6 +282,8 @@ impl Client {
             token,
             refused,
             met: None,
+            headers: Default::default(),
+            stay,
         })
     }
 
@@ -261,11 +302,25 @@ impl Client {
             token: Some(token),
             refused: Default::default(),
             met: Some(met),
+            headers: Default::default(),
+            stay: Default::default(),
         })
     }
 
+    /// Send these headers too. Names the app needs itself are left out.
+    pub fn with_headers(mut self, l: &[(String, String)]) -> Net<Client> {
+        for (n, v) in l {
+            let (n, v) = own_header(n, v).map_err(NetError::Local)?;
+            self.headers.insert(n, v);
+        }
+        self.stay.store(!self.headers.is_empty(), Ordering::Relaxed);
+        Ok(self)
+    }
+
     fn send(&self, r: RequestBuilder) -> Net<Response> {
-        let mut r = r.header(header::ACCEPT, ACCEPT);
+        let mut r = r
+            .headers(self.headers.clone())
+            .header(header::ACCEPT, ACCEPT);
         if let Some(t) = &self.token {
             r = r.header(header::AUTHORIZATION, format!("Token {t}"));
         }

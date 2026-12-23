@@ -5,4 +5,9 @@ frontend/dist
 data
 media
 consume
-mobile
+mobile/*
+!mobile/core
+mobile/core/*
+!mobile/core/src
+mobile/core/src/*
+!mobile/core/src/compose.rs

@@ -174,6 +174,7 @@ pub struct Filter {
     /// A saved view; its conditions apply on top of the others.
     pub view: Option<i64>,
     pub order: Order,
+    pub reverse: bool,
 }
 
 impl Filter {
@@ -619,6 +620,21 @@ impl Store {
             (Order::Created, _) => "d.created DESC, d.id DESC",
             (Order::Added, _) => "d.added DESC, d.id DESC",
             (Order::Title, _) => "d.title COLLATE NOCASE, d.id DESC",
+        };
+        // turned round as a whole, whatever a view sorts by
+        let turned;
+        let order = if f.reverse {
+            turned = order
+                .split(", ")
+                .map(|o| match o.strip_suffix(" DESC") {
+                    Some(o) => o.to_string(),
+                    None => format!("{} DESC", o.trim_end_matches(" ASC")),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            &turned
+        } else {
+            order
         };
         let searching = !f.text.trim().is_empty();
         let mut q = self.db.prepare(&format!(
@@ -1132,6 +1148,15 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Give a file that was not sent yet another title.
+    pub fn rename_upload(&self, id: i64, title: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE uploads SET title = ? WHERE id = ?",
+            params![title, id],
+        )?;
+        Ok(())
+    }
+
     pub fn remove_upload(&self, id: i64) -> Result<()> {
         if let Some(u) = self.upload(id)? {
             self.db.execute("DELETE FROM uploads WHERE id = ?", [id])?;
@@ -1150,9 +1175,9 @@ impl Store {
 
     // ---- signing out ----
 
-    /// Remove everything: documents, files, queue, scan, credentials. Theme and the like stay.
+    /// Remove everything: documents, files, queue, scan, credentials. Theme, app lock and the like stay.
     pub fn erase(&mut self) -> Result<()> {
-        let theme = self.get("theme");
+        let kept = crate::places::SHARED.map(|k| (k, self.get(k)));
         let tx = self.tx()?;
         for t in [
             "meta",
@@ -1168,8 +1193,10 @@ impl Store {
             tx.execute(&format!("DELETE FROM {t}"), [])?;
         }
         tx.execute("INSERT INTO docs_fts (docs_fts) VALUES ('delete-all')", [])?;
-        if let Some(t) = theme {
-            set_meta(&tx, "theme", &t)?;
+        for (k, v) in kept {
+            if let Some(v) = v {
+                set_meta(&tx, k, &v)?;
+            }
         }
         tx.commit()?;
         for e in std::fs::read_dir(&self.dir)?.flatten() {

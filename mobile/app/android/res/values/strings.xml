@@ -1,6 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="app">whitepaper</string>
     <string name="scan">Scan document</string>
     <string name="files">Add files</string>
     <string name="search">Search</string>
+    <string name="receipt">Scan receipt</string>
+    <string name="unlock">Unlock whitepaper</string>
+    <string name="channel">New documents and deadlines</string>
+    <string name="inbox_empty">Inbox is empty</string>
+    <string name="inbox_count">%1$d in the inbox</string>
+    <string name="widget_about">Scan, add, search and see the inbox</string>
 </resources>

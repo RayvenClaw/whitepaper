@@ -71,7 +71,9 @@ const nav: [string, string, string?][] = [
   ["/dashboard", "Dashboard"],
   ["/documents", "Documents", "view_document"],
   ["/upload", "Upload", "add_document"],
+  ["/write", "Write", "add_document"],
   ["/manage", "Manage"],
+  ["/emergency", "Emergency folder", "view_document"],
   ["/trash", "Trash", "view_document"],
   ["/tasks", "Tasks", "view_paperlesstask"],
   ["/backup", "Backup", "@admin"],
@@ -87,6 +89,8 @@ const loaders = {
   upload: () => import("./views/Upload"),
   scan: () => import("./views/Scan"),
   import: () => import("./views/Import"),
+  write: () => import("./views/Write"),
+  emergency: () => import("./views/Emergency"),
   backup: () => import("./views/Backup"),
   trash: () => import("./views/Trash"),
   manage: () => import("./views/Manage"),
@@ -108,6 +112,8 @@ function View() {
   if (match("/upload", p)) return show("upload");
   if (match("/upload/scan", p)) return show("scan");
   if (match("/upload/import", p) && me.value?.user.is_superuser) return show("import");
+  if (match("/write", p)) return show("write");
+  if (match("/emergency", p)) return show("emergency");
   if (match("/manage", p)) return show("manage");
   if (match("/trash", p)) return show("trash");
   if (match("/tasks", p)) return show("tasks");

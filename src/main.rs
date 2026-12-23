@@ -5,6 +5,9 @@ mod api;
 mod auth;
 mod backup;
 mod classifier;
+// the app has it too; one source, so that a letter looks the same from both
+#[path = "../mobile/core/src/compose.rs"]
+mod compose;
 mod config;
 mod crops;
 mod db;

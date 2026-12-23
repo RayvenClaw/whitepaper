@@ -3,6 +3,7 @@ import { api, blobUrl, type Doc, download, fileChanged, fileUrl, type Page } fro
 import { CfInput } from "../cf";
 import { CropProposals, CropTool } from "../crops";
 import { parsePages } from "../pages";
+import { prefs } from "../prefs";
 import { navigate, setGuard } from "../router";
 import {
   can,
@@ -127,10 +128,13 @@ export default function DocDetail({ id }: { id: number }) {
   const at = queue.value ? queue.value.ids.indexOf(id) : -1;
   const following = at >= 0 ? queue.value?.ids[at + 1] : undefined;
 
+  const inboxTags = tags.value.filter((t) => t.is_inbox_tag).map((t) => t.id);
   const save = async (patch: Partial<Doc> = {}) => {
     setBusy(true);
+    // a document the user went through and saved counts as checked, if that is wanted
+    const checked = prefs().saveReviews ? { tags: form.tags?.filter((t) => !inboxTags.includes(t)) } : {};
     try {
-      adopt(await api<Doc>(`/api/documents/${id}/`, { method: "PATCH", json: { ...form, ...patch } }));
+      adopt(await api<Doc>(`/api/documents/${id}/`, { method: "PATCH", json: { ...form, ...checked, ...patch } }));
       toast("Saved");
       return true;
     } catch (e) {
@@ -147,7 +151,6 @@ export default function DocDetail({ id }: { id: number }) {
     if (following) navigate(`/documents/${following}`);
     else navigate(queue.value && at >= 0 ? queue.value.href : "/documents");
   };
-  const inboxTags = tags.value.filter((t) => t.is_inbox_tag).map((t) => t.id);
   const inInbox = !!form.tags?.some((t) => inboxTags.includes(t));
   const done = async () => {
     const ok = await save({ tags: form.tags?.filter((t) => !inboxTags.includes(t)) });

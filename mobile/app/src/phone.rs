@@ -29,6 +29,14 @@ pub enum Event {
     RestoreFrom(String),
     /// A folder for automatic backups was chosen; its name.
     Folder(String),
+    /// Chosen notes to file as memos.
+    Notes(Vec<Incoming>),
+    /// A place for an exported ZIP was chosen.
+    SaveTo(String),
+    /// The app is no longer in front.
+    Paused,
+    /// The user showed finger, face or PIN, or did not.
+    Unlocked(bool),
     /// The connection changed.
     Network,
     /// The app came to the front.
@@ -59,6 +67,24 @@ pub trait Phone: Send + Sync {
     fn hand_over(&self, file: &Path, name: &str, mime: &str, share: bool) -> Result<()>;
     /// Ask the system to run a sync when there is a connection, even if the app is closed.
     fn schedule(&self, waiting: bool, backups: bool);
+    /// How often to look at the server in the background, in hours; 0: not at all.
+    fn refresh_every(&self, _hours: u32) {}
+    fn pick_notes(&self) -> Result<()>;
+    fn pick_save(&self, name: &str) -> Result<()>;
+    /// Ask for finger, face or PIN; the answer is `Unlocked`. An error if the phone has no lock itself.
+    fn unlock(&self) -> Result<()>;
+    /// Forbid screenshots and the picture among the recent apps.
+    fn secure(&self, _on: bool) {}
+    /// Offer the documents in the system's file picker.
+    fn picker(&self, _on: bool) {}
+    /// Ask to be allowed to notify, where the system wants that.
+    fn allow_notify(&self) {}
+    fn notify(&self, _title: &str, _text: &str, _doc: i64) {}
+    /// What the widget shows, as JSON.
+    fn widget(&self, _data: &str) {}
+    fn open_link(&self, url: &str) -> Result<()>;
+    /// End the app and start it again, for another library.
+    fn restart(&self) {}
     /// Back was pressed on the first screen.
     fn leave(&self);
 }

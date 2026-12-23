@@ -68,6 +68,15 @@ export global Icons {
     out property <image> forward: @image-url("icons/forward.svg");
     out property <image> backward: @image-url("icons/backward.svg");
     out property <image> prev: @image-url("icons/prev.svg");
+    out property <image> lock: @image-url("icons/lock.svg");
+    out property <image> bell: @image-url("icons/bell.svg");
+    out property <image> qr: @image-url("icons/qr.svg");
+    out property <image> mail: @image-url("icons/mail.svg");
+    out property <image> note: @image-url("icons/note.svg");
+    out property <image> clock: @image-url("icons/clock.svg");
+    out property <image> aid: @image-url("icons/aid.svg");
+    out property <image> palette: @image-url("icons/palette.svg");
+    out property <image> task: @image-url("icons/task.svg");
 }
 
 // Keyboards put words together before they hand them over. When the focus moves to a field of another
@@ -276,6 +285,120 @@ export component Field inherits VerticalLayout {
         }
     }
     if root.hint != "": Muted { text: root.hint; }
+}
+
+// Text of many lines. It grows with the text; `cursor` tells the page where to scroll to.
+export component Area inherits Rectangle {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <color> ground: Theme.bg;
+    in property <int> lines: 3;
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    // the lower edge of the line being written, on the window
+    callback cursor(length);
+    forward-focus: input;
+    vertical-stretch: 0;
+    height: max(input.preferred-height, root.lines * 1.35rem) + 32px;
+    Rectangle {
+        y: 8px;
+        height: parent.height - 8px;
+        border-radius: Theme.radius;
+        border-width: input.has-focus ? 2px : 1px;
+        border-color: input.has-focus ? Theme.accent : Theme.border-control;
+        TouchArea { clicked => { input.focus(); } }
+        if input.text == "" && input.preedit-text == "": Text {
+            x: 14px;
+            y: 12px;
+            width: parent.width - 28px;
+            text: root.placeholder;
+            color: Theme.muted;
+            font-size: 1rem;
+            wrap: word-wrap;
+        }
+        input := TextInput {
+            property <string> before;
+            property <duration> since;
+            x: 14px;
+            y: 12px;
+            width: parent.width - 28px;
+            height: parent.height - 24px;
+            color: Theme.text;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: Theme.accent-contrast;
+            font-size: 1rem;
+            single-line: false;
+            wrap: word-wrap;
+            input-method-hints: { capitalization: CapitalizationMode.sentences, auto-correct: true, auto-complete: true };
+            changed has-focus => {
+                if (self.has-focus) {
+                    self.before = self.text;
+                    self.since = animation-tick();
+                } else {
+                    Typing.left = self.text;
+                }
+            }
+            accessible-role: text-input;
+            accessible-label: root.label != "" ? root.label : root.placeholder;
+            accessible-value: self.text;
+            accessible-action-set-value(v) => { self.text = v; root.edited(v); }
+            edited => {
+                if (animation-tick() - self.since < 3s && Typing.stray(self.before, self.text, Typing.left)) {
+                    self.text = self.before;
+                    return;
+                }
+                self.before = self.text;
+                root.edited(self.text);
+            }
+            cursor-position-changed(p) => { root.cursor(self.absolute-position.y + p.y + 1.35rem); }
+        }
+    }
+    if root.label != "": Rectangle {
+        x: 10px;
+        y: 0px;
+        width: tag.preferred-width + 8px;
+        height: 18px;
+        background: root.ground;
+        tag := Text { accessible-role: none; text: root.label; color: input.has-focus ? Theme.accent : Theme.muted; font-size: 0.75rem; font-weight: 500; }
+    }
+}
+
+// A line that leads somewhere, with a picture and a word about what is there.
+export component NavRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> hint;
+    in property <string> label: root.text;
+    in property <color> tint: Theme.accent;
+    in property <bool> with-arrow: true;
+    // a second thing to do with it, e.g. to remove it
+    in property <bool> removable;
+    in property <string> remove-label: "Remove";
+    callback clicked;
+    callback remove;
+    min-height: 60px;
+    border-radius: 8px;
+    background: ta.pressed ? Theme.pressed : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-value: root.hint;
+    accessible-action-default => { ta.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 14px;
+        VerticalLayout { alignment: center; Icon { source: root.icon; tint: root.tint; } }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.text; color: Theme.text; font-size: 1rem; font-weight: 500; overflow: elide; }
+            if root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: 0.8125rem; wrap: word-wrap; }
+        }
+        if root.removable: VerticalLayout { alignment: center; IconButton { icon: Icons.close; label: root.remove-label; tint: Theme.muted; clicked => { root.remove(); } } }
+        if root.with-arrow && !root.removable: VerticalLayout { alignment: center; Icon { width: 18px; height: 18px; source: Icons.next; tint: Theme.muted; } }
+    }
 }
 
 // Looks like a field, opens a list to choose from.

@@ -2,6 +2,7 @@
 pub mod account;
 pub mod backup;
 pub mod bulk;
+pub mod compose;
 pub mod docs_query;
 pub mod documents;
 pub mod entities;
@@ -348,6 +349,9 @@ pub fn router(st: AppState) -> Router {
         .route("/api/import/", get(import::get).delete(import::discard))
         .route("/api/import/upload/", put(import::upload))
         .route("/api/import/run/", post(import::run))
+        .route("/api/compose/memo/", post(compose::memo))
+        .route("/api/compose/letter/", post(compose::letter))
+        .route("/api/compose/lost/", post(compose::lost))
         .route("/api/auth/login/", post(account::login))
         .route("/api/auth/logout/", post(account::logout))
         .route(
@@ -2580,5 +2584,57 @@ mod tests {
             .await
             .unwrap();
         assert!(c.contains("Schichtwort3"), "{c}");
+    }
+
+    #[tokio::test]
+    async fn memos_and_letters_become_pdfs() {
+        let (app, _st, _d) = app().await;
+        let t = login(&app).await;
+        let memo = json!({"title": "Größe", "text": "- [ ] **milk**", "look": {"font": "serif"}});
+        let (s, _, _) = call(
+            &app,
+            "POST",
+            "/api/compose/memo/",
+            None,
+            Some(memo.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let (s, h, _) = call(
+            &app,
+            "POST",
+            "/api/compose/memo/",
+            Some(&t),
+            Some(memo),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (s, h["content-type"].to_str().unwrap()),
+            (StatusCode::OK, "application/pdf")
+        );
+        let letter = json!({"text": "Hello"});
+        let (s, _, j) = call(
+            &app,
+            "POST",
+            "/api/compose/letter/",
+            Some(&t),
+            Some(letter),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(j["detail"].as_str().unwrap().contains("recipient"));
+        let (_, _, j) = call(
+            &app,
+            "POST",
+            "/api/compose/lost/",
+            Some(&t),
+            Some(json!("a Ł 😀")),
+            None,
+        )
+        .await;
+        assert_eq!(j["lost"], "Ł😀");
     }
 }

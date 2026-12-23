@@ -435,7 +435,7 @@ fn allowed(m: &Method, path: &str) -> bool {
     let id = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match parts.as_slice() {
         ["documents" | "tasks" | "custom_fields" | "saved_views" | "storage_paths"] => get,
-        ["tags" | "correspondents" | "document_types"] => get || post,
+        ["tags" | "correspondents" | "document_types" | "trash"] => get || post,
         ["documents", "post_document" | "bulk_edit"] => post,
         ["documents", n] if id(n) => get || *m == Method::PATCH || *m == Method::DELETE,
         ["documents", n, "notes"] if id(n) => get || post,

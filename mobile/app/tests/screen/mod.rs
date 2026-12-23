@@ -78,6 +78,9 @@ pub struct FakePhone {
     pub scheduled: Mutex<(bool, bool)>,
     pub handed_over: Mutex<Option<(PathBuf, String, bool)>>,
     pub left: Mutex<usize>,
+    /// Whether the finger is the right one.
+    pub finger: Mutex<bool>,
+    pub told: Mutex<Vec<String>>,
 }
 struct Dir(PathBuf);
 impl Folder for Dir {
@@ -157,6 +160,31 @@ impl Phone for FakePhone {
         ctl::event(Event::Folder("Documents/Backups".into()));
         Ok(())
     }
+    fn pick_notes(&self) -> anyhow::Result<()> {
+        let path = self.dir.join("note");
+        std::fs::write(&path, "# Garden plan\n\n- [ ] tomatoes")?;
+        ctl::event(Event::Notes(vec![Incoming {
+            path,
+            name: "garden.md".into(),
+            mime: "text/plain".into(),
+        }]));
+        Ok(())
+    }
+    fn pick_save(&self, name: &str) -> anyhow::Result<()> {
+        let to = self.dir.parent().unwrap().join(name);
+        ctl::event(Event::SaveTo(to.display().to_string()));
+        Ok(())
+    }
+    fn unlock(&self) -> anyhow::Result<()> {
+        ctl::event(Event::Unlocked(*self.finger.lock().unwrap()));
+        Ok(())
+    }
+    fn open_link(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn notify(&self, title: &str, text: &str, _: i64) {
+        self.told.lock().unwrap().push(format!("{title}: {text}"));
+    }
     fn open_chosen(&self, h: &str, write: bool) -> anyhow::Result<std::fs::File> {
         Ok(if write {
             std::fs::File::create(h)?
@@ -205,6 +233,8 @@ impl Screen {
             scheduled: Default::default(),
             handed_over: Default::default(),
             left: Default::default(),
+            finger: Mutex::new(true),
+            told: Default::default(),
         });
         let engine = whitepaper_app::engine(dir, None);
         let ctl = Ctl::start(engine.clone(), phone.clone()).unwrap();

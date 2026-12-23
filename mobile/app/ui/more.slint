@@ -1,0 +1,536 @@
+// Pages beside the library: writing, what the server is doing, the trash, the emergency folder, and settings.
+import { Theme, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, TopBar, Scroll, Area, NavRow } from "widgets.slint";
+
+// A line of a list: what it is about, more about it, and whether it can be used.
+export struct Line { id: int, key: string, text: string, hint: string, on: bool, bad: bool }
+
+export global Desk {
+    callback back;
+    // go to a page by its name
+    callback open(string);
+    // change a setting
+    callback set(string, string);
+    // do something to an entry of the list shown
+    callback act(string, string);
+
+    // memo and letter
+    in-out property <string> title;
+    in-out property <string> text;
+    in-out property <string> sender;
+    in-out property <string> contact;
+    in-out property <string> recipient;
+    in-out property <string> place-date;
+    // the text was changed: keep the draft
+    callback drafted;
+    // what the letter fonts lack
+    in property <string> lost;
+    // the templates and addresses to choose from, over the page
+    in-out property <int> choosing;
+    in property <[Line]> choices;
+
+    // before something is filed
+    in property <string> file-name;
+    in property <int> file-count: 1;
+    in-out property <string> file-title;
+    in property <string> file-date;
+    in property <string> file-date-shown;
+    in property <string> file-tags;
+    in property <string> file-correspondent;
+    in property <string> file-type;
+
+    // lists filled when their page opens
+    in property <[Line]> lines;
+    in property <bool> loading;
+    in property <string> problem;
+
+    // editing an address
+    in-out property <string> address;
+    in property <bool> address-new;
+
+    // emergency folder
+    in-out property <string> note;
+    in property <string> emergency-tag;
+    in property <bool> exporting;
+
+    // own headers
+    in-out property <string> header-name;
+    in-out property <string> header-value;
+
+    // settings
+    in property <bool> locked;
+    in property <bool> lock;
+    in property <int> lock-after;
+    in property <bool> secure;
+    in property <bool> picker;
+    in property <bool> notify;
+    in property <bool> notify-new: true;
+    in property <string> deadline-field;
+    in property <int> deadline-days: 3;
+    in property <bool> details;
+    in property <string> up-tags;
+    in property <string> up-correspondent;
+    in property <string> up-type;
+    in property <string> receipt-tags;
+    in property <int> scan-look;
+    in property <int> scan-quality: 1;
+    in property <bool> save-reviews;
+    in property <int> write-font;
+    in property <int> write-size: 11;
+    in property <bool> us-letter;
+    in property <bool> sync-start: true;
+    in property <int> sync-every: 6;
+    in property <bool> compact;
+    in property <bool> show-who: true;
+    in property <bool> show-kind: true;
+    in property <bool> show-tags: true;
+    in property <bool> label-count;
+    in property <bool> home-deadlines: true;
+    in property <bool> home-views: true;
+    in property <bool> home-types: true;
+    in property <bool> home-recent: true;
+    in property <[Line]> deadlines;
+    in property <[Line]> recent;
+    in property <string> version;
+}
+
+component Foot inherits Rectangle {
+    vertical-stretch: 0;
+    background: Theme.bg;
+    HorizontalLayout { padding: Theme.pad; padding-top: 8px; spacing: 10px; @children }
+}
+
+component Problem inherits Rectangle {
+    in property <string> text;
+    background: Theme.danger-bg;
+    border-radius: Theme.radius;
+    VerticalLayout {
+        padding: 12px;
+        Text { text: root.text; color: Theme.danger; wrap: word-wrap; font-size: 0.9375rem; accessible-role: AccessibleRole.text; accessible-label: self.text; }
+    }
+}
+
+// ---- writing ----
+
+// Templates or addresses to choose from.
+component Chooser inherits Rectangle {
+    in property <bool> addresses;
+    background: Theme.overlay;
+    TouchArea { clicked => { Desk.choosing = 0; } }
+    panel := Rectangle {
+        width: min(parent.width, 560px);
+        height: min(parent.height - 48px, 86px + Desk.choices.length * 64px + 80px);
+        y: parent.height - self.height;
+        background: Theme.bg;
+        border-top-left-radius: 24px;
+        border-top-right-radius: 24px;
+        clip: true;
+        TouchArea { }
+        VerticalLayout {
+            HorizontalLayout {
+                padding: 8px;
+                padding-left: 20px;
+                height: 64px;
+                Heading { text: root.addresses ? "Address book" : "Templates"; font-size: 1.1875rem; vertical-alignment: center; horizontal-stretch: 1; }
+                IconButton { icon: Icons.close; label: "Close"; clicked => { Desk.choosing = 0; } }
+            }
+            Scroll {
+                vertical-stretch: 1;
+                spacing: 0px;
+                for c in Desk.choices: NavRow {
+                    icon: root.addresses ? Icons.person : Icons.note;
+                    text: c.text;
+                    hint: c.hint;
+                    label: "Use " + c.text;
+                    removable: !root.addresses;
+                    remove-label: "Delete template " + c.text;
+                    clicked => { Desk.act(root.addresses ? "use-address" : "use-template", c.key); }
+                    remove => { Desk.act("remove-template", c.key); }
+                }
+                if root.addresses: NavRow { icon: Icons.edit; text: "Change address book"; clicked => { Desk.choosing = 0; Desk.open("contacts"); } }
+                if !root.addresses: NavRow { icon: Icons.plus; text: "Save this text as a template"; with-arrow: false; clicked => { Desk.act("save-template", ""); } }
+            }
+        }
+    }
+}
+
+export component MemoPage inherits Rectangle {
+    // keep the line being written above the keyboard
+    function reach(y: length) {
+        if (y + 24px > scroll.absolute-position.y + scroll.height) { scroll.content-y -= y + 24px - scroll.absolute-position.y - scroll.height; }
+    }
+    VerticalLayout {
+        TopBar {
+            title: "Memo";
+            back => { Desk.back(); }
+            IconButton { icon: Icons.view; label: "Templates"; clicked => { Desk.act("templates", ""); } }
+            IconButton { icon: Icons.doc; label: "Preview"; clicked => { Desk.act("preview", ""); } }
+            IconButton { icon: Icons.trash; label: "Discard memo"; clicked => { Desk.act("discard", ""); } }
+        }
+        scroll := Scroll {
+            vertical-stretch: 1;
+            spacing: 10px;
+            Field { label: "Title"; text <=> Desk.title; edited(t) => { Desk.drafted(); } }
+            Area { label: "Text"; lines: 12; text <=> Desk.text; edited(t) => { Desk.drafted(); } cursor(y) => { root.reach(y); } }
+            if Desk.lost != "": Problem { text: "These characters cannot be printed and become “?”: " + Desk.lost; }
+            Muted { text: "# Heading   - list   - [ ] box to tick   **bold**   --- line"; }
+        }
+        Foot { Button { text: "Save as PDF"; primary: true; clicked => { Desk.act("file", ""); } } }
+    }
+    if Desk.choosing > 0: Chooser { width: 100%; height: 100%; }
+}
+
+export component LetterPage inherits Rectangle {
+    // keep the line being written above the keyboard
+    function reach(y: length) {
+        if (y + 24px > scroll.absolute-position.y + scroll.height) { scroll.content-y -= y + 24px - scroll.absolute-position.y - scroll.height; }
+    }
+    VerticalLayout {
+        TopBar {
+            title: "Letter";
+            back => { Desk.back(); }
+            IconButton { icon: Icons.view; label: "Templates"; clicked => { Desk.act("templates", ""); } }
+            IconButton { icon: Icons.doc; label: "Preview"; clicked => { Desk.act("preview", ""); } }
+            IconButton { icon: Icons.trash; label: "Discard letter"; clicked => { Desk.act("discard", ""); } }
+        }
+        scroll := Scroll {
+            vertical-stretch: 1;
+            spacing: 10px;
+            Area { label: "To"; lines: 3; placeholder: "Name, street, town"; text <=> Desk.recipient; edited(t) => { Desk.drafted(); } cursor(y) => { root.reach(y); } }
+            HorizontalLayout {
+                spacing: 8px;
+                Button { text: "Address book"; icon: Icons.person; clicked => { Desk.act("addresses", ""); } }
+                Button { text: "Remember"; enabled: Desk.recipient != ""; clicked => { Desk.act("remember-address", ""); } }
+            }
+            Area { label: "From"; lines: 3; placeholder: "Your name and address"; text <=> Desk.sender; edited(t) => { Desk.drafted(); } cursor(y) => { root.reach(y); } }
+            Area { label: "Phone, e-mail"; lines: 1; text <=> Desk.contact; edited(t) => { Desk.drafted(); } cursor(y) => { root.reach(y); } }
+            Field { label: "Place and date"; text <=> Desk.place-date; edited(t) => { Desk.drafted(); } }
+            Field { label: "Subject"; text <=> Desk.title; edited(t) => { Desk.drafted(); } }
+            Area { label: "Text"; lines: 10; text <=> Desk.text; edited(t) => { Desk.drafted(); } cursor(y) => { root.reach(y); } }
+            if Desk.lost != "": Problem { text: "These characters cannot be printed and become “?”: " + Desk.lost; }
+            Muted { text: "The address fits the window of a DIN long envelope. Your own address is kept for the next letter."; }
+        }
+        Foot { Button { text: "Save as PDF"; primary: true; clicked => { Desk.act("file", ""); } } }
+    }
+    if Desk.choosing > 0: Chooser { width: 100%; height: 100%; addresses: Desk.choosing == 2; }
+}
+
+export component FilePage inherits VerticalLayout {
+    TopBar { title: "Before it is filed"; back => { Desk.back(); } }
+    Scroll {
+        vertical-stretch: 1;
+        spacing: 14px;
+        Label { text: Desk.file-name; }
+        if Desk.file-count == 1: Field { label: "Document title"; placeholder: "From the file's name"; text <=> Desk.file-title; }
+        PickField { icon: Icons.calendar; label: "Date"; placeholder: "Date found in the text"; value: Desk.file-date-shown; clearable: Desk.file-date != ""; clicked => { Desk.act("pick-date", ""); } clear => { Desk.act("clear", "date"); } }
+        PickField { icon: Icons.person; label: "Correspondent"; value: Desk.file-correspondent; clearable: Desk.file-correspondent != "None"; clicked => { Desk.act("pick", "file-correspondent"); } clear => { Desk.act("clear", "correspondent"); } }
+        PickField { icon: Icons.doc; label: "Document type"; value: Desk.file-type; clearable: Desk.file-type != "None"; clicked => { Desk.act("pick", "file-type"); } clear => { Desk.act("clear", "type"); } }
+        PickField { icon: Icons.label; label: "Tags"; value: Desk.file-tags; clearable: Desk.file-tags != "None"; clicked => { Desk.act("pick", "file-tags"); } clear => { Desk.act("clear", "tags"); } }
+    }
+    Foot { Button { text: Desk.file-count == 1 ? "File it" : "File " + Desk.file-count + " documents"; primary: true; clicked => { Desk.act("file-now", ""); } } }
+}
+
+export component ContactsPage inherits VerticalLayout {
+    TopBar { title: "Address book"; back => { Desk.back(); } IconButton { icon: Icons.plus; label: "Add address"; clicked => { Desk.act("edit-address", ""); } } }
+    Scroll {
+        vertical-stretch: 1;
+        if Desk.lines.length == 0: Muted { text: "Nobody here yet. Addresses stay on this phone."; }
+        if Desk.lines.length > 0: Card {
+            spacing: 0px;
+            for l in Desk.lines: NavRow { icon: Icons.person; text: l.text; hint: l.hint; clicked => { Desk.act("edit-address", l.key); } }
+        }
+    }
+}
+
+export component ContactPage inherits VerticalLayout {
+    TopBar {
+        title: "Address";
+        back => { Desk.back(); }
+        if !Desk.address-new: IconButton { icon: Icons.trash; label: "Delete address"; clicked => { Desk.act("remove-address", ""); } }
+    }
+    Scroll {
+        vertical-stretch: 1;
+        Area { label: "Name and address"; lines: 5; text <=> Desk.address; }
+        Muted { text: "As it is written on an envelope, the name first."; }
+    }
+    Foot { Button { text: "Save"; primary: true; enabled: Desk.address != ""; clicked => { Desk.act("save-address", ""); } } }
+}
+
+// ---- on the server ----
+
+component ListPage inherits VerticalLayout {
+    in property <string> title;
+    in property <string> empty;
+    in property <string> about;
+    TopBar { title: root.title; back => { Desk.back(); } IconButton { icon: Icons.sync; label: "Read again"; enabled: !Desk.loading; clicked => { Desk.act("reload", ""); } } }
+    Scroll {
+        vertical-stretch: 1;
+        if root.about != "": Muted { text: root.about; }
+        if Desk.problem != "": Problem { text: Desk.problem; }
+        if Desk.loading && Desk.lines.length == 0: Muted { text: "Loading…"; horizontal-alignment: center; }
+        if !Desk.loading && Desk.problem == "" && Desk.lines.length == 0: Muted { text: root.empty; horizontal-alignment: center; }
+        @children
+    }
+}
+
+export component TasksPage inherits ListPage {
+    title: "Tasks";
+    about: "What your server has been doing with new documents.";
+    empty: "The server has nothing to report.";
+    for l in Desk.lines: Card {
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout { alignment: center; Icon { source: l.bad ? Icons.close : l.on ? Icons.check : Icons.clock; tint: l.bad ? Theme.danger : l.on ? Theme.ok : Theme.muted; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text { text: l.text; color: Theme.text; font-size: 1rem; font-weight: 500; overflow: elide; accessible-role: text; accessible-label: l.text; }
+                Text { text: l.hint; color: l.bad ? Theme.danger : Theme.muted; font-size: 0.8125rem; wrap: word-wrap; accessible-role: text; accessible-label: l.hint; }
+            }
+        }
+        if l.id > 0: Button { text: "Open"; clicked => { Desk.act("open-doc", l.id); } }
+    }
+}
+
+export component TrashPage inherits ListPage {
+    title: "Trash";
+    about: "Deleted documents stay on the server for a while and can be brought back.";
+    empty: "The trash is empty.";
+    for l in Desk.lines: Card {
+        spacing: 8px;
+        Label { text: l.text; font-weight: 500; accessible-role: text; accessible-label: l.text; }
+        Muted { text: l.hint; }
+        HorizontalLayout {
+            spacing: 8px;
+            Button { text: "Bring back"; enabled: !Desk.loading; clicked => { Desk.act("restore", l.id); } }
+            Button { text: "Delete for good"; danger: true; enabled: !Desk.loading; clicked => { Desk.act("delete", l.id); } }
+        }
+    }
+    if Desk.lines.length > 1: Button { text: "Empty the trash"; danger: true; icon: Icons.trash; enabled: !Desk.loading; clicked => { Desk.act("empty", ""); } }
+}
+
+export component LogPage inherits ListPage {
+    title: "Sync log";
+    empty: "Nothing yet.";
+    for l in Desk.lines: VerticalLayout {
+        spacing: 2px;
+        Muted { text: l.hint; }
+        Text { text: l.text; color: l.bad ? Theme.danger : Theme.text; font-size: 0.9375rem; wrap: word-wrap; accessible-role: text; accessible-label: l.text; }
+    }
+}
+
+// ---- emergency folder ----
+
+export component EmergencyPage inherits VerticalLayout {
+    TopBar { title: "Emergency folder"; back => { Desk.back(); } }
+    scroll := Scroll {
+        vertical-stretch: 1;
+        spacing: 14px;
+        Muted { text: "The documents your relatives need if something happens to you, as one ZIP file for a USB stick. The first page lists them and says what you write here."; font-size: 0.9375rem; }
+        PickField { icon: Icons.label; label: "Tag of these documents"; value: Desk.emergency-tag; filled: Desk.emergency-tag != ""; clearable: Desk.emergency-tag != ""; clicked => { Desk.act("pick", "emergency"); } clear => { Desk.set("emergency_tag", ""); Desk.act("reload", ""); } }
+        Area {
+            label: "For your relatives";
+            lines: 5;
+            placeholder: "Whom to call, where the keys are, which insurance to tell";
+            text <=> Desk.note;
+            edited(t) => { Desk.set("emergency_note", t); }
+            cursor(y) => { if (y + 24px > scroll.absolute-position.y + scroll.height) { scroll.content-y -= y + 24px - scroll.absolute-position.y - scroll.height; } }
+        }
+        if Desk.lines.length > 0: Card {
+            spacing: 0px;
+            Heading { text: Desk.lines.length == 1 ? "1 document" : Desk.lines.length + " documents"; }
+            for l in Desk.lines: NavRow { icon: l.bad ? Icons.cloud : Icons.doc; tint: l.bad ? Theme.warn : Theme.accent; text: l.text; hint: l.hint; clicked => { Desk.act("open-doc", l.id); } }
+        }
+        if Desk.emergency-tag != "" && Desk.lines.length == 0: Muted { text: "No document has this tag yet."; }
+        Muted { text: "The file is not encrypted, so that anybody can open it. Keep it where only the right people find it."; }
+    }
+    Foot {
+        Button { text: "Print list"; enabled: Desk.lines.length > 0; clicked => { Desk.act("emergency-list", ""); } }
+        Button { text: Desk.exporting ? "Saving…" : "Save ZIP"; primary: true; enabled: Desk.lines.length > 0 && !Desk.exporting; clicked => { Desk.act("emergency-zip", ""); } }
+    }
+}
+
+// ---- settings ----
+
+export component InstancesPage inherits VerticalLayout {
+    TopBar { title: "Servers"; back => { Desk.back(); } }
+    Scroll {
+        vertical-stretch: 1;
+        Muted { text: "Each server has its own documents, uploads and settings on this phone. One is open at a time; the app restarts to open another."; font-size: 0.9375rem; }
+        Card {
+            spacing: 0px;
+            for l in Desk.lines: NavRow {
+                icon: l.on ? Icons.check : Icons.cloud;
+                text: l.text;
+                hint: l.hint;
+                label: l.on ? "Open now: " + l.text : "Open " + l.text;
+                with-arrow: !l.on;
+                removable: !l.on && l.id > 0;
+                remove-label: "Remove " + l.text;
+                clicked => { if (!l.on) { Desk.act("open-place", l.key); } }
+                remove => { Desk.act("remove-place", l.key); }
+            }
+            NavRow { icon: Icons.plus; text: "Add a server"; with-arrow: false; clicked => { Desk.act("add-place", ""); } }
+        }
+    }
+}
+
+export component HeadersPage inherits VerticalLayout {
+    TopBar { title: "Own HTTP headers"; back => { Desk.back(); } }
+    Scroll {
+        vertical-stretch: 1;
+        spacing: 14px;
+        Muted { text: "Sent with every request to your server, for a gate in front of it such as Cloudflare Access or an authenticating proxy."; font-size: 0.9375rem; }
+        if Desk.lines.length > 0: Card {
+            spacing: 0px;
+            for l in Desk.lines: NavRow { icon: Icons.label; text: l.text; hint: l.hint; removable: true; remove-label: "Remove " + l.text; remove => { Desk.act("remove-header", l.key); } }
+        }
+        Field { label: "Name"; verbatim: true; placeholder: "CF-Access-Client-Id"; text <=> Desk.header-name; }
+        Field { label: "Value"; verbatim: true; text <=> Desk.header-value; }
+        if Desk.problem != "": Problem { text: Desk.problem; }
+        Button { text: "Add header"; primary: true; enabled: Desk.header-name != "" && Desk.header-value != ""; clicked => { Desk.act("add-header", ""); } }
+    }
+}
+
+export component LookPage inherits VerticalLayout {
+    // the theme is chosen on the page before
+    TopBar { title: "Lists and start page"; back => { Desk.back(); } }
+    Scroll {
+        vertical-stretch: 1;
+        Card {
+            spacing: 4px;
+            Heading { text: "Documents in lists"; }
+            Toggle { text: "Compact"; hint: "Without previews, more on one screen"; checked: Desk.compact; toggled(v) => { Desk.set("row-compact", v ? "1" : "0"); } }
+            Toggle { text: "Show correspondent"; checked: Desk.show-who; toggled(v) => { Desk.set("row-who", v ? "1" : "0"); } }
+            Toggle { text: "Show document type"; checked: Desk.show-kind; toggled(v) => { Desk.set("row-kind", v ? "1" : "0"); } }
+            Toggle { text: "Show tags"; checked: Desk.show-tags; toggled(v) => { Desk.set("row-tags", v ? "1" : "0"); } }
+        }
+        Card {
+            Heading { text: "Sort labels by"; }
+            Segments { options: ["Name", "Most used"]; current: Desk.label-count ? 1 : 0; selected(i) => { Desk.set("label_sort", i == 1 ? "count" : "name"); } }
+        }
+        Card {
+            spacing: 4px;
+            Heading { text: "On the start page"; }
+            Toggle { text: "Deadlines"; checked: Desk.home-deadlines; toggled(v) => { Desk.set("home-deadlines", v ? "1" : "0"); } }
+            Toggle { text: "Saved views"; checked: Desk.home-views; toggled(v) => { Desk.set("home-views", v ? "1" : "0"); } }
+            Toggle { text: "Document types"; checked: Desk.home-types; toggled(v) => { Desk.set("home-types", v ? "1" : "0"); } }
+            Toggle { text: "Recently added"; checked: Desk.home-recent; toggled(v) => { Desk.set("home-recent", v ? "1" : "0"); } }
+        }
+    }
+}
+
+export component FilingPage inherits VerticalLayout {
+    TopBar { title: "Scanning and uploads"; back => { Desk.back(); } }
+    Scroll {
+        vertical-stretch: 1;
+        Card {
+            spacing: 14px;
+            Heading { text: "New documents get"; }
+            PickField { icon: Icons.label; label: "Tags"; value: Desk.up-tags; clearable: Desk.up-tags != "None"; clicked => { Desk.act("pick", "up-tags"); } clear => { Desk.act("clear-default", "tags"); } }
+            PickField { icon: Icons.person; label: "Correspondent"; value: Desk.up-correspondent; clearable: Desk.up-correspondent != "None"; clicked => { Desk.act("pick", "up-correspondent"); } clear => { Desk.act("clear-default", "correspondent"); } }
+            PickField { icon: Icons.doc; label: "Document type"; value: Desk.up-type; clearable: Desk.up-type != "None"; clicked => { Desk.act("pick", "up-type"); } clear => { Desk.act("clear-default", "type"); } }
+            Toggle { text: "Ask before uploading"; hint: "Set title, date and labels of files first. Otherwise they are uploaded right away."; checked: Desk.details; toggled(v) => { Desk.set("upload_details", v ? "1" : "0"); } }
+        }
+        Card {
+            spacing: 14px;
+            Heading { text: "Receipts by QR code"; }
+            PickField { icon: Icons.label; label: "Tags of receipts"; value: Desk.receipt-tags; clearable: Desk.receipt-tags != "None"; clicked => { Desk.act("pick", "receipt-tags"); } clear => { Desk.act("clear-default", "receipt"); } }
+        }
+        Card {
+            Heading { text: "Scanned pages"; }
+            Segments { options: ["Colour", "Grey", "B/W", "Photo"]; current: Desk.scan-look; selected(i) => { Desk.set("scan_look", ["color", "gray", "bw", "photo"][i]); } }
+            Segments { options: ["Small", "Normal", "Fine"]; current: Desk.scan-quality; selected(i) => { Desk.set("scan_quality", ["small", "normal", "fine"][i]); } }
+            Muted { text: "Small files upload faster; fine ones keep the smallest print."; }
+        }
+        Card {
+            Toggle { text: "Saving takes it out of the inbox"; hint: "A document you edited and saved counts as checked."; checked: Desk.save-reviews; toggled(v) => { Desk.set("save_reviews", v ? "1" : "0"); } }
+        }
+    }
+}
+
+export component WritingPage inherits VerticalLayout {
+    TopBar { title: "Memos and letters"; back => { Desk.back(); } }
+    Scroll {
+        vertical-stretch: 1;
+        Card {
+            Heading { text: "Font"; }
+            Segments { options: ["Sans", "Serif", "Mono"]; current: Desk.write-font; selected(i) => { Desk.set("write-font", i); } }
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout { alignment: center; horizontal-stretch: 1; Label { text: "Size " + Desk.write-size + " pt"; } }
+                Button { horizontal-stretch: 0; text: "−"; enabled: Desk.write-size > 8; clicked => { Desk.set("write-size", Desk.write-size - 1); } }
+                Button { horizontal-stretch: 0; text: "+"; enabled: Desk.write-size < 16; clicked => { Desk.set("write-size", Desk.write-size + 1); } }
+            }
+            Segments { options: ["A4", "US Letter"]; current: Desk.us-letter ? 1 : 0; selected(i) => { Desk.set("write-paper", i); } }
+        }
+        Card {
+            spacing: 0px;
+            NavRow { icon: Icons.person; text: "Address book"; hint: "Recipients of letters, only on this phone"; clicked => { Desk.open("contacts"); } }
+            NavRow { icon: Icons.upload; text: "Import notes"; hint: "Markdown, text files or a Google Keep export (Takeout, JSON)"; clicked => { Desk.act("import-notes", ""); } }
+        }
+        Muted { text: "Templates are changed where you write: use one, edit it, and save it as a template under the same name."; }
+    }
+}
+
+export component LockPage inherits VerticalLayout {
+    TopBar { title: "Security"; back => { Desk.back(); } }
+    Scroll {
+        vertical-stretch: 1;
+        Card {
+            spacing: 8px;
+            Toggle { text: "Lock the app"; hint: "Opens with your fingerprint, face or the phone's PIN."; checked: Desk.lock; toggled(v) => { Desk.act("lock", v ? "1" : "0"); } }
+            if Desk.lock: Muted { text: "Lock again after"; }
+            if Desk.lock: Segments { options: ["At once", "1 min", "5 min", "15 min"]; current: Desk.lock-after; selected(i) => { Desk.set("lock_after", ["0", "1", "5", "15"][i]); } }
+        }
+        Card {
+            spacing: 4px;
+            Toggle { text: "No screenshots"; hint: "Also hides the app's content among the recent apps."; checked: Desk.secure; toggled(v) => { Desk.set("secure", v ? "1" : "0"); } }
+            Toggle { text: "Show in the file picker"; hint: "Other apps can choose documents that are on this phone, e.g. for an e-mail. This works while the app is locked, too."; checked: Desk.picker; toggled(v) => { Desk.set("picker", v ? "1" : "0"); } }
+        }
+    }
+}
+
+export component NotifyPage inherits VerticalLayout {
+    TopBar { title: "Notifications"; back => { Desk.back(); } }
+    Scroll {
+        vertical-stretch: 1;
+        Card {
+            spacing: 4px;
+            Toggle { text: "Notifications"; hint: "The phone looks at your server itself every few hours; no other service is involved."; checked: Desk.notify; toggled(v) => { Desk.set("notify", v ? "1" : "0"); } }
+            if Desk.notify: Toggle { text: "New documents"; checked: Desk.notify-new; toggled(v) => { Desk.set("notify_new", v ? "1" : "0"); } }
+        }
+        Card {
+            Heading { text: "Deadlines"; }
+            Muted { text: Desk.lines.length == 0 ? "Create a custom field of the type date in the web interface, e.g. “Due”, and choose it here." : "The custom field that says until when something has to be done."; }
+            for l in Desk.lines: Choice { text: l.text; checked: l.on; clicked => { Desk.set("deadline_field", l.key); } }
+            if Desk.deadline-field != "": HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout { alignment: center; horizontal-stretch: 1; Label { text: Desk.deadline-days == 1 ? "Remind 1 day before" : "Remind " + Desk.deadline-days + " days before"; } }
+                Button { horizontal-stretch: 0; text: "−"; enabled: Desk.deadline-days > 0; clicked => { Desk.set("deadline_days", Desk.deadline-days - 1); } }
+                Button { horizontal-stretch: 0; text: "+"; enabled: Desk.deadline-days < 60; clicked => { Desk.set("deadline_days", Desk.deadline-days + 1); } }
+            }
+        }
+    }
+}
+
+export component NewsPage inherits VerticalLayout {
+    TopBar { title: "What's new"; back => { Desk.back(); } }
+    Scroll {
+        vertical-stretch: 1;
+        for l in Desk.lines: Card { spacing: 6px; Heading { text: l.text; } Muted { text: l.hint; font-size: 0.9375rem; } }
+    }
+}
+
+export component LockScreen inherits Rectangle {
+    background: Theme.bg;
+    TouchArea { }
+    VerticalLayout {
+        alignment: center;
+        padding: 32px;
+        spacing: 16px;
+        HorizontalLayout { alignment: center; Icon { width: 56px; height: 56px; source: Icons.lock; tint: Theme.accent; } }
+        Heading { text: "Locked"; font-size: 1.25rem; horizontal-alignment: center; }
+        Button { text: "Unlock"; primary: true; clicked => { Desk.act("unlock", ""); } }
+    }
+}

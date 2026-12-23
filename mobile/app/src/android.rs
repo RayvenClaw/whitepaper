@@ -152,6 +152,43 @@ impl Phone for Android {
             log::error!("scheduling: {e:#}");
         }
     }
+    fn refresh_every(&self, hours: u32) {
+        let _ = call("refresh-every", [&hours.to_string(), "", ""]);
+    }
+    fn pick_notes(&self) -> Result<()> {
+        call("notes", [""; 3]).map(|_| ())
+    }
+    fn pick_save(&self, name: &str) -> Result<()> {
+        call("save-to", [name, "", ""]).map(|_| ())
+    }
+    fn unlock(&self) -> Result<()> {
+        call("unlock", [""; 3]).map(|_| ())
+    }
+    fn secure(&self, on: bool) {
+        let _ = call("secure", [if on { "1" } else { "" }, "", ""]);
+    }
+    fn picker(&self, on: bool) {
+        let _ = call("picker", [if on { "1" } else { "" }, "", ""]);
+    }
+    fn allow_notify(&self) {
+        let _ = call("allow-notify", [""; 3]);
+    }
+    fn notify(&self, title: &str, text: &str, doc: i64) {
+        if let Err(e) = call("notify", [title, text, &doc.to_string()]) {
+            log::error!("notifying: {e:#}");
+        }
+    }
+    fn widget(&self, data: &str) {
+        if let Err(e) = call("widget", [data, "", ""]) {
+            log::error!("widget: {e:#}");
+        }
+    }
+    fn open_link(&self, url: &str) -> Result<()> {
+        call("link", [url, "", ""]).map(|_| ())
+    }
+    fn restart(&self) {
+        let _ = call("restart", [""; 3]);
+    }
     fn leave(&self) {
         let _ = call("leave", [""; 3]);
     }
@@ -214,6 +251,10 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_event<'a>(
             "backup-to" => Event::BackupTo(data),
             "restore-from" => Event::RestoreFrom(data),
             "folder" => Event::Folder(data),
+            "notes" => Event::Notes(incoming(&data)),
+            "save-to" => Event::SaveTo(data),
+            "paused" => Event::Paused,
+            "unlocked" => Event::Unlocked(data == "1"),
             "network" => Event::Network,
             "resumed" => Event::Resumed,
             "back" => Event::Back,
@@ -247,6 +288,23 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_stop<'a>(
     if let Some(b) = BRIDGE.get() {
         b.engine.stop();
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_library<'a>(
+    mut env: EnvUnowned<'a>,
+    _: JClass<'a>,
+    words: JString<'a>,
+) -> JString<'a> {
+    env.with_env(|env| -> jni::errors::Result<JString<'a>> {
+        let words = words.try_to_string(env)?;
+        let list = BRIDGE
+            .get()
+            .and_then(|b| b.engine.store().and_then(|s| s.shelf(&words)).ok())
+            .unwrap_or_else(|| "[]".into());
+        JString::from_str(env, list)
+    })
+    .resolve::<LogErrorAndDefault>()
 }
 
 #[unsafe(no_mangle)]

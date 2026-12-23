@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="bar">#0f1414</color>
+    <color name="widget">#1a2120</color>
+    <color name="widget_text">#dee4e2</color>
     <!-- what is seen until the first frame is drawn -->
     <style name="App" parent="@android:style/Theme.DeviceDefault.NoActionBar">
         <item name="android:windowBackground">@color/bar</item>

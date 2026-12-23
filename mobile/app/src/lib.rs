@@ -15,11 +15,13 @@ use whitepaper_mobile_core::{Engine, door::PhoneKey};
 /// The one engine of this process, telling the screen, if there is one, how a sync goes.
 /// Call it once: it also clears away what an interruption left behind.
 pub fn engine(dir: &Path, key: Option<Arc<dyn PhoneKey>>) -> Arc<Engine> {
+    let dir = &whitepaper_mobile_core::places::active(dir);
     if let Ok(s) = whitepaper_mobile_core::Store::open(dir) {
         let _ = s.sweep();
     }
+    let base = whitepaper_mobile_core::places::base(dir);
     // copies of shared files that never made it into the queue; young ones may be on their way
-    for f in std::fs::read_dir(dir.join("incoming"))
+    for f in std::fs::read_dir(base.join("incoming"))
         .into_iter()
         .flatten()
         .flatten()

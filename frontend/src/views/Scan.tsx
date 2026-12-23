@@ -1,6 +1,8 @@
 // Several photographed pages become one PDF, which is uploaded like any other file.
 import type { TargetedEvent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { AboutFields } from "../about";
+import { prefs } from "../prefs";
 import { navigate, setGuard } from "../router";
 import {
   type Corner,
@@ -31,6 +33,7 @@ const defaultTitle = () => {
 export default function Scan() {
   const [pages, setPages] = useState<PageItem[]>([]);
   const [title, setTitle] = useState(defaultTitle);
+  const [about, setAbout] = useState(prefs().upload);
   const [reading, setReading] = useState(0);
   const [saving, setSaving] = useState(false);
   const [cropping, setCropping] = useState<PageItem>();
@@ -94,7 +97,7 @@ export default function Scan() {
     try {
       const pdf = await photosToPdf(pages);
       // the pages stay here if the server did not get them
-      if (!(await upload([new File([pdf], scanFileName(title), { type: "application/pdf" })]))) {
+      if (!(await upload([new File([pdf], scanFileName(title), { type: "application/pdf" })], about, title.trim()))) {
         toast("The scan was not uploaded. Your pages are still here; try again.", true);
         return;
       }
@@ -180,6 +183,7 @@ export default function Scan() {
               onInput={(e) => setTitle(e.currentTarget.value)}
             />
           </label>
+          <AboutFields about={about} onChange={setAbout} />
           <button class="primary" disabled={busy}>
             {saving ? "Saving…" : `Save ${pages.length === 1 ? "1 page" : `${pages.length} pages`} as PDF`}
           </button>

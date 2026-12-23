@@ -20,6 +20,8 @@ docker compose logs whitepaper | grep password   # the password made up on the f
 * **Accounts**: HttpOnly cookie sessions with CSRF protection, TOTP two-factor authentication with recovery codes, session management, login throttling, light/dark/system theme.
 * **Backup**: consistent database snapshot + media, to local `tar.zst` archives (optionally passphrase-encrypted, verified after writing, retention) and/or to a **Proxmox Backup Server** (certificate fingerprint pinned manually, optional Proxmox client-side encryption with key management). Scheduler, run history and admin page included; restore is an offline `whitepaper restore`.
 * **Web UI**: filters (dates, several tags, "without", custom field conditions) that save as views, a review mode for the inbox with suggestions, bulk editing, PDF tools (turn, delete pages, split, merge, read again), scanning with the phone camera (several photos, turned and cropped, become one PDF), custom fields, share links with an end date, per-document permissions, users and groups, system status; works on phones.
+* **Writing**: memos and letters (for window envelopes, with address book and templates) become PDF documents; notes from Markdown, text files or Google Keep can be imported.
+* **Deadlines and emergency folder**: the dashboard lists what is due next, by a date field you choose; documents your relatives need are handed out as a ZIP with a page that lists them.
 * **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this.
 * **Matching**: `any/all/literal/regex/fuzzy` plus a pure-Rust `auto` classifier (TF-IDF + naive Bayes).
 * **Migration**: import a whole paperless-ngx archive in the web UI or on the command line ([how](#moving-from-paperless-ngx)): files, text, IDs,
@@ -42,6 +44,10 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
   also when the app is closed or the phone was restarted. A file is never uploaded twice.
 * **Scanning**: photograph the pages; the sheet is found and straightened, shadows are removed, and all pages become one PDF; title,
   date, correspondent, type and tags can be set right there. All on the phone; the server recognises the text after the upload.
+* **Writing**: memos and letters, also without a connection; receipts from the QR code on the till (fetched from the shop, or read from an Austrian register code).
+* **Your phone**: app lock with finger, face or PIN, no screenshots, documents in the system's file picker, a widget, notifications about new documents and
+  deadlines (the phone asks your server itself every few hours; no push service), several servers, own HTTP headers.
+* **Your server**: its tasks and its trash, in the app.
 * **Backup**: one file with everything on the phone, optionally encrypted, by hand or daily/weekly into a folder. Restore it in the
   app, without any server, or on a new server with `whitepaper import`.
 * **Safety**: if the server suddenly lacks most documents (e.g. it was set up anew), the phone keeps its copy and asks.

@@ -1,6 +1,7 @@
 // Uploads live outside the upload page, so they go on (and stay listed) while the user looks at something else.
 import { signal } from "@preact/signals";
 import { ApiError, api, apiFetch, type Page, type Task } from "./api";
+import { type About, prefs } from "./prefs";
 import { errMsg } from "./ui";
 
 export interface Item {
@@ -42,7 +43,7 @@ function poll() {
 }
 
 /** Resolves once the files are sent: true if the server took all of them. */
-export async function upload(files: File[]): Promise<boolean> {
+export async function upload(files: File[], about: About = prefs().upload, title = ""): Promise<boolean> {
   const added = files.map((f) => ({ f, id: ++nextId }));
   uploads.value = [...uploads.value, ...added.map(({ f, id }): Item => ({ id, name: f.name, status: "uploading" }))];
   const sent = await Promise.all(
@@ -50,6 +51,11 @@ export async function upload(files: File[]): Promise<boolean> {
       const fd = new FormData();
       fd.append("document", f);
       fd.append("from_webui", "true");
+      if (title && files.length === 1) fd.append("title", title);
+      for (const t of about.tags) fd.append("tags", String(t));
+      if (about.correspondent) fd.append("correspondent", String(about.correspondent));
+      if (about.document_type) fd.append("document_type", String(about.document_type));
+      if (about.created) fd.append("created", about.created);
       try {
         const res = await apiFetch("/api/documents/post_document/", { method: "POST", body: fd });
         if (!res.ok) throw new ApiError(res.status, await res.json().catch(() => null));

@@ -6,7 +6,7 @@
 #   VERSION=v1.2.3 sh build-apk.sh OUT-unsigned.apk
 #
 # ABI=x86_64 builds for the emulator instead of phones (arm64-v8a).
-# No Gradle: cargo builds the library, javac and d8 the four Java classes, aapt2 the resources.
+# No Gradle: cargo builds the library, javac and d8 the few Java classes, aapt2 the resources.
 set -eu
 out=${1:?usage: build-apk.sh OUT.apk}
 : "${VERSION:?}"
@@ -40,13 +40,13 @@ cargo build --release --locked -p whitepaper-mobile --lib --target "$triple"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/classes" "$work/apk/lib/$abi"
-javac -nowarn -Xlint:-options -source 11 -target 11 -encoding UTF-8 -classpath "$jar" \
-	-d "$work/classes" app/android/java/at/linuxio/whitepaper/*.java
-"$tools/d8" --release --min-api $api --lib "$jar" --output "$work/apk" $(find "$work/classes" -name '*.class')
 "$tools/aapt2" compile --dir app/android/res -o "$work/res.zip"
-"$tools/aapt2" link -I "$jar" --manifest app/android/AndroidManifest.xml \
+"$tools/aapt2" link -I "$jar" --manifest app/android/AndroidManifest.xml --java "$work/gen" \
 	--min-sdk-version $api --target-sdk-version $target --version-code "$code" --version-name "$name" \
 	-o "$work/base.apk" "$work/res.zip"
+javac -nowarn -Xlint:-options -source 11 -target 11 -encoding UTF-8 -classpath "$jar" \
+	-d "$work/classes" app/android/java/at/linuxio/whitepaper/*.java $(find "$work/gen" -name '*.java')
+"$tools/d8" --release --min-api $api --lib "$jar" --output "$work/apk" $(find "$work/classes" -name '*.class')
 cp "$CARGO_TARGET_DIR/$triple/release/libwhitepaper_app.so" "$PDFIUM_DIR/$abi/libpdfium.so" "$work/apk/lib/$abi/"
 chmod 644 "$work/apk/lib/$abi/"*
 # fixed times, so that the same source gives the same file; libraries stay uncompressed and are loaded from the APK

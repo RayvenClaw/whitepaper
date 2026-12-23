@@ -33,6 +33,14 @@ pub fn local_time(ts: &str) -> String {
     }
 }
 
+/// `28 November 2026`, for letters.
+pub fn long_date(day: &str) -> String {
+    match day.parse::<jiff::civil::Date>() {
+        Ok(d) => d.strftime("%-d %B %Y").to_string(),
+        Err(_) => day.to_string(),
+    }
+}
+
 /// `28 Nov 2026`; what is not a date is returned as it is.
 pub fn nice_date(day: &str) -> String {
     match day.get(..10).unwrap_or(day).parse::<jiff::civil::Date>() {
@@ -113,6 +121,14 @@ pub fn span(name: &str, today: &str) -> Option<(String, String)> {
         _ => return None,
     };
     Some((a.to_string(), b.to_string()))
+}
+
+/// `2026-12-31` moved by days; what is not a date stays as it is.
+pub fn add_days(day: &str, by: i32) -> String {
+    day.parse::<jiff::civil::Date>()
+        .ok()
+        .and_then(|d| d.checked_add(jiff::Span::new().days(by)).ok())
+        .map_or_else(|| day.to_string(), |d| d.to_string())
 }
 
 pub fn today() -> String {

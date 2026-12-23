@@ -1,5 +1,8 @@
 import { useEffect, useState } from "preact/hooks";
+import { AboutFields } from "../about";
 import { api, saveBlob } from "../api";
+import { type Column, prefs, type Section, setPrefs } from "../prefs";
+import { customFields } from "../session";
 import { setTheme, type Theme, theme } from "../theme";
 import { attempt, copyText, errMsg, fmtDateTime, toast } from "../ui";
 
@@ -23,9 +26,10 @@ interface Phones {
   key: string | null;
   phones: { id: string; name: string; key: string; created: string; last_used: string }[];
 }
-type Tab = "profile" | "security" | "appearance" | "api";
+type Tab = "profile" | "documents" | "security" | "appearance" | "api";
 const TABS: [Tab, string][] = [
   ["profile", "Profile"],
+  ["documents", "Documents"],
   ["security", "Security"],
   ["appearance", "Appearance"],
   ["api", "API access"],
@@ -44,6 +48,7 @@ export default function Settings() {
         ))}
       </div>
       {tab === "profile" && <ProfileTab />}
+      {tab === "documents" && <DocumentsTab />}
       {tab === "security" && <SecurityTab />}
       {tab === "appearance" && <AppearanceTab />}
       {tab === "api" && <ApiTab />}
@@ -416,6 +421,106 @@ function AppearanceTab() {
         ))}
       </div>
       <p class="muted">“System” follows your device. The choice is remembered for your account.</p>
+    </div>
+  );
+}
+
+const COLUMNS: [Column, string][] = [
+  ["preview", "Preview"],
+  ["correspondent", "Correspondent"],
+  ["type", "Type"],
+  ["tags", "Tags"],
+];
+const SECTIONS: [Section, string][] = [
+  ["deadlines", "Deadlines"],
+  ["inbox", "Inbox"],
+  ["views", "Saved views"],
+  ["types", "Document types and files"],
+  ["recent", "Recently added"],
+];
+const ORDERS: [string, string][] = [
+  ["", "Date, newest first"],
+  ["created", "Date, oldest first"],
+  ["-added", "Added, newest first"],
+  ["title", "Title, A to Z"],
+  ["correspondent__name", "Correspondent, A to Z"],
+];
+
+function DocumentsTab() {
+  const p = prefs();
+  const set = (patch: Parameters<typeof setPrefs>[0]) => attempt(() => setPrefs(patch));
+  /** Boxes for what is shown; what is kept is what is hidden, so that new things show up. */
+  const boxes = <T extends string>(all: [T, string][], hidden: T[], on: (h: T[]) => void) => (
+    <div class="boxes">
+      {all.map(([k, l]) => (
+        <label key={k} class="inline">
+          <input
+            type="checkbox"
+            checked={!hidden.includes(k)}
+            onChange={(e) => on(e.currentTarget.checked ? hidden.filter((x) => x !== k) : [...hidden, k])}
+          />
+          {l}
+        </label>
+      ))}
+    </div>
+  );
+  const dates = customFields.value.filter((f) => f.data_type === "date");
+  return (
+    <div class="narrow">
+      <h2>New documents get</h2>
+      <AboutFields about={p.upload} withDate={false} onChange={(upload) => set({ upload })} />
+      <p class="muted">For uploads, scans, memos and letters from this web interface. You can change it each time.</p>
+
+      <h2>Checking the inbox</h2>
+      <label class="inline">
+        <input
+          type="checkbox"
+          checked={p.saveReviews}
+          onChange={(e) => set({ saveReviews: e.currentTarget.checked })}
+        />
+        Saving a document takes it out of the inbox
+      </label>
+
+      <h2>Deadlines</h2>
+      <label>
+        Custom field that says until when something has to be done
+        <select
+          value={p.deadlineField ?? ""}
+          onChange={(e) => set({ deadlineField: Number(e.currentTarget.value) || null })}
+        >
+          <option value="">None</option>
+          {dates.map((f) => (
+            <option key={f.id} value={f.id}>
+              {f.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {!dates.length && <p class="muted">Create a custom field of the type date under Manage first, e.g. “Due”.</p>}
+
+      <h2>Lists</h2>
+      <p class="muted">Columns of the document list</p>
+      {boxes(COLUMNS, p.hiddenColumns, (hiddenColumns) => set({ hiddenColumns }))}
+      <label>
+        Order of the document list
+        <select value={p.ordering} onChange={(e) => set({ ordering: e.currentTarget.value })}>
+          {ORDERS.map(([k, l]) => (
+            <option key={k} value={k}>
+              {l}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label>
+        Order of tags, correspondents and types
+        <select value={p.byUse ? "use" : "name"} onChange={(e) => set({ byUse: e.currentTarget.value === "use" })}>
+          <option value="name">By name</option>
+          <option value="use">Most used first</option>
+        </select>
+      </label>
+
+      <h2>Dashboard</h2>
+      {boxes(SECTIONS, p.hiddenSections, (hiddenSections) => set({ hiddenSections }))}
     </div>
   );
 }

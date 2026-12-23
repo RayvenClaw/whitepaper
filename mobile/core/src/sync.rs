@@ -148,7 +148,9 @@ impl Engine {
         trust: Option<&str>,
     ) -> Net<()> {
         let base = normalize(address).map_err(|e| NetError::Refused(0, e))?;
-        let mut c = Client::new(&base, None, trust.map(str::to_string), &self.dir)?;
+        let headers = self.store()?.json::<Vec<(String, String)>>("headers");
+        let mut c = Client::new(&base, None, trust.map(str::to_string), &self.dir)?
+            .with_headers(&headers)?;
         c.locate()?;
         // a phone that cannot make a key can still be used where it needs none
         let mine = self
@@ -203,7 +205,10 @@ impl Engine {
     /// Forget the account and everything of it on the phone.
     pub fn sign_out(&self) -> anyhow::Result<()> {
         self.replace_library(|| self.store()?.erase())?;
-        if let Some(k) = &self.key {
+        // it is the phone's one key: another server on this phone may still know it
+        if let Some(k) = &self.key
+            && !crate::places::any_paired(&crate::places::base(&self.dir))
+        {
             k.forget();
         }
         Ok(())
@@ -239,7 +244,18 @@ impl Engine {
             })?;
             return Client::paired(&door, token, key).map(Some);
         }
-        Client::new(&base, Some(token), s.get("pin"), &self.dir).map(Some)
+        Client::new(&base, Some(token), s.get("pin"), &self.dir)?
+            .with_headers(&s.json::<Vec<(String, String)>>("headers"))
+            .map(Some)
+    }
+
+    /// Ask the server something that is not kept on the phone.
+    pub fn ask<T>(&self, f: impl FnOnce(&Client) -> Net<T>) -> Net<T> {
+        let s = self.store()?;
+        match self.client(&s)? {
+            Some(c) => f(&c),
+            None => Err(NetError::SignIn("Sign in to your server first.".into())),
+        }
     }
 
     /// Run `f` while no sync is running.
@@ -297,6 +313,11 @@ impl Engine {
 
     fn remember(&self, o: &Outcome) -> anyhow::Result<()> {
         let s = self.store()?;
+        s.log(&match o {
+            Outcome::Done => "In sync".to_string(),
+            Outcome::NoServer => "Not signed in".into(),
+            Outcome::Failed(e) => e.to_string(),
+        });
         match o {
             Outcome::Done => {
                 s.set("synced", &util::now())?;

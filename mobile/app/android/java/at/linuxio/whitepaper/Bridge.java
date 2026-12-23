@@ -1,5 +1,11 @@
 package at.linuxio.whitepaper;
 
+import android.Manifest;
+import android.app.KeyguardManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.job.JobInfo;
 import android.app.job.JobScheduler;
 import android.content.ClipData;
@@ -7,6 +13,8 @@ import android.content.ComponentName;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.net.ConnectivityManager;
@@ -38,7 +46,8 @@ final class Bridge {
         System.loadLibrary("whitepaper_app");
     }
 
-    static final int PHOTO = 1, FILES = 2, PICTURES = 3, BACKUP_TO = 4, RESTORE_FROM = 5, FOLDER = 6;
+    static final int PHOTO = 1, FILES = 2, PICTURES = 3, BACKUP_TO = 4, RESTORE_FROM = 5, FOLDER = 6, NOTES = 7, SAVE_TO = 8,
+            UNLOCK = 9, ALLOW = 10;
     /** Sending what waits; keeping the library fresh; scheduled backups. */
     static final int JOB_SEND = 1, JOB_REFRESH = 2, JOB_BACKUP = 3;
 
@@ -63,6 +72,9 @@ final class Bridge {
     static native boolean run();
 
     static native void stop();
+
+    /** For the file picker: documents on this phone as JSON; those matching the words if there are any. */
+    static native String library(String words);
 
     /** An answer starting with "!" is an error message. */
     static String call(String op, String a, String b, String c) {
@@ -120,6 +132,71 @@ final class Bridge {
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 return ask(Intent.createChooser(i, null), 0, "No app on this phone can open this file.");
             }
+            case "notes":
+                return ask(open("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), NOTES, null);
+            case "save-to":
+                return ask(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("application/zip")
+                        .putExtra(Intent.EXTRA_TITLE, a), SAVE_TO, null);
+            case "link":
+                return ask(new Intent(Intent.ACTION_VIEW, Uri.parse(a)).addCategory(Intent.CATEGORY_BROWSABLE), 0,
+                        "No app on this phone can open this address.");
+            case "unlock": {
+                if (!app.getSystemService(KeyguardManager.class).isDeviceSecure()) {
+                    return "!This phone has no PIN, pattern or password itself. Set one in the phone's settings first.";
+                }
+                MainActivity m = activity.get();
+                if (m == null) throw new IllegalStateException("The app is not open.");
+                m.runOnUiThread(m::unlock);
+                return "";
+            }
+            case "secure": {
+                prefs().edit().putBoolean("secure", a.equals("1")).apply();
+                MainActivity m = activity.get();
+                if (m != null) m.runOnUiThread(m::secure);
+                return "";
+            }
+            case "picker":
+                app.getPackageManager().setComponentEnabledSetting(new ComponentName(app, Library.class),
+                        a.equals("1") ? PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                                : PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                        PackageManager.DONT_KILL_APP);
+                return "";
+            case "allow-notify": {
+                MainActivity m = activity.get();
+                if (Build.VERSION.SDK_INT >= 33 && m != null
+                        && app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    m.runOnUiThread(() -> m.requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, ALLOW));
+                }
+                return "";
+            }
+            case "notify":
+                tell(a, b, c);
+                return "";
+            case "widget":
+                prefs().edit().putString("widget", a).apply();
+                Widget.update(app);
+                return "";
+            case "refresh-every": {
+                int hours = Integer.parseInt(a);
+                if (prefs().getInt("refresh", 6) != hours) {
+                    prefs().edit().putInt("refresh", hours).apply();
+                    app.getSystemService(JobScheduler.class).cancel(JOB_REFRESH);
+                    schedule(app.getSystemService(JobScheduler.class));
+                }
+                return "";
+            }
+            case "restart": {
+                MainActivity m = activity.get();
+                if (m == null) throw new IllegalStateException("The app is not open.");
+                m.runOnUiThread(() -> {
+                    m.startActivity(Intent.makeRestartActivityTask(new ComponentName(app, MainActivity.class)));
+                    // the library of the other server needs a new process
+                    Runtime.getRuntime().exit(0);
+                });
+                return "";
+            }
             case "schedule":
                 schedule(a.equals("1"), b.equals("1"));
                 return "";
@@ -167,6 +244,32 @@ final class Bridge {
             default:
                 throw new IllegalArgumentException(op);
         }
+    }
+
+    static SharedPreferences prefs() {
+        return app.getSharedPreferences("bridge", 0);
+    }
+
+    /** Opens the app like the menu of its icon does, with what to do there. */
+    static PendingIntent open(Context c, String what) {
+        Intent i = new Intent(MainActivity.SHORTCUT + what, null, c, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        return PendingIntent.getActivity(c, 0, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+
+    private static void tell(String title, String text, String doc) {
+        NotificationManager m = app.getSystemService(NotificationManager.class);
+        m.createNotificationChannel(new NotificationChannel(
+                "documents", app.getString(R.string.channel), NotificationManager.IMPORTANCE_DEFAULT));
+        Notification.Builder n = new Notification.Builder(app, "documents")
+                .setSmallIcon(R.drawable.notification)
+                .setContentTitle(title)
+                .setAutoCancel(true)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setContentIntent(open(app, "doc-" + doc));
+        if (!text.isEmpty()) n.setContentText(text);
+        // does nothing without the permission
+        m.notify(title.startsWith("Due") ? "due" : "new", Integer.parseInt(doc), n.build());
     }
 
     private static Intent open(String type) {
@@ -294,16 +397,21 @@ final class Bridge {
                     .setBackoffCriteria(30_000, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
                     .build());
         }
-        if (s.getPendingJob(JOB_REFRESH) == null) {
-            s.schedule(job(JOB_REFRESH)
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    .setPeriodic(6 * HOUR)
-                    .build());
-        }
+        schedule(s);
         if (!backups) {
             s.cancel(JOB_BACKUP);
         } else if (s.getPendingJob(JOB_BACKUP) == null) {
             s.schedule(job(JOB_BACKUP).setRequiresBatteryNotLow(true).setPeriodic(6 * HOUR).build());
+        }
+    }
+
+    private static void schedule(JobScheduler s) {
+        int hours = prefs().getInt("refresh", 6);
+        if (hours > 0 && s.getPendingJob(JOB_REFRESH) == null) {
+            s.schedule(job(JOB_REFRESH)
+                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setPeriodic(hours * HOUR)
+                    .build());
         }
     }
 

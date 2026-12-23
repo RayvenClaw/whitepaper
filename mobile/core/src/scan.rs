@@ -463,7 +463,7 @@ pub fn render(page: &Page, side: u32) -> Result<DynamicImage> {
 // ---- the scan being made; kept on disk so that Android may end the app at any time ----
 
 impl Store {
-    fn scan_dir(&self) -> PathBuf {
+    pub(crate) fn scan_dir(&self) -> PathBuf {
         self.dir.join("scan")
     }
 
@@ -495,7 +495,7 @@ impl Store {
 
     /// Add a photo as the last page, or as the picture of the page `replace`.
     pub fn add_scan_photo(&mut self, photo: &Path, replace: Option<i64>) -> Result<i64> {
-        let img = fit(load(photo)?, MAX_SIDE);
+        let img = fit(load(photo)?, self.scan_quality().0.max(MAX_SIDE));
         let corners = detect(&img).unwrap_or(WHOLE);
         let name = format!("{}.jpg", util::unique());
         let data = jpeg(&DynamicImage::ImageRgb8(img), 90)?;
@@ -534,6 +534,30 @@ impl Store {
         Ok(self.scan_dir().join(name))
     }
 
+    /// How large pages are saved, and how well.
+    fn scan_quality(&self) -> (u32, u8) {
+        match self.get("scan_quality").as_deref() {
+            Some("small") => (1800, 70),
+            Some("fine") => (4500, 92),
+            _ => (MAX_SIDE, 85),
+        }
+    }
+
+    /// Read the QR code the camera was opened for. `None` if there is no photo.
+    pub fn finish_receipt(&self) -> Result<Option<String>> {
+        let Some(name) = self.get("capture") else {
+            return Ok(None);
+        };
+        let path = self.scan_dir().join(name);
+        let res = if path.metadata().is_ok_and(|m| m.len() > 0) {
+            crate::desk::read_code(&path).map(Some)
+        } else {
+            Ok(None)
+        };
+        self.drop_capture()?;
+        res
+    }
+
     /// Take over what the camera wrote. `None` if there is nothing, e.g. because the user went back.
     pub fn finish_capture(&mut self) -> Result<Option<i64>> {
         let Some(name) = self.get("capture") else {
@@ -555,7 +579,7 @@ impl Store {
             let _ = std::fs::remove_file(self.scan_dir().join(name));
             self.unset("capture")?;
         }
-        Ok(())
+        self.unset("capture_receipt")
     }
 
     pub fn set_scan_page(&self, p: &Page) -> Result<()> {
@@ -613,9 +637,11 @@ impl Store {
             .join(format!("capture-{}.pdf", util::unique()));
         let made = (|| -> Result<i64> {
             // page by page to disk: a phone cannot hold many pictures at once
+            let (side, quality) = self.scan_quality();
             let mut pdf = PdfWriter::new(std::fs::File::create(&tmp)?)?;
+            pdf.quality = quality;
             for p in &pages {
-                pdf.page(&render(p, MAX_SIDE)?)?;
+                pdf.page(&render(p, side)?)?;
             }
             pdf.finish()?;
             let title = title.trim();
@@ -646,6 +672,8 @@ pub struct PdfWriter<W: Write> {
     at: u64,
     offsets: Vec<u64>,
     pages: usize,
+    /// Of the JPEGs, up to 100.
+    pub quality: u8,
 }
 
 impl<W: Write> PdfWriter<W> {
@@ -656,6 +684,7 @@ impl<W: Write> PdfWriter<W> {
             // 1 catalog and 2 page tree are written last, when the number of pages is known
             offsets: vec![0, 0],
             pages: 0,
+            quality: 85,
         };
         w.put(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")?;
         Ok(w)
@@ -684,7 +713,7 @@ impl<W: Write> PdfWriter<W> {
         } else {
             "DeviceGray"
         };
-        let data = jpeg(img, 85)?;
+        let data = jpeg(img, self.quality)?;
         let (bw, bh) = if w > h {
             (841.89, 595.28)
         } else {

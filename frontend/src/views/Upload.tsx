@@ -1,19 +1,47 @@
 import { useRef, useState } from "preact/hooks";
+import { AboutFields } from "../about";
 import { fileChanged } from "../api";
 import { CropProposals } from "../crops";
+import { type About, prefs } from "../prefs";
 import { me } from "../session";
 import { Link } from "../ui";
 import { upload, uploads } from "../uploads";
 
+/** So that nobody has to open it to see that something is set. */
+const summary = (a: About) => {
+  const n = a.tags.length + (a.correspondent ? 1 : 0) + (a.document_type ? 1 : 0) + (a.created ? 1 : 0);
+  return n ? ` (${n} set)` : "";
+};
+
 export default function Upload() {
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
+  const [about, setAbout] = useState(prefs().upload);
+  const [title, setTitle] = useState("");
   const pick = (list: FileList | null) => {
-    if (list?.length) void upload([...list]);
+    if (!list?.length) return;
+    void upload([...list], about, title.trim());
+    setTitle("");
   };
   return (
     <>
       <h1>Upload</h1>
+      <details class="details">
+        <summary>Labels for these files{summary(about)}</summary>
+        <label>
+          Title
+          <input
+            value={title}
+            maxLength={128}
+            placeholder="For a single file; otherwise the file's name"
+            onInput={(e) => setTitle(e.currentTarget.value)}
+          />
+        </label>
+        <AboutFields about={about} onChange={setAbout} />
+        <p class="muted">
+          Choose them before the files. What every document gets is set under <Link href="/settings">Settings</Link>.
+        </p>
+      </details>
       <div
         class={`drop${over ? " over" : ""}`}
         onDragOver={(e) => {
@@ -45,7 +73,8 @@ export default function Upload() {
         />
       </div>
       <p>
-        Paper in front of you? <Link href="/upload/scan">Photograph its pages</Link> and save them as one PDF.
+        Paper in front of you? <Link href="/upload/scan">Photograph its pages</Link> and save them as one PDF. Or{" "}
+        <Link href="/write">write a memo or a letter</Link>.
       </p>
       {me.value?.user.is_superuser && (
         <p>

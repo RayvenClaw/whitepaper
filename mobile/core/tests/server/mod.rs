@@ -32,6 +32,9 @@ pub struct State {
     /// Leave this document out of the listing, as paging over a changing list can.
     pub skip_in_list: Option<i64>,
     pub refuse_patch: bool,
+    /// Custom fields.
+    pub fields: Vec<Value>,
+    pub trash: Vec<Value>,
     pub views: Vec<Value>,
     /// Tags made by a client.
     pub tags: Vec<Value>,
@@ -196,7 +199,21 @@ impl Server {
             ("GET", ["api", "document_types"]) => {
                 answer(c, 200, &page(vec![json!({"id": 1, "name": "Invoice"})]))
             }
-            ("GET", ["api", "storage_paths" | "custom_fields"]) => answer(c, 200, &page(vec![])),
+            ("GET", ["api", "storage_paths"]) => answer(c, 200, &page(vec![])),
+            ("GET", ["api", "custom_fields"]) => {
+                let f = st.fields.clone();
+                answer(c, 200, &page(f))
+            }
+            ("GET", ["api", "trash"]) => {
+                let t = st.trash.clone();
+                answer(c, 200, &page(t))
+            }
+            ("POST", ["api", "trash"]) => {
+                let b: Value = serde_json::from_slice(&body).unwrap();
+                let ids = b["documents"].as_array().unwrap().clone();
+                st.trash.retain(|d| !ids.contains(&d["id"]));
+                answer(c, 200, &json!({"result": "OK", "doc_ids": ids}))
+            }
             ("GET", ["api", "saved_views"]) => {
                 let v = st.views.clone();
                 answer(c, 200, &page(v))

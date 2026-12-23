@@ -1,8 +1,10 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Doc, type Page, qs, type SavedView } from "../api";
+import { isoDay } from "../notes";
+import { prefs, type Section } from "../prefs";
 import { navigate } from "../router";
 import { toApi, viewFilters, viewHref, viewOrder } from "../rules";
-import { can, dashboardViews, me, queue, savedViews, tags } from "../session";
+import { can, dashboardViews, docTypes, me, queue, savedViews, tags } from "../session";
 import { fmtDate, Link, Thumb } from "../ui";
 
 interface Stats {
@@ -36,6 +38,7 @@ export default function Dashboard() {
         .catch(() => {});
     }
   }, []);
+  const shows = (s: Section) => !prefs().hiddenSections.includes(s);
   const openInbox = () => {
     queue.value = { ids: inboxIds, href: "/documents?inbox=true&ordering=-added" };
   };
@@ -72,7 +75,10 @@ export default function Dashboard() {
           </div>
         </div>
       )}
-      {tags.value.some((t) => t.is_inbox_tag) && (
+      {shows("deadlines") && prefs().deadlineField && can("view_document") && (
+        <Deadlines field={prefs().deadlineField as number} />
+      )}
+      {shows("inbox") && tags.value.some((t) => t.is_inbox_tag) && (
         <section>
           <div class="row heading">
             <h2>Inbox</h2>
@@ -97,36 +103,127 @@ export default function Dashboard() {
         </section>
       )}
       {savedViews.value
-        .filter((v) => dashboardViews().includes(v.id))
+        .filter((v) => shows("views") && dashboardViews().includes(v.id))
         .map((v) => (
           <ViewSection key={v.id} v={v} />
         ))}
-      <section>
-        <h2>Recently added</h2>
-        <ul class="cards">
-          {recent.length ? (
-            recent.map((d) => <Card key={d.id} d={d} onFollow={() => (queue.value = null)} />)
-          ) : (
-            <li class="muted">
-              No documents yet.
-              {can("add_document") && (
-                <>
-                  {" "}
-                  <Link href="/upload">Upload one</Link>
-                  {me.value?.user.is_superuser && (
-                    <>
-                      {" "}
-                      or <Link href="/upload/import">import a paperless-ngx archive</Link>
-                    </>
-                  )}
-                  .
-                </>
-              )}
-            </li>
-          )}
-        </ul>
-      </section>
+      {shows("types") && stats && <Kinds files={stats.document_file_type_counts} />}
+      {shows("recent") && (
+        <section>
+          <h2>Recently added</h2>
+          <ul class="cards">
+            {recent.length ? (
+              recent.map((d) => <Card key={d.id} d={d} onFollow={() => (queue.value = null)} />)
+            ) : (
+              <li class="muted">
+                No documents yet.
+                {can("add_document") && (
+                  <>
+                    {" "}
+                    <Link href="/upload">Upload one</Link>
+                    {me.value?.user.is_superuser && (
+                      <>
+                        {" "}
+                        or <Link href="/upload/import">import a paperless-ngx archive</Link>
+                      </>
+                    )}
+                    .
+                  </>
+                )}
+              </li>
+            )}
+          </ul>
+        </section>
+      )}
     </>
+  );
+}
+
+/** What has to be done next, by the custom field chosen in the settings. */
+function Deadlines({ field }: { field: number }) {
+  const [list, setList] = useState<{ d: Doc; day: string }[]>();
+  const today = isoDay();
+  useEffect(() => {
+    // those just missed are the most urgent
+    const from = isoDay(new Date(Date.now() - 14 * 86_400_000));
+    const query = {
+      custom_field_query: JSON.stringify([field, "gte", from]),
+      page_size: 500,
+      fields: "id,title,custom_fields",
+    };
+    api<Page<Doc>>(`/api/documents/?${qs(query)}`)
+      .then((r) => {
+        const all = r.results.map((d) => ({
+          d,
+          day: String(d.custom_fields.find((f) => f.field === field)?.value ?? ""),
+        }));
+        setList(all.sort((a, b) => a.day.localeCompare(b.day)).slice(0, 8));
+      })
+      .catch(() => {});
+  }, [field]);
+  if (!list?.length) return null;
+  return (
+    <section>
+      <h2>Deadlines</h2>
+      <ul class="lines">
+        {list.map(({ d, day }) => (
+          <li key={d.id}>
+            <span class={day <= today ? "due now" : "due"}>
+              {day === today ? "Today" : day < today ? `Was due ${fmtDate(day)}` : fmtDate(day)}
+            </span>
+            <Link href={`/documents/${d.id}`} onFollow={() => (queue.value = null)}>
+              {d.title}
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+const fileKind = (mime: string) =>
+  mime === "text/plain"
+    ? "Text"
+    : (mime.split("/").pop() ?? mime)
+        .replace(/^(x-|vnd\.)/, "")
+        .slice(0, 20)
+        .toUpperCase();
+
+function Kinds({ files }: { files: Stats["document_file_type_counts"] }) {
+  const types = docTypes.value
+    .filter((t) => t.document_count > 0)
+    .sort((a, b) => b.document_count - a.document_count)
+    .slice(0, 8);
+  if (!types.length && !files.length) return null;
+  return (
+    <section class="kinds">
+      {types.length > 0 && (
+        <div>
+          <h2>Document types</h2>
+          <ul class="counts">
+            {types.map((t) => (
+              <li key={t.id}>
+                <Link href={`/documents?type=${t.id}`}>{t.name}</Link>
+                <b>{t.document_count}</b>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {files.length > 0 && (
+        <div>
+          <h2>Files</h2>
+          <ul class="counts">
+            {files.map((f) => (
+              <li key={f.mime_type}>
+                <span>{fileKind(f.mime_type)}</span>
+                <b>{f.mime_type_count}</b>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
   );
 }
 

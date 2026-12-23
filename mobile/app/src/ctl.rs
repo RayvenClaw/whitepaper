@@ -34,6 +34,8 @@ use whitepaper_mobile_core::{
     tls, util,
 };
 
+mod desk;
+
 thread_local! {
     static CTL: RefCell<Option<Rc<Ctl>>> = const { RefCell::new(None) };
     /// What to do with the answers of other threads; these closures never leave this thread.
@@ -55,6 +57,7 @@ pub fn on_screen(f: impl FnOnce(&Rc<Ctl>) + Send + 'static) {
 static EARLY: Mutex<Option<Vec<Event>>> = Mutex::new(Some(Vec::new()));
 
 pub fn event(e: Event) {
+    desk::note(&e);
     match e {
         // never kept for later, or the app would leave as soon as it is there
         Event::Back => return on_screen(|c| c.back()),
@@ -153,6 +156,14 @@ enum PickFor {
     ScanCorrespondent,
     ScanType,
     FilterStorage,
+    FileTags,
+    FileCorrespondent,
+    FileType,
+    UpTags,
+    UpCorrespondent,
+    UpType,
+    ReceiptTags,
+    Emergency,
 }
 struct Pick {
     what: PickFor,
@@ -175,6 +186,8 @@ enum Shown {
     Nothing,
     Doc(i64),
     Upload(i64),
+    /// What is being written; true: a letter.
+    Preview(bool),
 }
 
 pub struct Ctl {
@@ -216,6 +229,7 @@ pub struct Ctl {
     soon: Timer,
     /// Failed syncs in a row, and when to try again on our own.
     pause: Cell<(u32, i64)>,
+    desk: desk::State,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -323,7 +337,12 @@ fn default_scan_title() -> String {
 }
 
 /// Put files from outside into the queue; returns how many and what went wrong.
-fn enqueue(s: &mut Store, files: Vec<Incoming>) -> (usize, Option<String>) {
+fn enqueue(
+    s: &mut Store,
+    files: Vec<Incoming>,
+    title: Option<&str>,
+    about: &About,
+) -> (usize, Option<String>) {
     let (mut n, mut problem) = (0, None);
     for f in files {
         let res = (|| -> Result<()> {
@@ -332,7 +351,7 @@ fn enqueue(s: &mut Store, files: Vec<Incoming>) -> (usize, Option<String>) {
             let mime = render::sniff(&head[..k], &f.name)
                 .map(str::to_string)
                 .unwrap_or(f.mime.clone());
-            s.enqueue(&mut File::open(&f.path)?, &f.name, &mime, None, &[])?;
+            s.enqueue_about(&mut File::open(&f.path)?, &f.name, &mime, title, about)?;
             Ok(())
         })();
         let _ = std::fs::remove_file(&f.path);
@@ -381,9 +400,11 @@ impl Ctl {
             soon: Default::default(),
             pause: Default::default(),
             open: Default::default(),
+            desk: Default::default(),
         });
         CTL.set(Some(c.clone()));
         c.connect_callbacks();
+        c.connect_desk();
         c.app
             .global::<Typing>()
             .on_stray(|a, b, l| stray(&a, &b, &l));
@@ -425,12 +446,20 @@ impl Ctl {
             && let Some(f) = s.get("filter").and_then(|f| serde_json::from_str(&f).ok())
         {
             c.filter.replace(f);
+        } else {
+            // the order is a matter of taste, not a filter
+            let (order, reverse) = s.json("order");
+            let f = &mut *c.filter.borrow_mut();
+            (f.order, f.reverse) = (order, reverse);
         }
+        ui.set_filter_reverse(c.filter.borrow().reverse);
+        c.settle(&s);
         let known = s.get("token").is_some() || s.counts()?.docs > 0 || s.get("root").is_some();
         let tab = *TAB.lock().unwrap_or_else(|e| e.into_inner());
         c.tab.set(tab);
         ui.set_page(if known { tab } else { Page::Connect });
         ui.set_has_library(known);
+        ui.set_more_servers(c.several_servers());
         // the database in the first frame, not a moment later
         c.refresh_now()?;
         ui.set_trouble("".into());
@@ -580,6 +609,8 @@ impl Ctl {
                 f.order = [Order::Created, Order::Added, Order::Title][i.clamp(0, 2) as usize]
             })
         });
+        on!(on_set_reverse, |c, v| c.change_filter(|f| f.reverse = v));
+        on!(on_scan_receipt, |c| c.photograph_receipt());
         on!(on_clear_filter, |c, what| {
             c.change_filter(|f| match what.as_str() {
                 "tags" => f.tags.clear(),
@@ -590,6 +621,7 @@ impl Ctl {
                     *f = Filter {
                         text: f.text.clone(),
                         order: f.order,
+                        reverse: f.reverse,
                         ..Default::default()
                     }
                 }
@@ -749,6 +781,7 @@ impl Ctl {
     }
 
     fn ask_phone(&self, f: impl FnOnce(&dyn Phone) -> Result<()>) {
+        self.errand();
         if let Err(e) = f(&*self.phone) {
             self.toast(&util::say(&e));
         }
@@ -786,9 +819,27 @@ impl Ctl {
         ui.set_dialog_cancel("Cancel".into());
         ui.set_dialog_danger(danger);
         ui.set_dialog_input(input);
+        ui.set_dialog_field("".into());
         ui.set_dialog_value("".into());
         *self.dialog.borrow_mut() = Some(Box::new(answer));
         ui.set_dialog_open(true);
+    }
+
+    /// Ask for a word or two.
+    fn dialog_text(
+        &self,
+        title: &str,
+        text: &str,
+        field: &str,
+        confirm: &str,
+        done: impl FnOnce(&Rc<Ctl>, String) + 'static,
+    ) {
+        self.dialog(title, text, confirm, false, false, move |c, a| {
+            if let Some(a) = a {
+                done(c, a)
+            }
+        });
+        self.ui().set_dialog_field(field.into());
     }
 
     fn answer(self: &Rc<Self>, yes: bool) {
@@ -809,13 +860,18 @@ impl Ctl {
         self.ui().set_sheet(Sheet::None);
         // it was about the page before
         self.ui().set_toast("".into());
+        self.keep_draft();
         self.ui().set_page(p);
+        self.opened(p);
         self.refresh();
     }
 
     pub fn back(self: &Rc<Self>) {
         let ui = self.ui();
         if !self.open.get() {
+            return self.phone.leave();
+        }
+        if self.locked() {
             return self.phone.leave();
         }
         if ui.get_dialog_open() {
@@ -830,6 +886,10 @@ impl Ctl {
         if ui.get_sheet() != Sheet::None {
             return ui.set_sheet(Sheet::None);
         }
+        let chooser = self.app.global::<crate::Desk>();
+        if chooser.get_choosing() > 0 {
+            return chooser.set_choosing(0);
+        }
         match ui.get_page() {
             Page::Home => self.phone.leave(),
             Page::Documents if !ui.get_query().is_empty() => {
@@ -840,6 +900,9 @@ impl Ctl {
             Page::Connect if !ui.get_has_library() => self.phone.leave(),
             Page::Document => {
                 self.pages.close();
+                if let Shown::Preview(letter) = self.shown.replace(Shown::Nothing) {
+                    return self.go(if letter { Page::Letter } else { Page::Memo });
+                }
                 self.shown.set(Shown::Nothing);
                 self.go(if ui.get_doc_is_upload() {
                     Page::Uploads
@@ -857,21 +920,31 @@ impl Ctl {
                 }
             }
             Page::Corners => ui.set_page(Page::Scan),
-            Page::Backup | Page::About => self.go(Page::Settings),
-            _ => self.go(self.tab.get()),
+            Page::File => self.leave_file(),
+            Page::Contact => self.go(Page::Contacts),
+            Page::Contacts => self.leave_contacts(),
+            // opened from there, before there is anything else
+            _ if !ui.get_has_library() => ui.set_page(Page::Connect),
+            p => self.go(desk::parent(p).unwrap_or(self.tab.get())),
         }
     }
 
     pub fn event(self: &Rc<Self>, e: Event) {
         match e {
+            Event::Shortcut(_) if self.locked() => self.wait_for_unlock(e),
+            Event::Paused => self.went_away(),
+            Event::Unlocked(yes) => self.unlocked(yes),
+            Event::Notes(l) => self.import_notes(l),
+            Event::SaveTo(h) => self.save_to(h),
             Event::Back => self.back(),
             Event::Problem(m) => self.toast(&m),
             Event::Network => {
                 self.pause.set((0, 0));
-                self.sync_soon();
+                self.sync_if_wanted();
             }
             Event::Resumed => {
-                self.sync_soon();
+                self.came_back();
+                self.sync_if_wanted();
                 self.refresh();
             }
             Event::Shortcut(name) => {
@@ -892,6 +965,12 @@ impl Ctl {
                     }
                     "files" => self.ask_phone(|p| p.pick_files(false)),
                     "search" => ui.invoke_search(),
+                    "memo" => self.go(Page::Memo),
+                    "receipt" => self.photograph_receipt(),
+                    "inbox" => self.go(Page::Inbox),
+                    n if n.starts_with("doc-") => {
+                        self.open_doc(n[4..].parse().unwrap_or(0));
+                    }
                     _ => {}
                 }
             }
@@ -921,27 +1000,7 @@ impl Ctl {
                     },
                 );
             }
-            Event::Files(l) => {
-                let total = l.len();
-                self.with_store(
-                    move |s| Ok(enqueue(s, l)),
-                    move |c, r| {
-                        let Some((n, problem)) = c.report(r) else {
-                            return;
-                        };
-                        match problem {
-                            Some(p) => c.toast(&format!("{n} of {total} files added. {p}")),
-                            None if c.phone.network().is_none() => {
-                                c.toast("Waiting for a connection. The upload starts by itself.")
-                            }
-                            None => {}
-                        }
-                        c.ui().set_page(Page::Uploads);
-                        c.reschedule();
-                        c.sync(false);
-                    },
-                );
-            }
+            Event::Files(l) => self.file_files(l),
             Event::BackupTo(h) => self.backup_to(h),
             Event::RestoreFrom(h) => self.restore_from(h, None),
             Event::Folder(name) => {
@@ -1042,6 +1101,7 @@ impl Ctl {
             .map(|(c, _)| c.clone());
         ui.set_front_views(model(front.take(6).collect()));
         ui.set_views(model(chips));
+        self.show_desk(&v.deadlines, &v.recent);
         ui.set_library_empty(v.counts.docs == 0);
         self.show_filter();
 
@@ -1203,6 +1263,9 @@ impl Ctl {
 
     /// For the next start, if the user wants that. The search words are not kept.
     fn keep_filter(&self) {
+        self.ui().set_filter_reverse(self.filter.borrow().reverse);
+        let order = (self.filter.borrow().order, self.filter.borrow().reverse);
+        let _ = (self.engine.store()).and_then(|s| s.set_json("order", &order));
         if !self.ui().get_filter_remember() {
             return;
         }
@@ -1221,6 +1284,7 @@ impl Ctl {
         self.change_filter(|f| {
             *f = Filter {
                 order: f.order,
+                reverse: f.reverse,
                 ..Default::default()
             };
             set(f);
@@ -1300,6 +1364,7 @@ impl Ctl {
             "from" => ui.get_filter_from(),
             "to" => ui.get_filter_to(),
             "edit" => ui.get_edit_date(),
+            "file" => self.app.global::<crate::Desk>().get_file_date(),
             _ => ui.get_scan_date(),
         }
         .to_string()
@@ -1344,6 +1409,10 @@ impl Ctl {
             "from" => self.change_filter(|f| f.from = day),
             "to" => self.change_filter(|f| f.to = day),
             "edit" => ui.set_edit_date(day.into()),
+            "file" => {
+                self.desk.about.borrow_mut().created = Some(day).filter(|d| !d.is_empty());
+                self.show_file_about();
+            }
             _ => ui.set_scan_date(day.into()),
         }
         self.show_dates();
@@ -1353,12 +1422,11 @@ impl Ctl {
         let ui = self.ui();
         let kind =
             ["tags", "correspondents", "document_types"][ui.get_labels_tab().clamp(0, 2) as usize];
-        ui.set_labels(model(
-            self.kind(kind)
-                .iter()
-                .map(|e| pick_item(e, false))
-                .collect(),
-        ));
+        let mut l = self.kind(kind);
+        if self.app.global::<crate::Desk>().get_label_count() {
+            l.sort_by_key(|e| std::cmp::Reverse(e.count));
+        }
+        ui.set_labels(model(l.iter().map(|e| pick_item(e, false)).collect()));
     }
 
     fn show_scan_about(&self) {
@@ -1371,6 +1439,7 @@ impl Ctl {
     fn open_pick(self: &Rc<Self>, what: &str) {
         let one = |o: Option<i64>| o.into_iter().collect::<Vec<_>>();
         let (what, title, kind, chosen) = {
+            let (n, up) = (self.desk.about.borrow(), self.default_about());
             let (f, e, a) = (
                 self.filter.borrow(),
                 self.edit.borrow(),
@@ -1409,6 +1478,38 @@ impl Ctl {
                     "storage_paths",
                     one(f.storage_path),
                 ),
+                "file-tags" => (PickFor::FileTags, "Tags", "tags", n.tags.clone()),
+                "up-tags" => (PickFor::UpTags, "Tags", "tags", up.tags),
+                "receipt-tags" => (PickFor::ReceiptTags, "Tags", "tags", self.receipt_tags()),
+                "emergency" => (PickFor::Emergency, "Tag", "tags", vec![]),
+                "file-correspondent" | "up-correspondent" => {
+                    let file = what == "file-correspondent";
+                    let id = if file {
+                        n.correspondent
+                    } else {
+                        up.correspondent
+                    };
+                    let w = if file {
+                        PickFor::FileCorrespondent
+                    } else {
+                        PickFor::UpCorrespondent
+                    };
+                    (w, "Correspondent", "correspondents", one(id))
+                }
+                "file-type" | "up-type" => {
+                    let file = what == "file-type";
+                    let id = if file {
+                        n.document_type
+                    } else {
+                        up.document_type
+                    };
+                    let w = if file {
+                        PickFor::FileType
+                    } else {
+                        PickFor::UpType
+                    };
+                    (w, "Document type", "document_types", one(id))
+                }
                 "scan-correspondent" => (
                     PickFor::ScanCorrespondent,
                     "Correspondent",
@@ -1426,14 +1527,15 @@ impl Ctl {
         };
         let ui = self.ui();
         ui.set_pick_title(title.into());
-        ui.set_pick_many(kind == "tags");
+        let many = kind == "tags" && what != PickFor::Emergency;
+        ui.set_pick_many(many);
         ui.set_pick_query("".into());
         self.with_store(
             move |s| s.entities(kind),
             move |c, r| {
                 let Some(mut all) = c.report(r) else { return };
                 // choosing nothing is a choice where a document or filter has at most one
-                if kind != "tags" {
+                if !many {
                     all.insert(
                         0,
                         Entity {
@@ -1567,7 +1669,16 @@ impl Ctl {
             PickFor::ScanCorrespondent => self.scan_about.borrow_mut().correspondent = one,
             PickFor::ScanType => self.scan_about.borrow_mut().document_type = one,
             PickFor::FilterStorage => self.change_filter(|f| f.storage_path = one),
+            PickFor::FileTags => self.desk.about.borrow_mut().tags = p.chosen,
+            PickFor::FileCorrespondent => self.desk.about.borrow_mut().correspondent = one,
+            PickFor::FileType => self.desk.about.borrow_mut().document_type = one,
+            PickFor::UpTags => self.change_defaults(|a, _| a.tags = p.chosen),
+            PickFor::UpCorrespondent => self.change_defaults(|a, _| a.correspondent = one),
+            PickFor::UpType => self.change_defaults(|a, _| a.document_type = one),
+            PickFor::ReceiptTags => self.change_defaults(|_, r| *r = p.chosen),
+            PickFor::Emergency => self.set_emergency_tag(one),
         }
+        self.show_file_about();
         self.show_edit();
         self.show_scan_about();
     }
@@ -1765,6 +1876,11 @@ impl Ctl {
                         let u = s.upload(id)?.context("This upload is gone.")?;
                         (u.path, u.name, u.mime)
                     }
+                    Shown::Preview(letter) => (
+                        s.dir.join("preview.pdf"),
+                        if letter { "Letter.pdf" } else { "Memo.pdf" }.into(),
+                        "application/pdf".into(),
+                    ),
                     Shown::Nothing => return Err(anyhow!("Nothing is open.")),
                 };
                 // a copy under its own name: the other app gets this file and no way to any other
@@ -1822,7 +1938,7 @@ impl Ctl {
         };
         self.ask(
             "Move to trash?",
-            "The document can be brought back from the trash in the web interface.",
+            "The document can be brought back from the trash, in the settings.",
             "Move to trash",
             true,
             move |c| {
@@ -1935,6 +2051,12 @@ impl Ctl {
             f.insert("document_type".into(), n.document_type.into());
         }
         ui.set_page(Page::Document);
+        let marks: Vec<i64> = self
+            .kind("tags")
+            .iter()
+            .filter(|e| e.inbox)
+            .map(|e| e.id)
+            .collect();
         self.with_store(
             move |s| {
                 if !f.is_empty() {
@@ -1946,6 +2068,9 @@ impl Ctl {
                     .into_iter()
                     .filter(|t| !o.tags.contains(t) || n.tags.contains(t))
                     .collect();
+                if s.flag("save_reviews", false) {
+                    tags.retain(|t| !marks.contains(t));
+                }
                 tags.extend(n.tags.iter().filter(|t| !o.tags.contains(t)));
                 s.edit_tags(n.doc, &tags)
             },
@@ -1956,6 +2081,7 @@ impl Ctl {
     // ---- scanning ----
 
     fn photograph(self: &Rc<Self>, replace: Option<i64>) {
+        self.errand();
         let r = self
             .engine
             .store()
@@ -1972,6 +2098,9 @@ impl Ctl {
         let pending = e.store().is_ok_and(|s| s.get("capture").is_some());
         if !pending {
             return;
+        }
+        if e.store().is_ok_and(|s| s.flag("capture_receipt", false)) {
+            return self.take_receipt();
         }
         self.ui().set_scan_busy(true);
         self.pictures.run(
@@ -2068,7 +2197,7 @@ impl Ctl {
                 match r {
                     Ok(_) => {
                         ui.set_scan_title(default_scan_title().into());
-                        c.scan_about.take();
+                        c.scan_about.replace(c.default_about());
                         ui.set_scan_date("".into());
                         ui.set_page(Page::Uploads);
                         if c.phone.network().is_none() {
@@ -2261,6 +2390,21 @@ impl Ctl {
             .store()
             .is_ok_and(|s| s.get("backup_every").is_some_and(|e| e != "off"));
         self.phone.schedule(self.waiting(), backups);
+        let hours = self
+            .engine
+            .store()
+            .ok()
+            .and_then(|s| s.get("sync_every")?.parse().ok())
+            .unwrap_or(6);
+        self.phone.refresh_every(hours);
+    }
+
+    /// What was done here is always sent; whether to look for news by itself is a setting.
+    fn sync_if_wanted(self: &Rc<Self>) {
+        let wanted = (self.engine.store()).is_ok_and(|s| s.flag("sync_start", true));
+        if wanted || self.waiting() {
+            self.sync_soon();
+        }
     }
 
     /// Opening the app and a new connection often come together: one sync is enough.
@@ -2309,6 +2453,9 @@ impl Ctl {
             move |c, r| {
                 c.refresh();
                 c.reschedule();
+                if let Ok(s) = c.engine.store() {
+                    desk::tell(&s, &*c.phone);
+                }
                 match &r {
                     Some(Outcome::Failed(_)) => {
                         let n = c.pause.get().0;
@@ -2595,6 +2742,7 @@ impl Ctl {
                 .unwrap_or_else(|| "Choose a folder".into())
                 .into(),
         );
+        self.load_desk_settings(s);
         self.apply_theme();
     }
 
@@ -2781,6 +2929,10 @@ pub fn background(e: &Engine, phone: &dyn Phone) -> bool {
     let conn = phone.network();
     if let Some(c) = conn {
         e.sync(c);
+        desk::send_others(e, c);
+    }
+    if let Ok(s) = e.store() {
+        desk::tell(&s, phone);
     }
     let left = || -> Result<bool> {
         let mut s = e.store()?;
@@ -2865,6 +3017,8 @@ struct Snapshot {
     storage_full: bool,
     backup_ok: String,
     backup_error: Option<String>,
+    deadlines: Vec<(i64, String, String)>,
+    recent: Vec<whitepaper_mobile_core::store::Doc>,
 }
 
 impl Snapshot {
@@ -2932,6 +3086,13 @@ impl Snapshot {
             storage_full: s.flag("storage_full", false),
             backup_ok,
             backup_error: s.get("backup_error"),
+            // those just missed are the most urgent
+            deadlines: {
+                let mut l = s.deadlines(&util::add_days(&util::today(), -14))?;
+                l.truncate(6);
+                l
+            },
+            recent: s.recent(5)?,
         })
     }
 }

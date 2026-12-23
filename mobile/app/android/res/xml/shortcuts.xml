@@ -22,6 +22,16 @@
             android:targetClass="at.linuxio.whitepaper.MainActivity" />
     </shortcut>
     <shortcut
+        android:shortcutId="receipt"
+        android:enabled="true"
+        android:icon="@drawable/shortcut_receipt"
+        android:shortcutShortLabel="@string/receipt">
+        <intent
+            android:action="at.linuxio.whitepaper.shortcut.receipt"
+            android:targetPackage="at.linuxio.whitepaper"
+            android:targetClass="at.linuxio.whitepaper.MainActivity" />
+    </shortcut>
+    <shortcut
         android:shortcutId="search"
         android:enabled="true"
         android:icon="@drawable/shortcut_search"

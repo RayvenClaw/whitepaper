@@ -1,5 +1,6 @@
 package at.linuxio.whitepaper;
 
+import android.app.KeyguardManager;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.ContentResolver;
@@ -8,11 +9,14 @@ import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.ImageDecoder;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.provider.DocumentsContract.Document;
 import android.provider.OpenableColumns;
 import android.view.WindowManager;
@@ -35,7 +39,7 @@ import org.json.JSONObject;
 public final class MainActivity extends NativeActivity {
     private static final ExecutorService COPY = Executors.newSingleThreadExecutor();
     /** The actions in res/xml/shortcuts.xml. */
-    private static final String SHORTCUT = "at.linuxio.whitepaper.shortcut.";
+    static final String SHORTCUT = "at.linuxio.whitepaper.shortcut.";
     private ConnectivityManager.NetworkCallback network;
 
     @Override
@@ -43,6 +47,8 @@ public final class MainActivity extends NativeActivity {
         // before the native side runs: it asks for the phone's state at once
         Bridge.activity = new WeakReference<>(this);
         Bridge.init(this);
+        // before anything is drawn
+        secure();
         super.onCreate(state);
         // Android 15 draws every app behind the system bars; doing so before keeps one behaviour
         if (Build.VERSION.SDK_INT >= 30) {
@@ -74,6 +80,50 @@ public final class MainActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         Bridge.event("resumed", "");
+    }
+
+    @Override
+    protected void onPause() {
+        Bridge.event("paused", "");
+        super.onPause();
+    }
+
+    void secure() {
+        if (Bridge.prefs().getBoolean("secure", false)) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        } else {
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+    }
+
+    /** Asks for finger, face or, as an alternative, the PIN of the phone. */
+    @SuppressWarnings("deprecation")
+    void unlock() {
+        if (Build.VERSION.SDK_INT < 29) {
+            // the system's own page for the PIN, which takes the finger, too
+            Intent i = getSystemService(KeyguardManager.class).createConfirmDeviceCredentialIntent(null, null);
+            if (i == null) Bridge.event("unlocked", "");
+            else startActivityForResult(i, Bridge.UNLOCK);
+            return;
+        }
+        BiometricPrompt.Builder b = new BiometricPrompt.Builder(this).setTitle(getString(R.string.unlock));
+        if (Build.VERSION.SDK_INT >= 30) {
+            b.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK
+                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL);
+        } else {
+            b.setDeviceCredentialAllowed(true);
+        }
+        b.build().authenticate(new CancellationSignal(), getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+            @Override
+            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
+                Bridge.event("unlocked", "1");
+            }
+
+            @Override
+            public void onAuthenticationError(int code, CharSequence message) {
+                Bridge.event("unlocked", "");
+            }
+        });
     }
 
     @Override
@@ -123,9 +173,14 @@ public final class MainActivity extends NativeActivity {
             Bridge.event("photo", "");
             return;
         }
+        if (code == Bridge.UNLOCK) {
+            Bridge.event("unlocked", result == RESULT_OK ? "1" : "");
+            return;
+        }
         if (result != RESULT_OK || data == null) return;
         switch (code) {
             case Bridge.FILES:
+            case Bridge.NOTES:
             case Bridge.PICTURES: {
                 List<Uri> l = new ArrayList<>();
                 ClipData c = data.getClipData();
@@ -134,11 +189,14 @@ public final class MainActivity extends NativeActivity {
                 } else if (data.getData() != null) {
                     l.add(data.getData());
                 }
-                copy(l, code == Bridge.FILES ? "files" : "pictures", code == Bridge.PICTURES);
+                copy(l, code == Bridge.FILES ? "files" : code == Bridge.NOTES ? "notes" : "pictures", code == Bridge.PICTURES);
                 break;
             }
             case Bridge.BACKUP_TO:
                 if (data.getData() != null) Bridge.event("backup-to", data.getData().toString());
+                break;
+            case Bridge.SAVE_TO:
+                if (data.getData() != null) Bridge.event("save-to", data.getData().toString());
                 break;
             case Bridge.RESTORE_FROM:
                 if (data.getData() != null) Bridge.event("restore-from", data.getData().toString());
@@ -193,7 +251,9 @@ public final class MainActivity extends NativeActivity {
     /** Android also takes an address with a user in front, content://0@authority/. */
     private static boolean ours(Uri u) {
         String a = u.getAuthority();
-        return a == null || Files.AUTHORITY.equals(a.substring(a.lastIndexOf('@') + 1));
+        if (a == null) return true;
+        a = a.substring(a.lastIndexOf('@') + 1);
+        return Files.AUTHORITY.equals(a) || Library.AUTHORITY.equals(a);
     }
 
     private void copy(Uri u, File to) throws IOException {

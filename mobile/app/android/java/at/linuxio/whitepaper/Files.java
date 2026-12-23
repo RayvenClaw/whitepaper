@@ -10,6 +10,7 @@ import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -20,16 +21,25 @@ public final class Files extends ContentProvider {
     static final String AUTHORITY = "at.linuxio.whitepaper.files";
 
     static Uri uri(File f) {
-        return new Uri.Builder().scheme("content").authority(AUTHORITY)
-                .appendPath(f.getParentFile().getName()).appendPath(f.getName()).build();
+        Uri.Builder b = new Uri.Builder().scheme("content").authority(AUTHORITY);
+        // …/instances/3/share/name: the library of another server than the first
+        File library = f.getParentFile().getParentFile();
+        if (library.getParentFile().getName().equals("instances")) b.appendPath(library.getName());
+        return b.appendPath(f.getParentFile().getName()).appendPath(f.getName()).build();
     }
 
     private File file(Uri u) throws FileNotFoundException {
-        if (u.getPathSegments().size() == 2) {
-            String dir = u.getPathSegments().get(0), name = u.getPathSegments().get(1);
+        List<String> p = u.getPathSegments();
+        File base = getContext().getFilesDir();
+        if (p.size() == 3 && p.get(0).matches("[0-9]{1,9}")) {
+            base = new File(new File(base, "instances"), p.get(0));
+            p = p.subList(1, 3);
+        }
+        if (p.size() == 2) {
+            String dir = p.get(0), name = p.get(1);
             boolean known = dir.equals("share") || (dir.equals("scan") && name.startsWith("capture-") && name.endsWith(".jpg"));
             if (known && !name.contains("/") && !name.equals("..")) {
-                return new File(new File(getContext().getFilesDir(), dir), name);
+                return new File(new File(base, dir), name);
             }
         }
         throw new FileNotFoundException();

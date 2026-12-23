@@ -407,6 +407,8 @@ async fn the_phone_port_serves_the_library_only() {
         ("POST", "/api/profile/generate_auth_token/"),
         ("GET", "/api/profile/phones/"),
         ("GET", "/api/config/"),
+        ("DELETE", "/api/trash/"),
+        ("POST", "/api/compose/memo/"),
         ("DELETE", "/api/tags/1/"),
         ("GET", "/api/documents/../users/"),
         ("GET", "/api/documents/1/history/"),
@@ -422,6 +424,7 @@ async fn the_phone_port_serves_the_library_only() {
         "custom_fields",
         "saved_views",
         "tasks",
+        "trash",
     ] {
         assert_eq!(ask(&mut c, "GET", &format!("/api/{k}/"), &t).await, 200);
     }
