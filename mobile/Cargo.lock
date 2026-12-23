@@ -6638,6 +6638,7 @@ dependencies = [
  "ab_glyph",
  "age",
  "anyhow",
+ "aws-lc-rs",
  "data-encoding",
  "image",
  "imageproc",

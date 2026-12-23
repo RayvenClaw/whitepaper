@@ -17,6 +17,12 @@ interface Session {
   ip: string;
   current: boolean;
 }
+interface Phones {
+  /** Where paired phones connect; null without an mTLS port. */
+  address: string | null;
+  key: string | null;
+  phones: { id: string; name: string; key: string; created: string; last_used: string }[];
+}
 type Tab = "profile" | "security" | "appearance" | "api";
 const TABS: [Tab, string][] = [
   ["profile", "Profile"],
@@ -110,6 +116,7 @@ function SecurityTab() {
         <EnableTotp onDone={reload} />
       )}
       <Sessions />
+      <PhoneList />
     </div>
   );
 }
@@ -339,6 +346,55 @@ function Sessions() {
         ))}
       </ul>
       {list.length > 1 && <button onClick={others}>Sign out all other sessions</button>}
+    </>
+  );
+}
+
+function PhoneList() {
+  const [p, setP] = useState<Phones | null>(null);
+  const load = () =>
+    api<Phones>("/api/profile/phones/")
+      .then(setP)
+      .catch(() => {});
+  useEffect(() => {
+    void load();
+  }, []);
+  if (!p?.address && !p?.phones.length) return null;
+  const remove = (id: string, name: string) =>
+    confirm(`Remove “${name}”? It is shut out at once and has to sign in again from inside your network.`) &&
+    attempt(async () => {
+      await api(`/api/profile/phones/${id}/`, { method: "DELETE" });
+      toast("Phone removed");
+      void load();
+    });
+  return (
+    <>
+      <h2>Paired phones</h2>
+      <p class="muted">
+        {p.address ? (
+          <>
+            These phones connect through {p.address.replace("https://", "")} with a key that never leaves them. To pair
+            one, sign in with the app at the address of this page.
+          </>
+        ) : (
+          "The port for paired phones is switched off."
+        )}
+      </p>
+      <ul class="sessions">
+        {p.phones.map((x) => (
+          <li key={x.id} class="row">
+            <span style="flex:1">
+              {x.name}
+              <br />
+              <small class="muted">
+                paired {fmtDateTime(x.created)} · last active {fmtDateTime(x.last_used)} · key {x.key.slice(0, 16)}…
+              </small>
+            </span>
+            <button onClick={() => remove(x.id, x.name)}>Remove</button>
+          </li>
+        ))}
+      </ul>
+      {p.address && !p.phones.length && <p>No phone is paired yet.</p>}
     </>
   );
 }

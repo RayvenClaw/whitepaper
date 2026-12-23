@@ -206,7 +206,7 @@ impl Screen {
             handed_over: Default::default(),
             left: Default::default(),
         });
-        let engine = whitepaper_app::engine(dir);
+        let engine = whitepaper_app::engine(dir, None);
         let ctl = Ctl::start(engine.clone(), phone.clone()).unwrap();
         ctl.app.show().unwrap();
         let window = WINDOW.with_borrow(|w| w.clone()).unwrap();

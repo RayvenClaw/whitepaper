@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 anyhow = "1.0.105"
+data-encoding = "2.11.1"
 image = { version = "0.25.10", default-features = false }
 serde_json = "1.0.157"
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2"] }
@@ -34,6 +35,5 @@ slint-build = "1.19.1"
 [dev-dependencies]
 i-slint-backend-testing = "=1.19.1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
-data-encoding = "2.11.1"
 imageproc = { version = "0.27.0", default-features = false }
 sha2 = "0.11.3"

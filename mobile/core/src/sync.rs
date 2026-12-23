@@ -4,6 +4,7 @@
 //! connection, Android ending the job, a dead battery), the next one goes on from what is stored.
 use crate::{
     api::{Client, Fetched, Net, NetError, NewDocument, normalize},
+    door::{Door, PhoneKey},
     store::{self, Edit, KINDS, Store, Upload},
     util,
 };
@@ -71,6 +72,8 @@ pub struct Engine {
     opening: Mutex<Arc<AtomicBool>>,
     /// How long to wait for the server to process an upload within a sync.
     pub task_wait: Duration,
+    /// This phone's own key, for servers with a port for paired phones.
+    pub key: Option<Arc<dyn PhoneKey>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -99,6 +102,7 @@ impl Engine {
             freed: Condvar::new(),
             opening: Default::default(),
             task_wait: Duration::from_secs(60),
+            key: None,
         }
     }
 
@@ -146,8 +150,29 @@ impl Engine {
         let base = normalize(address).map_err(|e| NetError::Refused(0, e))?;
         let mut c = Client::new(&base, None, trust.map(str::to_string), &self.dir)?;
         c.locate()?;
-        let token = c.sign_in(user.trim(), password, code)?;
+        // a phone that cannot make a key can still be used where it needs none
+        let mine = self
+            .key
+            .as_ref()
+            .and_then(|k| Some((k.public().ok()?, k.name())));
+        let (token, door) = c.sign_in(
+            user.trim(),
+            password,
+            code,
+            mine.as_ref().map(|(k, n)| (k.as_slice(), n.as_str())),
+        )?;
         let s = self.store()?;
+        // the address to sign in stays; from here on everything goes through the other one
+        match door {
+            Some(d) => {
+                s.set("door", &d.address)?;
+                s.set("door_key", &d.key)?;
+            }
+            None => {
+                s.unset("door")?;
+                s.unset("door_key")?;
+            }
+        }
         s.set("server", &c.base)?;
         s.set("user", user.trim())?;
         s.set("token", &token)?;
@@ -177,7 +202,11 @@ impl Engine {
 
     /// Forget the account and everything of it on the phone.
     pub fn sign_out(&self) -> anyhow::Result<()> {
-        self.replace_library(|| self.store()?.erase())
+        self.replace_library(|| self.store()?.erase())?;
+        if let Some(k) = &self.key {
+            k.forget();
+        }
+        Ok(())
     }
 
     /// Run `f`, which exchanges or erases the library, while nothing is written into it.
@@ -197,6 +226,19 @@ impl Engine {
         let (Some(base), Some(token)) = (s.get("server"), s.get("token")) else {
             return Ok(None);
         };
+        // paired: only ever through that port, whatever happens
+        if let Some(address) = s.get("door") {
+            let door = Door {
+                address,
+                key: s.get("door_key").unwrap_or_default(),
+            };
+            let key = self.key.clone().ok_or_else(|| {
+                NetError::SignIn(
+                    "This phone's key is gone. Sign in again at home or over the VPN.".into(),
+                )
+            })?;
+            return Client::paired(&door, token, key).map(Some);
+        }
         Client::new(&base, Some(token), s.get("pin"), &self.dir).map(Some)
     }
 
@@ -321,7 +363,10 @@ impl Engine {
                     if err.temporary()
                         || matches!(
                             err,
-                            NetError::SignIn(_) | NetError::Certificate(_) | NetError::Local(_)
+                            NetError::SignIn(_)
+                                | NetError::Certificate(_)
+                                | NetError::WrongServer
+                                | NetError::Local(_)
                         ) =>
                 {
                     return Err(err);
@@ -410,7 +455,9 @@ impl Engine {
                     )?;
                     return Err(NetError::Cancelled);
                 }
-                Err(e @ (NetError::SignIn(_) | NetError::Certificate(_))) => {
+                Err(
+                    e @ (NetError::SignIn(_) | NetError::Certificate(_) | NetError::WrongServer),
+                ) => {
                     s.db.execute(
                         "UPDATE uploads SET state = 'waiting', message = ? WHERE id = ? AND state = 'sending'",
                         params![e.to_string(), u.id],

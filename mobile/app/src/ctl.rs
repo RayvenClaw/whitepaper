@@ -1073,6 +1073,16 @@ impl Ctl {
             (Some(s), Some(u)) => format!("{u} on {}", s.trim_start_matches("https://")).into(),
             _ => "Not connected to a server".into(),
         });
+        ui.set_door(
+            match &v.door {
+                Some(d) => format!(
+                    "Paired: connects without VPN through {}, with a key that only this phone has.",
+                    d.trim_start_matches("https://")
+                ),
+                None => String::new(),
+            }
+            .into(),
+        );
         let last = v.synced.as_deref().map(util::nice_time);
         let line = match (&v.sync_error, &last, &v.server) {
             (_, _, None) => "Not connected to a server".to_string(),
@@ -2316,6 +2326,7 @@ impl Ctl {
                     Some(Outcome::Failed(NetError::Certificate(_))) => {
                         c.toast("The server's certificate changed. Sign in again to check it.")
                     }
+                    Some(Outcome::Failed(e @ NetError::WrongServer)) => c.toast(&e.to_string()),
                     _ => {}
                 }
             },
@@ -2843,6 +2854,8 @@ struct Snapshot {
     counts: whitepaper_mobile_core::store::Counts,
     uploads: Vec<whitepaper_mobile_core::store::Upload>,
     server: Option<String>,
+    /// The port for paired phones, if this is one.
+    door: Option<String>,
     user: Option<String>,
     synced: Option<String>,
     sync_error: Option<String>,
@@ -2909,6 +2922,7 @@ impl Snapshot {
             counts: s.counts()?,
             uploads: s.uploads()?,
             server: s.get("server"),
+            door: s.get("door"),
             user: s.get("user"),
             synced: s.get("synced"),
             sync_error: s.get("sync_error"),

@@ -2,6 +2,7 @@
 //! server, the upload queue, scanning paper, and backup files.
 pub mod api;
 pub mod backup;
+pub mod door;
 pub mod render;
 pub mod scan;
 pub mod store;

@@ -74,6 +74,7 @@ USER paperless
 # backups go to /usr/src/paperless/data/backups by default; mount a separate volume and set PAPERLESS_BACKUP_DIR to keep them off the data volume
 VOLUME ["/usr/src/paperless/data", "/usr/src/paperless/media", "/usr/src/paperless/consume"]
 EXPOSE 8000
+# 8443: suggested for PAPERLESS_MTLS_PORT (paired phones); off unless set
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["whitepaper", "healthcheck"]
 ENTRYPOINT ["whitepaper"]
 CMD ["serve"]

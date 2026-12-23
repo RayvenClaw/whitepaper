@@ -1,5 +1,8 @@
 //! The paperless-ngx REST API as far as the app needs it.
-use crate::{tls, util};
+use crate::{
+    door::{self, Door, Met, PhoneKey},
+    tls, util,
+};
 use reqwest::{
     StatusCode,
     blocking::{Body, RequestBuilder, Response, multipart},
@@ -33,6 +36,8 @@ pub enum NetError {
     CodeNeeded,
     /// The certificate is not trusted; its SHA-256.
     Certificate(String),
+    /// Whoever answers at the paired server's address does not have its key.
+    WrongServer,
     /// The server answered, but not with what was asked for.
     Refused(u16, String),
     /// Something on the phone, e.g. no space left.
@@ -52,6 +57,7 @@ impl fmt::Display for NetError {
             NetError::Certificate(_) => {
                 f.write_str("The server's certificate is not trusted by this phone.")
             }
+            NetError::WrongServer => f.write_str("The answer did not come from the server this phone was paired with, so nothing was sent. If the server was set up anew, sign in again at home or over the VPN."),
             NetError::Cancelled => f.write_str("Stopped."),
         }
     }
@@ -88,6 +94,8 @@ pub struct Client {
     pub base: String,
     token: Option<String>,
     refused: tls::Refused,
+    /// Set when connected through the port for paired phones.
+    met: Option<door::LastMet>,
 }
 
 /// What a download brought.
@@ -160,6 +168,53 @@ pub struct NewDocument<'a> {
     pub size: u64,
 }
 
+fn builder(cfg: rustls::ClientConfig) -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder()
+        .tls_backend_preconfigured(cfg)
+        .user_agent(concat!("whitepaper-android/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(QUIET)
+}
+
+/// Encrypted, or not leaving this machine (tests).
+fn unchanged_on_the_way(base: &str) -> bool {
+    reqwest::Url::parse(base).is_ok_and(|u| {
+        u.scheme() == "https" || matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+    })
+}
+
+fn door_of(v: &Value) -> Option<Door> {
+    let (address, key) = (v["address"].as_str()?, v["key"].as_str()?);
+    let ok = address.starts_with("https://")
+        && normalize(address).as_deref() == Ok(address)
+        && key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    ok.then(|| Door {
+        address: address.into(),
+        key: key.into(),
+    })
+}
+
+/// Whether the server ended the connection because it does not know the key.
+fn access_denied(e: &reqwest::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    while let Some(c) = cause {
+        let inner = c
+            .downcast_ref::<std::io::Error>()
+            .and_then(|e| e.get_ref())
+            .and_then(|e| e.downcast_ref::<rustls::Error>());
+        if let Some(rustls::Error::AlertReceived(a)) =
+            inner.or_else(|| c.downcast_ref::<rustls::Error>())
+        {
+            return *a == rustls::AlertDescription::AccessDenied;
+        }
+        cause = c.source();
+    }
+    false
+}
+
 impl Client {
     pub fn new(
         base: &str,
@@ -169,11 +224,7 @@ impl Client {
     ) -> Net<Client> {
         let (cfg, refused) = tls::config(data_dir, pin)?;
         let secure = base.starts_with("https:");
-        let http = reqwest::blocking::Client::builder()
-            .tls_backend_preconfigured(cfg)
-            .user_agent(concat!("whitepaper-android/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(QUIET)
+        let http = builder(cfg)
             // never from https to a readable connection
             .redirect(reqwest::redirect::Policy::custom(move |a| {
                 if a.previous().len() > 5 {
@@ -191,6 +242,25 @@ impl Client {
             base: base.to_string(),
             token,
             refused,
+            met: None,
+        })
+    }
+
+    /// Through the server's port for paired phones, with this phone's own key.
+    pub fn paired(door: &Door, token: String, key: Arc<dyn PhoneKey>) -> Net<Client> {
+        let (cfg, met) = door::config(door, key)?;
+        let http = builder(cfg)
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| NetError::Local(e.to_string()))?;
+        Ok(Client {
+            http,
+            base: door.address.clone(),
+            token: Some(token),
+            refused: Default::default(),
+            met: Some(met),
         })
     }
 
@@ -203,6 +273,9 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        if let Some(m) = &self.met {
+            *m.lock().unwrap_or_else(|e| e.into_inner()) = Met::Nobody;
+        }
         r.send().map_err(|e| self.broken(e))
     }
 
@@ -214,6 +287,21 @@ impl Client {
             .take()
         {
             return NetError::Certificate(fp);
+        }
+        match self
+            .met
+            .as_ref()
+            .map(|m| *m.lock().unwrap_or_else(|e| e.into_inner()))
+        {
+            Some(Met::Stranger) => return NetError::WrongServer,
+            // said by the server itself, not by someone in between
+            Some(Met::Server) if access_denied(&e) => {
+                return NetError::SignIn(
+                    "The server no longer knows this phone. Sign in again at home or over the VPN."
+                        .into(),
+                );
+            }
+            _ => {}
         }
         // the innermost cause says what happened ("Connection refused"), the outer ones only that it did
         let mut cause: &dyn std::error::Error = &e;
@@ -299,8 +387,19 @@ impl Client {
         }
     }
 
-    pub fn sign_in(&self, user: &str, password: &str, code: Option<&str>) -> Net<String> {
+    /// With `phone`, a server that has a port for paired phones gives a token for that port only, and
+    /// says where it is.
+    pub fn sign_in(
+        &self,
+        user: &str,
+        password: &str,
+        code: Option<&str>,
+        phone: Option<(&[u8], &str)>,
+    ) -> Net<(String, Option<Door>)> {
         let mut b = json!({"username": user, "password": password});
+        if let Some((key, name)) = phone {
+            b["phone"] = json!({"key": data_encoding::BASE64.encode(key), "name": name});
+        }
         if let Some(c) = code.map(str::trim).filter(|c| !c.is_empty()) {
             b["code"] = json!(c);
         }
@@ -314,10 +413,27 @@ impl Client {
             }
             e => e,
         })?;
-        v["token"]
+        let token = v["token"]
             .as_str()
             .map(str::to_string)
-            .ok_or_else(|| NetError::Refused(502, "The server did not send a token.".into()))
+            .ok_or_else(|| NetError::Refused(502, "The server did not send a token.".into()))?;
+        if v["phone"].is_null() {
+            return Ok((token, None));
+        }
+        let door = door_of(&v["phone"]).ok_or_else(|| {
+            NetError::Refused(
+                502,
+                "The server's answer about its phone port is not valid.".into(),
+            )
+        })?;
+        // its key came with this answer; if someone could have changed that, it is worth nothing
+        if !unchanged_on_the_way(&self.base) {
+            return Err(NetError::Refused(
+                0,
+                "This server pairs phones with a key, which needs an encrypted connection. Use its https:// address.".into(),
+            ));
+        }
+        Ok((token, Some(door)))
     }
 
     /// Send a document; returns the id of the server's task that takes it in.
@@ -548,6 +664,20 @@ mod tests {
         assert!(normalize("ftp://x").is_err());
         assert!(normalize("").is_err());
         assert!(normalize("https://me:pw@example.org").is_err());
+    }
+
+    #[test]
+    fn a_door_must_be_complete() {
+        let k = "ab".repeat(32);
+        let d = |a: &str, k: &str| door_of(&json!({"address": a, "key": k})).is_some();
+        assert!(d("https://phone.example.org", &k));
+        assert!(d("https://phone.example.org:8443", &k));
+        assert!(!d("http://phone.example.org", &k));
+        assert!(!d("https://me@phone.example.org", &k));
+        assert!(!d("https://phone.example.org", &k[1..]));
+        assert!(!d("https://phone.example.org", &"XY".repeat(32)));
+        assert!(!unchanged_on_the_way("http://192.168.1.5:8000"));
+        assert!(unchanged_on_the_way("https://192.168.1.5"));
     }
 
     #[test]

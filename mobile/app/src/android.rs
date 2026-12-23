@@ -4,6 +4,7 @@ use crate::{
     phone::{Event, Incoming, Phone},
 };
 use anyhow::{Result, anyhow, bail};
+use data_encoding::BASE64;
 use jni::{
     Env, EnvUnowned, JavaVM,
     errors::LogErrorAndDefault,
@@ -19,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
-use whitepaper_mobile_core::{Engine, backup::Folder, sync::Connection};
+use whitepaper_mobile_core::{Engine, backup::Folder, door::PhoneKey, sync::Connection};
 
 /// Threads made by Rust do not find the app's classes by name, so the class is kept from the first call.
 struct Bridge {
@@ -74,6 +75,27 @@ impl Folder for Tree {
     }
     fn delete(&self, name: &str) -> Result<()> {
         call("folder-delete", [name, "", ""]).map(|_| ())
+    }
+}
+
+/// The key lives in Android's key store, on most phones in a chip of its own: apps, backups and even
+/// a rooted phone can at best use it, never copy it.
+struct KeyStore;
+impl PhoneKey for KeyStore {
+    fn public(&self) -> Result<Vec<u8>> {
+        Ok(BASE64.decode(call("key-public", [""; 3])?.as_bytes())?)
+    }
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let r = call("key-sign", [&BASE64.encode(message), "", ""])?;
+        Ok(BASE64.decode(r.as_bytes())?)
+    }
+    fn forget(&self) {
+        if let Err(e) = call("key-forget", [""; 3]) {
+            log::error!("forgetting the key: {e:#}");
+        }
+    }
+    fn name(&self) -> String {
+        call("phone-name", [""; 3]).unwrap_or_default()
     }
 }
 
@@ -154,7 +176,7 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_start<'a>(
         let bridge = Bridge {
             vm: env.get_java_vm()?,
             class: env.new_global_ref(class)?,
-            engine: crate::engine(&dir),
+            engine: crate::engine(&dir, Some(Arc::new(KeyStore))),
         };
         let _ = BRIDGE.set(bridge);
         Ok(())

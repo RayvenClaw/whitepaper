@@ -12,13 +12,24 @@ import android.database.Cursor;
 import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
+import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.MediaStore;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.security.keystore.StrongBoxUnavailableException;
+import android.util.Base64;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.lang.ref.WeakReference;
+import java.security.KeyPairGenerator;
+import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.Signature;
+import java.security.cert.Certificate;
+import java.security.spec.ECGenParameterSpec;
 import org.json.JSONArray;
 
 /** Everything the Rust side asks of Android goes through {@link #call}, everything it is told through {@link #event}. */
@@ -137,6 +148,22 @@ final class Bridge {
             case "folder-delete":
                 DocumentsContract.deleteDocument(app.getContentResolver(), child(a));
                 return "";
+            case "key-public":
+                return Base64.encodeToString(publicKey(), Base64.NO_WRAP);
+            case "key-sign": {
+                PrivateKey k = (PrivateKey) keyStore().getKey(KEY, null);
+                if (k == null) throw new IllegalStateException("it is gone");
+                Signature s = Signature.getInstance("SHA256withECDSA");
+                s.initSign(k);
+                s.update(Base64.decode(a, Base64.NO_WRAP));
+                return Base64.encodeToString(s.sign(), Base64.NO_WRAP);
+            }
+            case "key-forget":
+                keyStore().deleteEntry(KEY);
+                return "";
+            case "phone-name":
+                return Build.MODEL.startsWith(Build.MANUFACTURER)
+                        ? Build.MODEL : Build.MANUFACTURER + " " + Build.MODEL;
             default:
                 throw new IllegalArgumentException(op);
         }
@@ -172,6 +199,37 @@ final class Bridge {
         NetworkCapabilities n = cm.getNetworkCapabilities(cm.getActiveNetwork());
         if (n == null) return "";
         return n.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ? "free" : "metered";
+    }
+
+    // ---- this phone's key, for servers with a port for paired phones ----
+
+    private static final String KEY = "phone";
+
+    private static KeyStore keyStore() throws Exception {
+        KeyStore s = KeyStore.getInstance("AndroidKeyStore");
+        s.load(null);
+        return s;
+    }
+
+    /** Makes the key if there is none. It can sign and nothing else, and never leaves the key store. */
+    private static synchronized byte[] publicKey() throws Exception {
+        Certificate c = keyStore().getCertificate(KEY);
+        if (c != null) return c.getPublicKey().getEncoded();
+        try {
+            return generate(true); // a chip of its own, where there is one
+        } catch (StrongBoxUnavailableException e) {
+            return generate(false); // the processor's protected part
+        }
+    }
+
+    private static byte[] generate(boolean strongBox) throws Exception {
+        KeyPairGenerator g = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
+        g.initialize(new KeyGenParameterSpec.Builder(KEY, KeyProperties.PURPOSE_SIGN)
+                .setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1"))
+                .setDigests(KeyProperties.DIGEST_SHA256)
+                .setIsStrongBoxBacked(strongBox)
+                .build());
+        return g.generateKeyPair().getPublic().getEncoded();
     }
 
     // ---- the folder for scheduled backups ----

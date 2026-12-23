@@ -20,9 +20,59 @@ pub async fn token(
     body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
     let b = body.map(|j| j.0).unwrap_or(Value::Null);
+    // The app sends its public key along. With an mTLS port it gets a token for that port alone, and
+    // what it needs to find and recognise it; otherwise an ordinary token, like everyone else.
+    let phone = match &st.cfg.phone {
+        Some(door) if !b["phone"].is_null() => Some((
+            door,
+            b["phone"]["key"]
+                .as_str()
+                .and_then(crate::enc::b64_decode)
+                .and_then(|k| crate::phone::fingerprint(&k))
+                .ok_or_else(|| ApiError::field("phone", "Not a P-256 public key."))?,
+        )),
+        _ => None,
+    };
     let uid = super::account::check_credentials(&st, &headers, &b).await?;
+    if let Some((door, key)) = phone {
+        let server = crate::phone::server_fingerprint(&st.cfg)?;
+        let name = b["phone"]["name"].as_str().unwrap_or("Phone");
+        let token = crate::phone::pair(&st.pool, uid, &key, name).await?;
+        return Ok(Json(
+            json!({"token": token, "phone": {"address": door.url, "key": server}}),
+        ));
+    }
     let key = issue_token(&st, uid).await?;
     Ok(Json(json!({"token": key})))
+}
+
+pub async fn phones_list(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
+    let phones: Vec<Value> = crate::phone::list(&st.pool, Some(u.id))
+        .await?
+        .into_iter()
+        .map(|p| json!({"id": p.id, "name": p.name, "key": p.key, "created": p.created, "last_used": p.last_used}))
+        .collect();
+    let (address, key) = match &st.cfg.phone {
+        Some(d) => (
+            Some(&d.url),
+            Some(crate::phone::server_fingerprint(&st.cfg)?),
+        ),
+        None => (None, None),
+    };
+    Ok(Json(
+        json!({"address": address, "key": key, "phones": phones}),
+    ))
+}
+
+pub async fn phone_remove(
+    State(st): State<AppState>,
+    u: AuthUser,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<StatusCode> {
+    match crate::phone::remove(&st.pool, Some(u.id), Some(&id)).await? {
+        0 => Err(ApiError::not_found()),
+        _ => Ok(StatusCode::NO_CONTENT),
+    }
 }
 
 pub async fn issue_token(st: &AppState, uid: i64) -> ApiResult<String> {
@@ -35,7 +85,7 @@ pub async fn issue_token(st: &AppState, uid: i64) -> ApiResult<String> {
         .await?;
     // Scripts may fetch a new one for every run; that must not sign out a phone that uses its own.
     let old = (chrono::Utc::now() - chrono::Duration::days(90)).to_rfc3339();
-    crate::sql::query("DELETE FROM tokens WHERE user_id = ? AND max(created, last_used) < ? AND key_hash NOT IN (SELECT key_hash FROM tokens WHERE user_id = ? ORDER BY max(created, last_used) DESC LIMIT 20)")
+    crate::sql::query("DELETE FROM tokens WHERE user_id = ? AND max(created, last_used) < ? AND key_hash NOT IN (SELECT key_hash FROM tokens WHERE user_id = ? AND phone_key IS NULL ORDER BY max(created, last_used) DESC LIMIT 20)")
         .bind(uid)
         .bind(old)
         .bind(uid)

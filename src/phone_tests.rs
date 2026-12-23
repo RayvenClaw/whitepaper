@@ -1,0 +1,504 @@
+use super::*;
+use crate::state::AppState;
+use axum::body::Body;
+use rustls::{
+    ClientConfig,
+    client::{
+        AlwaysResolvesClientRawPublicKeys,
+        danger::{ServerCertVerified, ServerCertVerifier},
+    },
+    pki_types::ServerName,
+};
+use serde_json::{Value, json};
+use std::{net::SocketAddr, sync::Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tower::ServiceExt;
+
+const HOST: &str = "phone.example.org";
+
+struct Server {
+    st: AppState,
+    general: Router,
+    addr: SocketAddr,
+    dir: PathBuf,
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn server() -> Server {
+    let dir = std::env::temp_dir().join(format!("wp-phone-{}", uuid::Uuid::new_v4()));
+    let mut cfg = Config::from_env().unwrap();
+    cfg.data_dir = dir.join("data");
+    cfg.media_root = dir.join("media");
+    let mut door = Door::new("127.0.0.1", "8443", Some(HOST), "8000").unwrap();
+    door.bind = "127.0.0.1:0".into();
+    cfg.phone = Some(door.clone());
+    let pool = crate::db::connect(&cfg.db_path()).await.unwrap();
+    crate::auth::create_user(&pool, "admin", "pw", true)
+        .await
+        .unwrap();
+    let st = AppState {
+        pool,
+        cfg: Arc::new(cfg),
+        wake: Default::default(),
+        import: Default::default(),
+    };
+    // as `listen`, but on a port the test gets to know
+    ensure_key(&st.pool, &st.cfg).await.unwrap();
+    let key = read_key(&st.cfg).unwrap();
+    let tls = Arc::new(Tls {
+        pool: st.pool.clone(),
+        provider: Arc::new(provider()),
+        name: Arc::new(OnlyByName {
+            host: door.host,
+            key: Arc::new(CertifiedKey::new(
+                vec![CertificateDer::from(public(key.as_ref()).unwrap())],
+                key,
+            )),
+        }),
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let listener = PhoneListener {
+        ready: accept(l, tls),
+    };
+    let app = guarded(crate::api::router(st.clone()));
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<PhoneKey>(),
+        )
+        .await
+    });
+    Server {
+        general: crate::api::router(st.clone()),
+        st,
+        addr,
+        dir,
+    }
+}
+
+struct Phone {
+    key: Arc<dyn rustls::sign::SigningKey>,
+    spki: Vec<u8>,
+}
+
+fn phone() -> Phone {
+    let k = ::aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
+        &::aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+        &::aws_lc_rs::rand::SystemRandom::new(),
+    )
+    .unwrap();
+    let key = aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        k.as_ref().to_vec(),
+    )))
+    .unwrap();
+    let spki = public(key.as_ref()).unwrap();
+    Phone { key, spki }
+}
+
+/// Believes any server and remembers its key: what a scanner would see.
+#[derive(Debug, Default)]
+struct Curious(Mutex<Option<String>>);
+impl ServerCertVerifier for Curious {
+    fn verify_server_cert(
+        &self,
+        key: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        *self.0.lock().unwrap() = fingerprint(key);
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        unreachable!()
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature_with_raw_key(
+            m,
+            &SubjectPublicKeyInfoDer::from(c.as_ref()),
+            d,
+            &aws_lc_rs::default_provider().signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+type Conn = tokio_rustls::client::TlsStream<TcpStream>;
+
+struct Try<'a> {
+    name: &'a str,
+    provider: CryptoProvider,
+    /// The key shown, and the one signed with.
+    key: Option<(&'a Phone, &'a Phone)>,
+}
+impl<'a> Try<'a> {
+    fn with(p: &'a Phone) -> Self {
+        Try {
+            name: HOST,
+            provider: aws_lc_rs::default_provider(),
+            key: Some((p, p)),
+        }
+    }
+    /// The connection if it can be used, and the server's key if it was shown.
+    async fn connect(self, s: &Server) -> (Option<Conn>, Option<String>) {
+        let seen = Arc::new(Curious::default());
+        let b = ClientConfig::builder_with_provider(Arc::new(self.provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(seen.clone());
+        let cfg = match self.key {
+            Some((show, sign)) => b.with_client_cert_resolver(Arc::new(
+                AlwaysResolvesClientRawPublicKeys::new(Arc::new(CertifiedKey::new(
+                    vec![CertificateDer::from(show.spki.clone())],
+                    sign.key.clone(),
+                ))),
+            )),
+            None => b.with_no_client_auth(),
+        };
+        let tcp = TcpStream::connect(s.addr).await.unwrap();
+        let name = ServerName::try_from(self.name.to_string()).unwrap();
+        let c = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+            .connect(name, tcp)
+            .await;
+        let c = match c {
+            // with TLS 1.3 a client learns that it was refused only when it reads
+            Ok(mut c) => {
+                let mut b = [0u8; 1];
+                match tokio::time::timeout(Duration::from_millis(300), c.read(&mut b)).await {
+                    Err(_) => Some(c),
+                    Ok(_) => None,
+                }
+            }
+            Err(_) => None,
+        };
+        let seen = seen.0.lock().unwrap().clone();
+        (c, seen)
+    }
+}
+
+async fn ask(c: &mut Conn, method: &str, path: &str, auth: &str) -> u16 {
+    c.write_all(
+        format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\n{auth}\r\nContent-Length: 0\r\n\r\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    // small answers only: the head, then as much body as it says
+    let mut b = vec![];
+    let head = loop {
+        if let Some(i) = b.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        assert!(c.read_buf(&mut b).await.unwrap() > 0, "closed");
+    };
+    let h = String::from_utf8_lossy(&b[..head]).to_lowercase();
+    let len: usize = h
+        .split("content-length: ")
+        .nth(1)
+        .and_then(|v| v.split("\r\n").next())
+        .map_or(0, |v| v.parse().unwrap());
+    while b.len() < head + len {
+        assert!(c.read_buf(&mut b).await.unwrap() > 0, "closed");
+    }
+    h.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+async fn general(s: &Server, method: &str, path: &str, auth: &str, body: Value) -> (u16, Value) {
+    let mut r = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json");
+    if let Some((k, v)) = auth.split_once(": ") {
+        r = r.header(k, v);
+    }
+    let r = s
+        .general
+        .clone()
+        .oneshot(r.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+async fn pair_up(s: &Server, p: &Phone) -> String {
+    let (st, j) = general(
+        s,
+        "POST",
+        "/api/token/",
+        "",
+        json!({"username": "admin", "password": "pw", "phone": {"key": crate::enc::b64(&p.spki), "name": "Pixel"}}),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["phone"]["address"], "https://phone.example.org");
+    assert_eq!(j["phone"]["key"], server_fingerprint(&s.st.cfg).unwrap());
+    format!("Authorization: Token {}", j["token"].as_str().unwrap())
+}
+
+#[tokio::test]
+async fn only_a_paired_phone_gets_in() {
+    let s = server().await;
+    let (mine, strange) = (phone(), phone());
+    assert!(Try::with(&mine).connect(&s).await.0.is_none(), "not paired");
+    let token = pair_up(&s, &mine).await;
+
+    let (c, seen) = Try::with(&mine).connect(&s).await;
+    assert_eq!(seen, server_fingerprint(&s.st.cfg).ok());
+    assert_eq!(
+        ask(&mut c.unwrap(), "GET", "/api/documents/", &token).await,
+        200
+    );
+
+    assert!(Try::with(&strange).connect(&s).await.0.is_none(), "unknown");
+    let none = Try {
+        key: None,
+        ..Try::with(&mine)
+    };
+    assert!(none.connect(&s).await.0.is_none(), "no key");
+    // knowing the public key is not enough
+    let copied = Try {
+        key: Some((&mine, &strange)),
+        ..Try::with(&mine)
+    };
+    assert!(copied.connect(&s).await.0.is_none(), "copied public key");
+    // whoever does not know the name does not even see the server's key
+    for name in ["example.org", "127.0.0.1"] {
+        let t = Try {
+            name,
+            ..Try::with(&mine)
+        };
+        let (c, seen) = t.connect(&s).await;
+        assert!(c.is_none() && seen.is_none(), "{name}");
+    }
+    // nothing weaker is negotiated
+    let mut p = aws_lc_rs::default_provider();
+    p.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+    let weaker = Try {
+        provider: p,
+        ..Try::with(&mine)
+    };
+    assert!(weaker.connect(&s).await.0.is_none(), "classic key exchange");
+    // plain HTTP is not answered
+    let mut t = TcpStream::connect(s.addr).await.unwrap();
+    t.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let mut b = vec![];
+    let _ = t.read_to_end(&mut b).await;
+    assert!(!b.starts_with(b"HTTP"));
+}
+
+#[tokio::test]
+async fn tokens_work_on_their_own_port_only() {
+    let s = server().await;
+    let (a, b) = (phone(), phone());
+    let (ta, tb) = (pair_up(&s, &a).await, pair_up(&s, &b).await);
+    let (_, j) = general(
+        &s,
+        "POST",
+        "/api/token/",
+        "",
+        json!({"username": "admin", "password": "pw"}),
+    )
+    .await;
+    assert!(j["phone"].is_null());
+    let ordinary = format!("Authorization: Token {}", j["token"].as_str().unwrap());
+    let doc = "/api/documents/";
+    assert_eq!(general(&s, "GET", doc, &ordinary, Value::Null).await.0, 200);
+    assert_eq!(general(&s, "GET", doc, &ta, Value::Null).await.0, 401);
+
+    let mut c = Try::with(&a).connect(&s).await.0.unwrap();
+    assert_eq!(ask(&mut c, "GET", doc, &ta).await, 200);
+    let basic = format!("Authorization: Basic {}", crate::enc::b64("admin:pw"));
+    for other in [&tb, &ordinary, &basic, "X-Nothing: 1"] {
+        assert_eq!(ask(&mut c, "GET", doc, other).await, 401, "{other}");
+    }
+    let key = crate::auth::create_session(&s.st.pool, 1, "", "")
+        .await
+        .unwrap();
+    let cookie = format!("Cookie: wp_session={key}");
+    assert_eq!(general(&s, "GET", doc, &cookie, Value::Null).await.0, 200);
+    assert_eq!(ask(&mut c, "GET", doc, &cookie).await, 401);
+}
+
+#[tokio::test]
+async fn a_removed_phone_is_out_at_once() {
+    let s = server().await;
+    let (a, b) = (phone(), phone());
+    let (ta, tb) = (pair_up(&s, &a).await, pair_up(&s, &b).await);
+    let mut open = Try::with(&a).connect(&s).await.0.unwrap();
+    assert_eq!(ask(&mut open, "GET", "/api/tasks/", &ta).await, 200);
+
+    let me = format!("Authorization: Basic {}", crate::enc::b64("admin:pw"));
+    let (_, j) = general(&s, "GET", "/api/profile/phones/", &me, Value::Null).await;
+    let l = j["phones"].as_array().unwrap();
+    assert_eq!((l.len(), &l[0]["name"]), (2, &json!("Pixel")));
+    let fp = fingerprint(&a.spki).unwrap();
+    let id = l.iter().find(|p| p["key"] == fp).unwrap()["id"].clone();
+    let path = format!("/api/profile/phones/{}/", id.as_str().unwrap());
+    // nobody else's
+    crate::auth::create_user(&s.st.pool, "carl", "pw", false)
+        .await
+        .unwrap();
+    let carl = format!("Authorization: Basic {}", crate::enc::b64("carl:pw"));
+    assert_eq!(
+        general(&s, "DELETE", &path, &carl, Value::Null).await.0,
+        404
+    );
+    assert_eq!(general(&s, "DELETE", &path, &me, Value::Null).await.0, 204);
+
+    assert_eq!(ask(&mut open, "GET", "/api/tasks/", &ta).await, 401);
+    assert!(Try::with(&a).connect(&s).await.0.is_none());
+
+    // not used for long, or of a switched-off account: out as well
+    assert!(Try::with(&b).connect(&s).await.0.is_some());
+    let set = async |sql: &str| {
+        crate::sql::query(sql).execute(&s.st.pool).await.unwrap();
+    };
+    set("UPDATE users SET is_active = 0").await;
+    assert!(Try::with(&b).connect(&s).await.0.is_none());
+    set("UPDATE users SET is_active = 1").await;
+    let mut c = Try::with(&b).connect(&s).await.0.unwrap();
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &tb).await, 200);
+    set("UPDATE tokens SET created = '2020-01-01T00:00:00+00:00', last_used = ''").await;
+    assert!(Try::with(&b).connect(&s).await.0.is_none());
+}
+
+#[tokio::test]
+async fn the_phone_port_serves_the_library_only() {
+    let s = server().await;
+    let p = phone();
+    let t = pair_up(&s, &p).await;
+    let mut c = Try::with(&p).connect(&s).await.0.unwrap();
+    for (m, path) in [
+        ("GET", "/"),
+        ("GET", "/healthz"),
+        ("GET", "/share/abc"),
+        ("GET", "/api/"),
+        ("POST", "/api/token/"),
+        ("POST", "/api/auth/login/"),
+        ("GET", "/api/users/"),
+        ("GET", "/api/backup/local/"),
+        ("GET", "/api/backup/pbs/key/download/"),
+        ("POST", "/api/profile/generate_auth_token/"),
+        ("GET", "/api/profile/phones/"),
+        ("GET", "/api/config/"),
+        ("DELETE", "/api/tags/1/"),
+        ("GET", "/api/documents/../users/"),
+        ("GET", "/api/documents/1/history/"),
+        ("GET", "//api/users/"),
+    ] {
+        assert_eq!(ask(&mut c, m, path, &t).await, 404, "{m} {path}");
+    }
+    for k in [
+        "tags",
+        "correspondents",
+        "document_types",
+        "storage_paths",
+        "custom_fields",
+        "saved_views",
+        "tasks",
+    ] {
+        assert_eq!(ask(&mut c, "GET", &format!("/api/{k}/"), &t).await, 200);
+    }
+}
+
+#[tokio::test]
+async fn a_router_without_the_connections_key_answers_nothing() {
+    let s = server().await;
+    let app = guarded(crate::api::router(s.st.clone()));
+    let r = axum::http::Request::get("/api/documents/")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(app.oneshot(r).await.unwrap().status(), 403);
+}
+
+#[tokio::test]
+async fn a_new_server_key_forgets_the_phones() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = server().await;
+    let f = key_file(&s.st.cfg);
+    assert_eq!(
+        std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    pair_up(&s, &phone()).await;
+    let old = server_fingerprint(&s.st.cfg).unwrap();
+    ensure_key(&s.st.pool, &s.st.cfg).await.unwrap();
+    assert_eq!(old, server_fingerprint(&s.st.cfg).unwrap());
+    assert_eq!(list(&s.st.pool, None).await.unwrap().len(), 1);
+    std::fs::remove_file(&f).unwrap();
+    ensure_key(&s.st.pool, &s.st.cfg).await.unwrap();
+    assert_ne!(old, server_fingerprint(&s.st.cfg).unwrap());
+    assert!(list(&s.st.pool, None).await.unwrap().is_empty());
+    std::fs::write(&f, b"junk").unwrap();
+    assert!(read_key(&s.st.cfg).is_err());
+}
+
+#[tokio::test]
+async fn pairing_needs_the_whole_sign_in() {
+    let s = server().await;
+    let p = phone();
+    let key = crate::enc::b64(&p.spki);
+    for (pw, key) in [("wrong", key.as_str()), ("pw", "AAAA"), ("pw", "")] {
+        let b = json!({"username": "admin", "password": pw, "phone": {"key": key}});
+        assert_eq!(general(&s, "POST", "/api/token/", "", b).await.0, 400);
+    }
+    assert!(list(&s.st.pool, None).await.unwrap().is_empty());
+    // again with the same key: one phone, and only the newest token
+    let old = pair_up(&s, &p).await;
+    let new = pair_up(&s, &p).await;
+    assert_eq!(list(&s.st.pool, None).await.unwrap().len(), 1);
+    let mut c = Try::with(&p).connect(&s).await.0.unwrap();
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &old).await, 401);
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &new).await, 200);
+}
+
+#[test]
+fn half_a_configuration_is_refused() {
+    let d = |p: &str, a: Option<&str>| Door::new("0.0.0.0", p, a, "8000");
+    let ok = d("8443", Some("Phone.example.org")).unwrap();
+    assert_eq!(
+        (ok.bind.as_str(), ok.host.as_str(), ok.url.as_str()),
+        ("0.0.0.0:8443", HOST, "https://phone.example.org")
+    );
+    assert_eq!(d("8443", Some("a.b:9443")).unwrap().url, "https://a.b:9443");
+    assert_eq!(d("8443", Some("a.b:443")).unwrap().url, "https://a.b");
+    assert!(d("8443", Some("[2001:db8::1]:9443")).is_ok());
+    for (p, a) in [
+        ("8443", None),
+        ("8000", Some("a.b")),
+        ("0", Some("a.b")),
+        ("x", Some("a.b")),
+        ("8443", Some("https://a.b")),
+        ("8443", Some("a.b/x")),
+        ("8443", Some("me@a.b")),
+        ("8443", Some("a.b:99999")),
+    ] {
+        assert!(d(p, a).is_err(), "{p} {a:?}");
+    }
+}

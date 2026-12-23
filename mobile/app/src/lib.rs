@@ -10,11 +10,11 @@ pub mod viewer;
 mod android;
 
 use std::{path::Path, sync::Arc};
-use whitepaper_mobile_core::Engine;
+use whitepaper_mobile_core::{Engine, door::PhoneKey};
 
 /// The one engine of this process, telling the screen, if there is one, how a sync goes.
 /// Call it once: it also clears away what an interruption left behind.
-pub fn engine(dir: &Path) -> Arc<Engine> {
+pub fn engine(dir: &Path, key: Option<Arc<dyn PhoneKey>>) -> Arc<Engine> {
     if let Ok(s) = whitepaper_mobile_core::Store::open(dir) {
         let _ = s.sweep();
     }
@@ -32,11 +32,13 @@ pub fn engine(dir: &Path) -> Arc<Engine> {
             let _ = std::fs::remove_file(f.path());
         }
     }
-    Arc::new(Engine::new(
+    let mut e = Engine::new(
         dir,
         Box::new(|p| {
             let p = p.clone();
             ctl::on_screen(move |c| c.show_progress(&p));
         }),
-    ))
+    );
+    e.key = key;
+    Arc::new(e)
 }

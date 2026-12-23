@@ -47,6 +47,8 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
 * **Safety**: if the server suddenly lacks most documents (e.g. it was set up anew), the phone keeps its copy and asks.
   On a phone without any free space the documents stay readable. A certificate the phone does not know is used only after you compared its fingerprint.
 
+* **Without a VPN**: paired with the server, the phone connects through a port of its own that lets in nobody else ([below](#phones-without-a-vpn)).
+
 Known limits: the app has no screen reader (TalkBack) support, because its UI toolkit has none on Android yet; background work runs
 when Android allows it, which some manufacturers delay; custom field editing, PDF tools and administration are in the web UI, as are saved views with custom field conditions or search operators.
 
@@ -84,13 +86,48 @@ its files (media volume). Mail rules and workflows are not imported, and nested 
 
 ## CLI
 
-`serve` · `import <export dir, ZIP file or phone backup>` · `export <dir>` · `reindex` · `user create|passwd|reset-mfa` · `backup run|list|verify|key` · `restore`
+`serve` · `phone list|remove <id|all>` · `import <export dir, ZIP file or phone backup>` · `export <dir>` · `reindex` · `user create|passwd|reset-mfa` · `backup run|list|verify|key` · `restore`
 
 ## Configuration
 
 `PAPERLESS_*` environment variables (`WHITEPAPER_*` aliases): `DATA_DIR`, `MEDIA_ROOT`, `CONSUMPTION_DIR`, `PORT`,
-`ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_LANGUAGE` (e.g. `deu+eng`), `FILENAME_FORMAT`, `TASK_WORKERS`,
+`MTLS_PORT`, `MTLS_ADDRESS`, `MTLS_BIND_ADDR`, `ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_LANGUAGE` (e.g. `deu+eng`), `FILENAME_FORMAT`, `TASK_WORKERS`,
 `PDFIUM_LIB`, `BACKUP_DIR`, `BACKUP_PBS_REPOSITORY`, `BACKUP_PBS_FINGERPRINT`, `BACKUP_PBS_PASSWORD[_FILE]`, `BACKUP_PASSPHRASE[_FILE]`, `CONSUMER_RECURSIVE`, `CONSUMER_SUBDIRS_AS_TAGS`, `CONSUMER_IGNORE_PATTERNS`, `EMPTY_TRASH_DELAY`. Invalid values fail startup with a precise message.
+
+## Phones without a VPN
+
+Keep whitepaper itself (web UI, API, share links) inside your VPN and make only a second port public, which speaks mutual TLS with
+phones you paired and refuses everyone else before a single byte of HTTP is read.
+
+| | general port (`PAPERLESS_PORT`, 8000) | phone port (`PAPERLESS_MTLS_PORT`, off by default) |
+|---|---|---|
+| reachable from | VPN / home network only | the internet |
+| lets in | browser sessions, tokens, passwords | paired phones: their key **and** that phone's own token |
+| serves | everything | what the app needs; no sign-in, accounts, settings, backups, share links or web pages |
+
+**Set up**
+
+1. Set `PAPERLESS_MTLS_PORT=8443` and `PAPERLESS_MTLS_ADDRESS=phone.example.org` (the public name, with `:port` if it is not 443).
+2. Forward that name to the port **without ending TLS**. With Traefik that is a TCP router with `tls.passthrough=true`;
+   [`compose.traefik.yaml`](compose.traefik.yaml) has it, together with the VPN-only router for the web UI. A proxy that ends TLS
+   (an ordinary HTTP router, Cloudflare's proxy) cannot work, by design.
+3. At home or over the VPN, sign in with the app at the *internal* `https://` address, once, with password and second factor. From then
+   on the app uses the public name only, and the VPN is no longer needed. A phone that was signed in before has to sign out and in again.
+
+**How it is protected**
+
+* The phone makes its key inside Android's key store (in a separate security chip where there is one). It cannot be exported. The server
+  keeps the public half, the phone keeps the fingerprint of the server's key; each accepts exactly the other. There is no certificate
+  authority that could be stolen or tricked.
+* TLS 1.3 with a post-quantum hybrid key exchange (X25519MLKEM768) and nothing else, no session resumption. Without the right name
+  (SNI) the server does not even show its key.
+* A stolen token is useless without the phone, on both ports. A phone cannot get a token, change a password or reach administration.
+* **Settings → Security → Paired phones** or `whitepaper phone remove <id>` shuts a phone out at once, open connections included. Phones
+  not used for 90 days are forgotten.
+* The server's key is `phone-port.key` in the data directory. It is not in backups: after a restore, pair the phones again.
+
+What remains: whoever holds an unlocked phone sees what is on it, so use a screen lock and remove lost phones; the public port can be
+flooded like any other. Turn on two-factor authentication, as it also guards pairing.
 
 ## Testing
 

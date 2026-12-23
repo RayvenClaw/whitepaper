@@ -354,6 +354,8 @@ pub fn router(st: AppState) -> Router {
             "/api/profile/sessions/",
             get(account::sessions_list).delete(account::sessions_revoke_others),
         )
+        .route("/api/profile/phones/", get(misc::phones_list))
+        .route("/api/profile/phones/{id}/", delete(misc::phone_remove))
         .route(
             "/api/profile/sessions/{id}/",
             delete(account::session_revoke),

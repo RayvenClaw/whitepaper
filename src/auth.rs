@@ -228,15 +228,22 @@ impl FromRequestParts<AppState> for AuthUser {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
+        // set by the phone port only: the key the connection was made with
+        let phone = parts.extensions.get::<crate::phone::PhoneKey>().cloned();
         let uid = if let Some(key) = header_val
             .strip_prefix("Token ")
             .or_else(|| header_val.strip_prefix("token "))
         {
             let h = token_hash(key.trim());
-            let row = crate::sql::query("SELECT user_id, last_used FROM tokens WHERE key_hash = ?")
-                .bind(&h)
-                .fetch_optional(&state.pool)
-                .await?;
+            // a phone's token is worth nothing without the phone's key, and no other token works on
+            // its port (`IS` also compares NULL)
+            let row = crate::sql::query(
+                "SELECT user_id, last_used FROM tokens WHERE key_hash = ? AND phone_key IS ?",
+            )
+            .bind(&h)
+            .bind(phone.map(|p| p.0))
+            .fetch_optional(&state.pool)
+            .await?;
             match row {
                 Some(r) => {
                     // to the day is enough to tell which ones are still in use
@@ -254,6 +261,8 @@ impl FromRequestParts<AppState> for AuthUser {
                 }
                 None => None,
             }
+        } else if phone.is_some() {
+            None // neither passwords nor browser sessions
         } else if let Some(b64) = header_val.strip_prefix("Basic ") {
             let decoded =
                 crate::enc::b64_decode(b64.trim()).and_then(|b| String::from_utf8(b).ok());

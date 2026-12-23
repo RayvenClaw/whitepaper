@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub bind: String,
+    /// The port for phones with their own key, if there is one.
+    pub phone: Option<crate::phone::Door>,
     pub data_dir: PathBuf,
     pub media_root: PathBuf,
     pub consumption_dir: PathBuf,
@@ -68,6 +70,19 @@ impl Config {
         };
         let port = var("PAPERLESS_PORT").unwrap_or_else(|| "8000".into());
         let bind = var("PAPERLESS_BIND_ADDR").unwrap_or_else(|| "0.0.0.0".into());
+        let phone = match (var("PAPERLESS_MTLS_PORT"), var("PAPERLESS_MTLS_ADDRESS")) {
+            (Some(p), address) => Some(crate::phone::Door::new(
+                &var("PAPERLESS_MTLS_BIND_ADDR").unwrap_or_else(|| bind.clone()),
+                &p,
+                address.as_deref(),
+                &port,
+            )?),
+            // half a configuration must not pass for a working one
+            (None, Some(_)) => {
+                bail!("PAPERLESS_MTLS_ADDRESS is set, but PAPERLESS_MTLS_PORT is not")
+            }
+            (None, None) => None,
+        };
         let task_workers = match var("PAPERLESS_TASK_WORKERS") {
             Some(v) => v.parse().map_err(|_| {
                 anyhow::anyhow!("PAPERLESS_TASK_WORKERS={v:?}: expected a positive integer")
@@ -77,6 +92,7 @@ impl Config {
         .max(1);
         Ok(Self {
             bind: format!("{bind}:{port}"),
+            phone,
             data_dir,
             media_root,
             consumption_dir,

@@ -20,6 +20,7 @@ mod mime;
 mod ocr;
 mod pdfgen;
 mod pdfops;
+mod phone;
 mod render;
 mod search;
 mod serve;
@@ -108,6 +109,11 @@ enum Cmd {
     },
     /// Rebuild the full-text index
     Reindex,
+    /// List or remove phones that may use the mTLS port
+    Phone {
+        #[command(subcommand)]
+        action: PhoneCmd,
+    },
     /// Manage users
     User {
         #[command(subcommand)]
@@ -146,6 +152,14 @@ enum KeyCmd {
     Show,
     /// Import an existing Proxmox key file
     Import { file: std::path::PathBuf },
+}
+
+#[derive(Subcommand)]
+enum PhoneCmd {
+    /// List paired phones
+    List,
+    /// Shut a phone out, at once; "all" for every phone
+    Remove { id: String },
 }
 
 #[derive(Subcommand)]
@@ -218,6 +232,24 @@ async fn main() -> Result<()> {
             api::import::clean_up(&st.cfg);
             ingest::spawn_background(st.clone());
             backup::spawn_scheduler(st.clone());
+            let phones = match &st.cfg.phone {
+                Some(door) => {
+                    let l = phone::listen(&st.pool, &st.cfg, door).await?;
+                    tracing::info!(
+                        "phone port (mTLS) listening on {} as {}",
+                        door.bind,
+                        door.url
+                    );
+                    let app = phone::guarded(api::router(st.clone()))
+                        .layer(tower_http::compression::CompressionLayer::new())
+                        .layer(tower_http::trace::TraceLayer::new_for_http());
+                    Some((
+                        l,
+                        tower::util::MapRequestLayer::new(rewrite_slash).layer(app),
+                    ))
+                }
+                None => None,
+            };
             let app: Router = api::router(st.clone())
                 .fallback(ui::serve)
                 .layer(tower_http::compression::CompressionLayer::new())
@@ -232,12 +264,24 @@ async fn main() -> Result<()> {
                     .unwrap_or_default(),
                 st.cfg.bind
             );
-            axum::serve(
+            let general = axum::serve(
                 listener,
                 axum::ServiceExt::<Request>::into_make_service(app),
             )
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
+            .with_graceful_shutdown(shutdown_signal());
+            match phones {
+                None => general.await?,
+                Some((l, app)) => {
+                    let phones = axum::serve(
+                        l,
+                        axum::ServiceExt::<Request>::into_make_service_with_connect_info::<
+                            phone::PhoneKey,
+                        >(app),
+                    )
+                    .with_graceful_shutdown(shutdown_signal());
+                    tokio::try_join!(general.into_future(), phones.into_future())?;
+                }
+            }
         }
         Cmd::Healthcheck => {
             let cfg = config::Config::from_env()?;
@@ -361,6 +405,25 @@ async fn main() -> Result<()> {
                 "reindexed {} documents",
                 search::rebuild_all(&st.pool).await?
             );
+        }
+        Cmd::Phone { action } => {
+            let st = state_from_env().await?;
+            match action {
+                PhoneCmd::List => {
+                    for p in phone::list(&st.pool, None).await? {
+                        println!(
+                            "{}  {}  {}  last used {}",
+                            p.id, p.user, p.name, p.last_used
+                        );
+                    }
+                }
+                PhoneCmd::Remove { id } => {
+                    let n =
+                        phone::remove(&st.pool, None, (id != "all").then_some(id.as_str())).await?;
+                    anyhow::ensure!(n > 0, "no such phone");
+                    println!("{n} removed");
+                }
+            }
         }
         Cmd::User { action } => {
             let st = state_from_env().await?;

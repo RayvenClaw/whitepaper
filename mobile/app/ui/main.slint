@@ -230,6 +230,7 @@ export global Ui {
 
     // settings
     in property <string> account;
+    in property <string> door;
     in property <string> last-sync;
     in property <string> storage;
     in property <bool> keep-all: true;
@@ -1360,6 +1361,7 @@ component SettingsPage inherits VerticalLayout {
         Card {
             Heading { text: "Server"; }
             Label { text: Ui.account; accessible-role: text; accessible-label: self.text; }
+            if Ui.door != "": Muted { text: Ui.door; }
             Muted { text: Ui.last-sync; }
             Button { text: Ui.syncing ? "Syncing…" : "Sync now"; icon: Icons.sync; enabled: !Ui.syncing; clicked => { Ui.sync(); } }
         }

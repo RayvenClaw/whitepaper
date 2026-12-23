@@ -1,0 +1,48 @@
+# whitepaper behind Traefik: the web UI and API only for the VPN, and one public name for paired phones.
+#   docker compose -f compose.prod.yaml -f compose.traefik.yaml up -d
+#
+# If phones reach whitepaper on a port other than 443, PAPERLESS_MTLS_ADDRESS has it (name:port) and
+# WHITEPAPER_PHONE_HOST must be the bare name.
+#
+# Traefik needs two entry points. `vpn` must be bound to the VPN address only; that, not the allow
+# list below, is the real wall. In Traefik's own configuration:
+#   command:
+#     - --entrypoints.websecure.address=:443
+#     - --entrypoints.vpn.address=:8444
+#   ports:
+#     - "203.0.113.5:443:443"      # public address
+#     - "10.8.0.1:443:8444"        # VPN address
+name: whitepaper
+
+services:
+  whitepaper:
+    ports: !reset []   # nothing is published on the host; Traefik reaches it over the network below
+    networks: [traefik]
+    environment:
+      PAPERLESS_MTLS_PORT: ${PAPERLESS_MTLS_PORT:-8443}
+      PAPERLESS_MTLS_ADDRESS: ${PAPERLESS_MTLS_ADDRESS:?set PAPERLESS_MTLS_ADDRESS in .env}
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: ${TRAEFIK_NETWORK:-traefik}
+
+      # Web UI and API: entry point `vpn`, never `websecure`.
+      traefik.http.routers.whitepaper.entrypoints: vpn
+      traefik.http.routers.whitepaper.rule: Host(`${WHITEPAPER_HOST:?set WHITEPAPER_HOST in .env}`)
+      traefik.http.routers.whitepaper.tls: "true"
+      traefik.http.routers.whitepaper.middlewares: whitepaper-vpn
+      traefik.http.routers.whitepaper.service: whitepaper
+      traefik.http.middlewares.whitepaper-vpn.ipallowlist.sourcerange: ${WHITEPAPER_VPN_RANGE:?set WHITEPAPER_VPN_RANGE in .env}
+      traefik.http.services.whitepaper.loadbalancer.server.port: "8000"
+
+      # Paired phones: handed through encrypted. Traefik must not end this TLS connection: only
+      # whitepaper can check the phone's key, and only the phone can check whitepaper's.
+      traefik.tcp.routers.whitepaper-phone.entrypoints: websecure
+      traefik.tcp.routers.whitepaper-phone.rule: HostSNI(`${WHITEPAPER_PHONE_HOST:-${PAPERLESS_MTLS_ADDRESS}}`)
+      traefik.tcp.routers.whitepaper-phone.tls.passthrough: "true"
+      traefik.tcp.routers.whitepaper-phone.service: whitepaper-phone
+      traefik.tcp.services.whitepaper-phone.loadbalancer.server.port: ${PAPERLESS_MTLS_PORT:-8443}
+
+networks:
+  traefik:
+    external: true
+    name: ${TRAEFIK_NETWORK:-traefik}
