@@ -491,7 +491,8 @@ impl Store {
         for e in std::fs::read_dir(&self.dir)?.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             let other_library = name.starts_with("library-") && e.path() != root;
-            if (other_library || name == "staging") && e.path().is_dir() {
+            let gate = name.starts_with(crate::gate::DIR);
+            if (other_library || gate || name == "staging") && e.path().is_dir() {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }

@@ -32,4 +32,11 @@ entry=$(echo "$page" | grep -o 'assets/index-[A-Za-z0-9_-]*\.js' | head -n 1)
 [ "$(status "$base/$entry")" = 200 ] || fail "$entry not served"
 echo "ok   GET / serves the GUI and its entry chunk"
 
+phones=$(wget -q -O- --header "Authorization: Token $token" "$base/api/profile/phones/")
+echo "$phones" | grep -q '"address":"https://phone.example.org"' || fail "the phone port is not set up: $phones"
+answer=$(printf 'GET /healthz HTTP/1.0\r\n\r\n' | nc -w 3 whitepaper 8443 | tr -d '\0' || true)
+case $answer in *HTTP/*) fail "the phone port answers plain HTTP" ;; esac
+nc -z -w 3 whitepaper 8443 || fail "nothing listens on the phone port"
+echo "ok   the phone port listens and answers no stranger"
+
 echo "smoke: all checks passed"

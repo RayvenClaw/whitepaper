@@ -133,9 +133,7 @@ pub async fn bulk_edit(
         .as_str()
         .ok_or_else(|| ApiError::Fields(json!({"method": ["This field is required."]})))?;
     // the app changes labels this way; permissions, merging and the like are not for the phone port
-    if phone.is_some() && method != "modify_tags" {
-        return Err(ApiError::forbidden());
-    }
+    crate::phone::only_inside(&phone, method != "modify_tags")?;
     let docs = resolve_selection(&st, &u, &b).await?;
     let params = b.get("parameters").cloned().unwrap_or_else(|| json!({}));
     let r = execute(&st, &u, method, docs, params).await?;

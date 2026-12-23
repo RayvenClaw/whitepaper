@@ -112,7 +112,7 @@ impl ServerCertVerifier for Curious {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        *self.0.lock().unwrap() = fingerprint(key);
+        *self.0.lock().unwrap() = Some(hex(Sha256::digest(key)));
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -137,7 +137,10 @@ impl ServerCertVerifier for Curious {
         )
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        vec![
+            SignatureScheme::ML_DSA_87,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+        ]
     }
     fn requires_raw_public_keys(&self) -> bool {
         true
@@ -156,7 +159,7 @@ impl<'a> Try<'a> {
     fn with(p: &'a Phone) -> Self {
         Try {
             name: HOST,
-            provider: aws_lc_rs::default_provider(),
+            provider: provider(),
             key: Some((p, p)),
         }
     }
@@ -249,6 +252,24 @@ async fn general(s: &Server, method: &str, path: &str, auth: &str, body: Value) 
 }
 
 async fn pair_up(s: &Server, p: &Phone) -> String {
+    let token = sign_in(s, p).await;
+    approve(&s.st.pool, &s.st.cfg, &code_of(s, p, &token))
+        .await
+        .unwrap();
+    token
+}
+
+/// What the phone shows.
+fn code_of(s: &Server, p: &Phone, token: &str) -> String {
+    pairing(
+        &server_fingerprint(&s.st.cfg).unwrap(),
+        &fingerprint(&p.spki).unwrap(),
+        &token_hash(token.rsplit(' ').next().unwrap()),
+    )
+    .code
+}
+
+async fn sign_in(s: &Server, p: &Phone) -> String {
     let (st, j) = general(
         s,
         "POST",
@@ -299,13 +320,20 @@ async fn only_a_paired_phone_gets_in() {
         assert!(c.is_none() && seen.is_none(), "{name}");
     }
     // nothing weaker is negotiated
-    let mut p = aws_lc_rs::default_provider();
-    p.kx_groups = vec![aws_lc_rs::kx_group::X25519];
-    let weaker = Try {
-        provider: p,
-        ..Try::with(&mine)
-    };
-    assert!(weaker.connect(&s).await.0.is_none(), "classic key exchange");
+    use super::aws_lc_rs::{cipher_suite, kx_group};
+    for g in [
+        kx_group::X25519,
+        kx_group::SECP384R1,
+        kx_group::X25519MLKEM768,
+        kx_group::MLKEM1024,
+    ] {
+        let mut weaker = Try::with(&mine);
+        weaker.provider.kx_groups = vec![g];
+        assert!(weaker.connect(&s).await.0.is_none(), "{:?}", g.name());
+    }
+    let mut weaker = Try::with(&mine);
+    weaker.provider.cipher_suites = vec![cipher_suite::TLS13_AES_128_GCM_SHA256];
+    assert!(weaker.connect(&s).await.0.is_none(), "AES-128");
     // plain HTTP is not answered
     let mut t = TcpStream::connect(s.addr).await.unwrap();
     t.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -463,6 +491,53 @@ async fn bulk_edits_from_a_phone_change_labels_only() {
 }
 
 #[tokio::test]
+async fn a_phone_destroys_nothing_and_hands_nothing_over() {
+    let s = server().await;
+    let p = phone();
+    let t = pair_up(&s, &p).await;
+    let mut c = Try::with(&p).connect(&s).await.0.unwrap();
+    crate::sql::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename, owner_id) VALUES (1,'t','','text/plain','c','2024-01-01','2024-01-01','2024-01-01','1',1)")
+        .execute(&s.st.pool).await.unwrap();
+    let doc = "/api/documents/1/";
+    for (b, status) in [
+        (json!({"title": "new"}), 200),
+        (json!({"owner": null}), 403),
+        (json!({"title": "x", "set_permissions": {}}), 403),
+    ] {
+        let r = ask_with(&mut c, "PATCH", doc, &t, &b.to_string()).await;
+        assert_eq!(r, status, "{b}");
+    }
+    assert_eq!(ask(&mut c, "DELETE", doc, &t).await, 204);
+    for (b, status) in [
+        (json!({"action": "empty"}), 403),
+        (json!({"action": "empty", "documents": [1]}), 403),
+        (json!({"action": "restore", "documents": [1]}), 200),
+    ] {
+        let r = ask_with(&mut c, "POST", "/api/trash/", &t, &b.to_string()).await;
+        assert_eq!(r, status, "{b}");
+    }
+    assert_eq!(ask(&mut c, "GET", doc, &t).await, 200);
+}
+
+#[tokio::test]
+async fn silent_strangers_do_not_keep_a_phone_out() {
+    let s = server().await;
+    let p = phone();
+    let t = pair_up(&s, &p).await;
+    let mut known = Try::with(&p).connect(&s).await.0.unwrap();
+    let mut silent = vec![];
+    for _ in 0..HANDSHAKES * 2 {
+        silent.push(TcpStream::connect(s.addr).await.unwrap());
+    }
+    let mut c = Try::with(&p).connect(&s).await.0.expect("got through");
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &t).await, 200);
+    assert_eq!(ask(&mut known, "GET", "/api/tasks/", &t).await, 200);
+    // the first of them had to go
+    let n = tokio::time::timeout(Duration::from_secs(2), silent[0].read(&mut [0u8; 1])).await;
+    assert!(!matches!(n, Err(_) | Ok(Ok(1..))));
+}
+
+#[tokio::test]
 async fn a_router_without_the_connections_key_answers_nothing() {
     let s = server().await;
     let app = guarded(crate::api::router(s.st.clone()));
@@ -511,6 +586,58 @@ async fn pairing_needs_the_whole_sign_in() {
     let mut c = Try::with(&p).connect(&s).await.0.unwrap();
     assert_eq!(ask(&mut c, "GET", "/api/tasks/", &old).await, 401);
     assert_eq!(ask(&mut c, "GET", "/api/tasks/", &new).await, 200);
+}
+
+#[tokio::test]
+async fn nobody_gets_in_before_the_console_approved() {
+    let s = server().await;
+    let (p, other) = (phone(), phone());
+    let t = sign_in(&s, &p).await;
+    assert!(Try::with(&p).connect(&s).await.0.is_none(), "waits");
+    // a key exchanged on the way gives another code, and so do another token and another server
+    let code = code_of(&s, &p, &t);
+    for wrong in [
+        code_of(&s, &other, &t),
+        code_of(&s, &p, "Token x"),
+        pairing(&"0".repeat(64), &fingerprint(&p.spki).unwrap(), "x").code,
+        String::new(),
+        code[..19].to_string(),
+    ] {
+        assert!(approve(&s.st.pool, &s.st.cfg, &wrong).await.is_err());
+    }
+    assert!(Try::with(&p).connect(&s).await.0.is_none());
+    // typed as people type
+    let typed = format!(" {}-{} ", code[..4].to_lowercase(), &code[4..]);
+    let (name, user, _) = approve(&s.st.pool, &s.st.cfg, &typed).await.unwrap();
+    assert_eq!((name.as_str(), user.as_str()), ("Pixel", "admin"));
+    let mut c = Try::with(&p).connect(&s).await.0.unwrap();
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &t).await, 200);
+    // a code works once
+    assert!(approve(&s.st.pool, &s.st.cfg, &code).await.is_err());
+
+    // someone who knows the password signs in with this phone's key: the phone works on
+    let again = sign_in(&s, &p).await;
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &again).await, 401);
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &t).await, 200);
+
+    // too late
+    let late = sign_in(&s, &other).await;
+    crate::sql::query("UPDATE tokens SET created = '2026-01-01T00:00:00+00:00' WHERE phone_ok = 0")
+        .execute(&s.st.pool)
+        .await
+        .unwrap();
+    let code = code_of(&s, &other, &late);
+    assert!(approve(&s.st.pool, &s.st.cfg, &code).await.is_err());
+}
+
+/// The app makes the same of the same (mobile/core/src/door.rs has this test too).
+#[test]
+fn both_sides_agree_on_the_code() {
+    let p = pairing(&"ab".repeat(32), &"cd".repeat(32), &token_hash("tok"));
+    assert_eq!(
+        (p.code.as_str(), p.answer.as_str()),
+        ("4IE3UVUW3DX5X5PMLIQ3", "081795")
+    );
 }
 
 #[test]

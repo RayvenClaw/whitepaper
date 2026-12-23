@@ -1,21 +1,32 @@
 //! The phone port: the only door meant to face the internet.
 //!
-//! Mutual TLS where both sides know the other's exact key. The server has one key, made on its first
-//! start; every phone makes its own (in Android's key store, where it cannot be copied out). They
-//! exchange the public halves once, during a sign-in on the *general* port, which is reachable only
-//! from inside. After that the phone talks to nobody but the holder of the server's key, and the
-//! server to nobody but holders of a registered phone's key.
+//! In front of it stands a reverse proxy with a public certificate. The phone checks three things, one
+//! after the other, and goes on only if each is right:
+//!
+//! 1. TLS to the proxy: its certificate, for its name, from an authority the phone trusts.
+//! 2. Inside that connection, TLS to this port: the server's own key, which the phone got when it was paired.
+//! 3. Then it shows its key, and once the server accepted that, sends its token.
+//!
+//! Nobody but the phone knows the whole chain. The proxy forwards bytes it cannot read and never learns
+//! which phone it was; whitepaper knows neither the proxy's key nor that there is a proxy.
 //!
 //! * The keys themselves are compared (RFC 7250 raw public keys): no authority whose theft or mistake
 //!   would let others in, no names or dates to get wrong, and no certificate of a stranger is parsed.
-//! * TLS 1.3 only, one hybrid post-quantum key exchange, one signature algorithm, no resumption
-//!   (which would skip the check of the key), no early data.
+//! * TLS 1.3 only, with exactly one choice of everything: key exchange with ML-KEM-1024 and P-384 (both
+//!   would have to be broken), AES-256-GCM, and a server key of ML-DSA-87. Phones sign with P-256, as
+//!   their key chips can do nothing newer; the token, more than 150 random bits inside this connection, is what a
+//!   quantum computer could not make up for. No resumption (it would skip the check of the key), no
+//!   early data.
 //! * A stranger gets as far as the handshake; no byte of HTTP of theirs is ever read.
 //! * Behind it, only what the app needs is served (`allowed`), and only to a token of that very phone.
-use crate::{auth::token_hash, config::Config, enc::hex, sql::Pool};
+//!
+//! Pairing happens on the general port, through whatever stands in front of that. So that nothing there
+//! can exchange a key, phone and server derive a code from both keys and the token. It is typed from the
+//! phone into the server's console, and the console's answer into the phone (`Pairing`).
+use crate::{auth::token_hash, config::Config, enc::hex, error::ApiError, sql::Pool};
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Router,
+    Extension, Router,
     extract::{ConnectInfo, Request, connect_info::Connected},
     http::{Method, StatusCode},
     middleware::{self, Next},
@@ -37,10 +48,16 @@ use rustls::{
     sign::CertifiedKey,
 };
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, io::Write, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Write,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc},
+    sync::mpsc,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
 
@@ -113,7 +130,7 @@ pub fn fingerprint(spki: &[u8]) -> Option<String> {
 
 // ---- the server's key ----
 
-const KEY_FILE: &str = "phone-port.key";
+pub const KEY_FILE: &str = "phone-port.mldsa87.key";
 
 fn key_file(cfg: &Config) -> PathBuf {
     cfg.data_dir.join(KEY_FILE)
@@ -131,9 +148,9 @@ pub fn drop_key(data_dir: &std::path::Path) -> std::io::Result<()> {
 fn read_key(cfg: &Config) -> Result<Arc<dyn rustls::sign::SigningKey>> {
     let f = key_file(cfg);
     let der = std::fs::read(&f).with_context(|| format!("reading {}", f.display()))?;
-    aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
+    aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)))
         .ok()
-        .filter(|k| public(k.as_ref()).is_some_and(|p| fingerprint(&p).is_some()))
+        .filter(|k| k.choose_scheme(&[SignatureScheme::ML_DSA_87]).is_some())
         .with_context(|| {
             format!(
                 "{} is damaged; delete it to make a new key (every phone must then be paired again)",
@@ -149,7 +166,7 @@ fn public(k: &dyn rustls::sign::SigningKey) -> Option<Vec<u8>> {
 /// Fingerprint of the server's key, which phones keep.
 pub fn server_fingerprint(cfg: &Config) -> Result<String> {
     public(read_key(cfg)?.as_ref())
-        .and_then(|p| fingerprint(&p))
+        .map(|p| hex(Sha256::digest(p)))
         .context("the phone port's key has no public half")
 }
 
@@ -168,11 +185,12 @@ async fn ensure_key(pool: &Pool, cfg: &Config) -> Result<()> {
     if n > 0 {
         tracing::warn!("the phone port has a new key: {n} phones must be paired again");
     }
-    let key = ::aws_lc_rs::signature::EcdsaKeyPair::generate_pkcs8(
-        &::aws_lc_rs::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
-        &::aws_lc_rs::rand::SystemRandom::new(),
-    )
-    .map_err(|_| anyhow::anyhow!("the phone port's key could not be made"))?;
+    // before: a P-256 key
+    let _ = std::fs::remove_file(cfg.data_dir.join("phone-port.key"));
+    let key =
+        ::aws_lc_rs::signature::PqdsaKeyPair::generate(&::aws_lc_rs::signature::ML_DSA_87_SIGNING)
+            .and_then(|k| k.to_pkcs8v1())
+            .map_err(|_| anyhow::anyhow!("the phone port's key could not be made"))?;
     let tmp = f.with_extension("new");
     let _ = std::fs::remove_file(&tmp);
     let mut out = std::fs::OpenOptions::new()
@@ -188,14 +206,12 @@ async fn ensure_key(pool: &Pool, cfg: &Config) -> Result<()> {
 
 // ---- TLS ----
 
-/// Both ends are ours, so there is nothing to negotiate: only the strongest of each.
+/// Both ends are ours, so there is nothing to negotiate: only the strongest of each (category 5, the
+/// highest NIST has). A client that cannot do it is not our app.
 fn provider() -> CryptoProvider {
     CryptoProvider {
-        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
-        cipher_suites: vec![
-            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-            aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-        ],
+        kx_groups: vec![aws_lc_rs::kx_group::SECP384R1MLKEM1024],
+        cipher_suites: vec![aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384],
         ..aws_lc_rs::default_provider()
     }
 }
@@ -285,12 +301,12 @@ impl ResolvesServerCert for OnlyByName {
     }
 }
 
-/// Keys of the phones that may connect: of active accounts, and used not too long ago.
+/// Keys of the phones that may connect: approved, of active accounts, and used not too long ago.
 async fn registered(pool: &Pool) -> Result<HashSet<String>> {
     let since = (chrono::Utc::now() - chrono::Duration::days(FORGET_DAYS)).to_rfc3339();
     let keys: Vec<String> = crate::sql::scalar(
         "SELECT t.phone_key FROM tokens t JOIN users u ON u.id = t.user_id
-         WHERE t.phone_key IS NOT NULL AND u.is_active != 0 AND max(t.created, t.last_used) > ?",
+         WHERE t.phone_key IS NOT NULL AND t.phone_ok != 0 AND u.is_active != 0 AND max(t.created, t.last_used) > ?",
     )
     .bind(since)
     .fetch_all(pool)
@@ -373,7 +389,7 @@ pub async fn listen(pool: &Pool, cfg: &Config, door: &Door) -> Result<PhoneListe
 fn accept(l: TcpListener, tls: Arc<Tls>) -> mpsc::Receiver<(TlsStream<TcpStream>, PhoneKey)> {
     let (tx, ready) = mpsc::channel(1);
     tokio::spawn(async move {
-        let strangers = Arc::new(Semaphore::new(HANDSHAKES));
+        let mut shaking: VecDeque<tokio::task::AbortHandle> = VecDeque::new();
         loop {
             let (s, peer) = tokio::select! {
                 _ = tx.closed() => return, // the server is shutting down
@@ -387,15 +403,20 @@ fn accept(l: TcpListener, tls: Arc<Tls>) -> mpsc::Receiver<(TlsStream<TcpStream>
                     }
                 },
             };
-            let Ok(permit) = strangers.clone().try_acquire_owned() else {
-                continue; // dropping it closes it
-            };
+            // Full: the one that has waited longest goes, not the newcomer. A phone needs a moment, so
+            // it gets through while someone else keeps connections open and says nothing.
+            shaking.retain(|h| !h.is_finished());
+            if shaking.len() >= HANDSHAKES
+                && let Some(oldest) = shaking.pop_front()
+            {
+                oldest.abort();
+            }
             let (tls, tx) = (tls.clone(), tx.clone());
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 match tokio::time::timeout(HANDSHAKE, tls.handshake(s)).await {
+                    // known now, so no longer one of those that may be dropped
                     Ok(Ok(c)) => {
-                        drop(permit);
-                        let _ = tx.send(c).await;
+                        tokio::spawn(async move { tx.send(c).await });
                     }
                     Ok(Err(e)) => {
                         tracing::info!(target: "whitepaper::phone", "refused a connection from {peer}: {e:#}")
@@ -405,6 +426,7 @@ fn accept(l: TcpListener, tls: Arc<Tls>) -> mpsc::Receiver<(TlsStream<TcpStream>
                     }
                 }
             });
+            shaking.push_back(task.abort_handle());
         }
     });
     ready
@@ -455,13 +477,26 @@ fn allowed(m: &Method, path: &str) -> bool {
     }
 }
 
+/// For what must not be done with a phone alone: nothing that cannot be undone, and nothing that
+/// gives documents to someone else.
+pub fn only_inside(phone: &Option<Extension<PhoneKey>>, what: bool) -> Result<(), ApiError> {
+    if phone.is_some() && what {
+        return Err(ApiError::Detail(
+            StatusCode::FORBIDDEN,
+            "This is not possible from a paired phone. Use the web page at home or over the VPN."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn guard(mut req: Request, next: Next) -> Response {
     // without the key of its connection a request would count as one from the general port
     let Some(ConnectInfo(key)) = req.extensions().get::<ConnectInfo<PhoneKey>>().cloned() else {
         return StatusCode::FORBIDDEN.into_response();
     };
     if !allowed(req.method(), req.uri().path()) {
-        return crate::error::ApiError::not_found().into_response();
+        return ApiError::not_found().into_response();
     }
     req.extensions_mut().insert(key);
     next.run(req).await
@@ -474,29 +509,108 @@ pub fn guarded(api: Router) -> Router {
 
 // ---- pairing ----
 
-/// Register a phone for a user who just proved who they are; returns its token.
+/// How long a phone may wait for its approval.
+const WAIT: chrono::Duration = chrono::Duration::hours(1);
+
+/// What both sides make of a pairing, each from what it sent and got. Had anything in between exchanged
+/// a key or the token, the two would differ. The app has the same function (mobile/core/src/door.rs).
+#[derive(Debug, PartialEq)]
+pub struct Pairing {
+    /// Shown by the phone, typed into the console: 100 bits, too many to find other keys for.
+    pub code: String,
+    /// The console's answer, typed into the phone. It proves that the console knew the code.
+    pub answer: String,
+}
+
+/// Fingerprints of the keys, and the token's hash, all in hex.
+pub fn pairing(server: &str, phone: &str, token: &str) -> Pairing {
+    let d = Sha256::digest(format!(
+        "whitepaper pairing 1\n{server}\n{phone}\n{token}\n"
+    ));
+    let code = data_encoding::BASE32_NOPAD.encode(&d[..15]);
+    let n = u32::from_be_bytes([d[16], d[17], d[18], d[19]]) % 1_000_000;
+    Pairing {
+        code: code[..20].to_string(),
+        answer: format!("{n:06}"),
+    }
+}
+
+/// Register a phone for a user who just proved who they are; returns its token, which is worth nothing
+/// until the pairing is approved. A phone paired before works on until then.
 pub async fn pair(pool: &Pool, uid: i64, key: &str, name: &str) -> Result<String> {
     let token = crate::auth::new_token();
     let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+    let now = chrono::Utc::now();
     let mut tx = pool.begin().await?;
-    crate::sql::query("DELETE FROM tokens WHERE user_id = ? AND phone_key = ?")
-        .bind(uid)
-        .bind(key)
-        .execute(&mut *tx)
-        .await?;
+    crate::sql::query(
+        "DELETE FROM tokens WHERE phone_key IS NOT NULL AND phone_ok = 0
+         AND ((user_id = ? AND phone_key = ?) OR created < ?)",
+    )
+    .bind(uid)
+    .bind(key)
+    .bind((now - WAIT).to_rfc3339())
+    .execute(&mut *tx)
+    .await?;
     crate::sql::query(
         "INSERT INTO tokens (key_hash, user_id, created, phone_key, phone_name) VALUES (?,?,?,?,?)",
     )
     .bind(token_hash(&token))
     .bind(uid)
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(now.to_rfc3339())
     .bind(key)
     .bind(&name)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    tracing::warn!(target: "whitepaper::phone", "paired phone {name:?} (key {key}) with user {uid}");
+    tracing::warn!(target: "whitepaper::phone", "phone {name:?} of user {uid} waits to be approved with: whitepaper phone approve <code on the phone>");
     Ok(token)
+}
+
+/// Let the phone in that shows this code; returns its name, its user and the answer for the phone.
+/// Only for the console: a web page could be changed by what stands in front of the server.
+pub async fn approve(pool: &Pool, cfg: &Config, code: &str) -> Result<(String, String, String)> {
+    let code: String = code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let server = server_fingerprint(cfg)?;
+    let rows = crate::sql::query(
+        "SELECT t.key_hash, t.user_id, t.phone_key, t.phone_name, u.username FROM tokens t JOIN users u ON u.id = t.user_id
+         WHERE t.phone_key IS NOT NULL AND t.phone_ok = 0 AND t.created > ?",
+    )
+    .bind((chrono::Utc::now() - WAIT).to_rfc3339())
+    .fetch_all(pool)
+    .await?;
+    for r in rows {
+        let (hash, key): (String, String) = (r.get("key_hash"), r.get("phone_key"));
+        let p = pairing(&server, &key, &hash);
+        if p.code != code {
+            continue;
+        }
+        let mut tx = pool.begin().await?;
+        crate::sql::query(
+            "DELETE FROM tokens WHERE user_id = ? AND phone_key = ? AND key_hash != ?",
+        )
+        .bind(r.get::<i64, _>("user_id"))
+        .bind(&key)
+        .bind(&hash)
+        .execute(&mut *tx)
+        .await?;
+        let n = crate::sql::query("UPDATE tokens SET phone_ok = 1 WHERE key_hash = ?")
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        ensure!(n == 1, "the phone was removed meanwhile");
+        tx.commit().await?;
+        return Ok((r.get("phone_name"), r.get("username"), p.answer));
+    }
+    anyhow::bail!(
+        "No phone that signed in within the last hour shows this code. Check the code. If it is right, something \
+         between the phone and this server exchanged the keys: do not continue on the phone, and look at what \
+         stands in front of the server."
+    )
 }
 
 pub struct Phone {
@@ -506,12 +620,14 @@ pub struct Phone {
     pub key: String,
     pub created: String,
     pub last_used: String,
+    /// It was approved on the console.
+    pub approved: bool,
 }
 
 /// Paired phones, of one user or all.
 pub async fn list(pool: &Pool, uid: Option<i64>) -> Result<Vec<Phone>> {
     Ok(crate::sql::query(
-        "SELECT substr(t.key_hash, 1, 16) AS id, u.username, t.phone_name, t.phone_key, t.created, max(t.created, t.last_used) AS used
+        "SELECT substr(t.key_hash, 1, 16) AS id, u.username, t.phone_name, t.phone_key, t.phone_ok, t.created, max(t.created, t.last_used) AS used
          FROM tokens t JOIN users u ON u.id = t.user_id
          WHERE t.phone_key IS NOT NULL AND (?1 IS NULL OR t.user_id = ?1) ORDER BY used DESC",
     )
@@ -526,6 +642,7 @@ pub async fn list(pool: &Pool, uid: Option<i64>) -> Result<Vec<Phone>> {
         key: r.get("phone_key"),
         created: r.get("created"),
         last_used: r.get("used"),
+        approved: r.get::<i64, _>("phone_ok") != 0,
     })
     .collect())
 }

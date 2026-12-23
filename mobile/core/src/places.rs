@@ -184,6 +184,7 @@ pub fn waiting(base: &Path) -> Vec<PathBuf> {
         .filter(|d| {
             Store::open(d).is_ok_and(|s| {
                 s.get("token").is_some()
+                    && s.get("door_code").is_none()
                     && !s.flag("signed_out", false)
                     && s.counts().is_ok_and(|n| n.uploads + n.edits > 0)
             })

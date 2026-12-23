@@ -220,7 +220,7 @@ fn list_of(v: &Value) -> Vec<Value> {
 }
 
 impl Ctl {
-    fn desk_ui(&self) -> Desk<'_> {
+    pub(super) fn desk_ui(&self) -> Desk<'_> {
         self.app.global::<Desk>()
     }
 

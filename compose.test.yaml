@@ -18,6 +18,8 @@ services:
     environment:
       PAPERLESS_ADMIN_USER: admin
       PAPERLESS_ADMIN_PASSWORD: smoke-test-password # throwaway: this stack only lives for the test
+      PAPERLESS_MTLS_PORT: "8443"
+      PAPERLESS_MTLS_ADDRESS: phone.example.org
     tmpfs: [/tmp]
     volumes:
       - smoke-data:/usr/src/paperless/data

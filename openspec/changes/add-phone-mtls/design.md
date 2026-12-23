@@ -2,9 +2,25 @@
 
 ## Context
 
-Traefik stands in front. It can end TLS or pass it through; only passing it through lets the two ends check each other.
+A reverse proxy with a public certificate stands in front. Neither it nor whitepaper may be trusted for the other: only the phone checks both.
 
 ## Decisions
+
+### TLS inside TLS
+The outer connection ends at the proxy (public certificate, checked against the phone's authorities), the inner one at whitepaper (pinned
+key, phone's key). *Alternative:* passing the outer one through: the proxy's certificate is then never seen. *Alternative:* ending TLS at
+the proxy only: it could read everything. The app's HTTP client makes the inner connection over a socket file in its private directory,
+around which `gate.rs` puts the outer one. There is no way past the gate for that client.
+
+### Post-quantum, category 5
+Inner: SecP384r1MLKEM1024, AES-256-GCM, server signature ML-DSA-87. Outer: hybrid ML-KEM required, X25519MLKEM768 being what proxies offer;
+certificates there are as public authorities issue them. The phone signs with P-256 because hardware-held keys matter more against today's
+attackers than a post-quantum key in a file; the token inside the channel is a symmetric second factor.
+
+### Pairing is confirmed on the console
+The sign-in passes a proxy that could exchange both keys and stay in between for good. Phone and server therefore derive a 100-bit code from
+both keys and the token. It is typed into the server's console, not into a web page, which the same proxy could change; the console answers with
+a number that the app asks for, so neither step can be clicked away.
 
 ### Pinned raw public keys instead of a certificate authority
 Each side compares the SHA-256 of the other's public key (RFC 7250). *Alternative:* an own CA signing phone certificates. Its key could
@@ -33,4 +49,4 @@ A restored database could contain phones removed since. A server without a key m
 
 - [The home router may not route its own public address back inside] → split DNS or hairpin NAT; the app says it has no connection.
 - [Behind a TCP proxy the log shows the proxy's address] → accepted; nothing is decided by address.
-- [Flooding the handshake] → 64 at a time, 10 s each; paired phones may then have to retry.
+- [Flooding the handshake] → 64 at a time, 10 s each; when full the oldest is dropped, so silent connections do not keep phones out.

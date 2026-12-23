@@ -56,7 +56,7 @@ fn load_dir(roots: &mut RootCertStore, dir: &Path, skip: &BTreeSet<std::ffi::OsS
 }
 
 /// Read once per process: there are about 150 files.
-fn system_roots(data_dir: &Path) -> Arc<RootCertStore> {
+pub(crate) fn system_roots(data_dir: &Path) -> Arc<RootCertStore> {
     static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     ROOTS
         .get_or_init(|| {

@@ -1,5 +1,7 @@
-//! The server's port for phones with their own key (the server's `src/phone.rs`): the phone shows its
-//! key and speaks to nobody but the holder of the server's, whose fingerprint it got when it was paired.
+//! The server's port for phones with their own key (the server's `src/phone.rs`), reached through a
+//! reverse proxy (`gate`). The phone speaks to nobody but the holder of the server's key, whose
+//! fingerprint it got when it was paired. In TLS 1.3 it shows its own key only after it checked the
+//! server's, and nothing is sent before both are done.
 use crate::util::hex;
 use anyhow::Result;
 use rustls::{
@@ -42,6 +44,31 @@ pub struct Door {
 
 pub fn fingerprint(spki: &[u8]) -> String {
     hex(Sha256::digest(spki))
+}
+
+/// What both sides make of a pairing; see the same function on the server (`src/phone.rs`). The sign-in
+/// went through whatever stands in front of the server's web page, which could have exchanged the keys;
+/// then the code shown here is not the one the server knows.
+#[derive(Debug, PartialEq)]
+pub struct Pairing {
+    /// To be typed into the server's console.
+    pub code: String,
+    /// What the console answers if the code was right.
+    pub answer: String,
+}
+
+/// Fingerprints of the keys, and the token.
+pub fn pairing(server: &str, phone: &str, token: &str) -> Pairing {
+    let token = hex(Sha256::digest(token));
+    let d = Sha256::digest(format!(
+        "whitepaper pairing 1\n{server}\n{phone}\n{token}\n"
+    ));
+    let code = data_encoding::BASE32_NOPAD.encode(&d[..15]);
+    let n = u32::from_be_bytes([d[16], d[17], d[18], d[19]]) % 1_000_000;
+    Pairing {
+        code: code[..20].to_string(),
+        answer: format!("{n:06}"),
+    }
 }
 
 /// Who answered the last connection.
@@ -130,18 +157,16 @@ impl ServerCertVerifier for Exactly {
         Ok(ok)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+        vec![SignatureScheme::ML_DSA_87]
     }
 }
 
-/// The same narrow choice as on the server: TLS 1.3 with a hybrid post-quantum key exchange.
+/// Exactly what the server does, of everything the strongest: ML-KEM-1024 together with P-384,
+/// AES-256-GCM, and a server that signs with ML-DSA-87.
 pub fn config(door: &Door, key: Arc<dyn PhoneKey>) -> Result<(ClientConfig, LastMet)> {
     let provider = Arc::new(CryptoProvider {
-        kx_groups: vec![aws_lc_rs::kx_group::X25519MLKEM768],
-        cipher_suites: vec![
-            aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
-            aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-        ],
+        kx_groups: vec![aws_lc_rs::kx_group::SECP384R1MLKEM1024],
+        cipher_suites: vec![aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384],
         ..aws_lc_rs::default_provider()
     });
     let met = LastMet::default();
@@ -160,4 +185,19 @@ pub fn config(door: &Door, key: Arc<dyn PhoneKey>) -> Result<(ClientConfig, Last
     cfg.resumption = Resumption::disabled();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((cfg, met))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The server makes the same of the same (src/phone_tests.rs has this test too).
+    #[test]
+    fn both_sides_agree_on_the_code() {
+        let p = pairing(&"ab".repeat(32), &"cd".repeat(32), "tok");
+        assert_eq!(
+            (p.code.as_str(), p.answer.as_str()),
+            ("4IE3UVUW3DX5X5PMLIQ3", "081795")
+        );
+    }
 }

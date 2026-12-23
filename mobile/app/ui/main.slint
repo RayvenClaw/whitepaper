@@ -69,6 +69,10 @@ export global Ui {
     in property <bool> code-needed;
     in property <bool> connecting;
     in property <string> connect-error;
+    // shown instead of the form while a pairing waits for the server
+    in property <string> pair-code;
+    in-out property <string> pair-answer;
+    callback finish-pairing;
     in property <bool> has-library;
     // there is more than one server on this phone
     in property <bool> more-servers;
@@ -724,8 +728,8 @@ component ConnectPage inherits VerticalLayout {
     TopBar { title: Ui.has-library ? "Sign in" : "whitepaper"; can-go-back: Ui.has-library; back => { Ui.back(); } }
     Scroll {
         spacing: 16px;
-        Heading { text: "Connect to your server"; font-size: 1.375rem; }
-        Muted { text: "Your documents are copied to this phone, so you can read, search, scan and upload without a connection."; font-size: 0.9375rem; }
+        Heading { text: Ui.pair-code != "" ? "Pair this phone" : "Connect to your server"; font-size: 1.375rem; }
+        Muted { text: Ui.pair-code != "" ? "One step is left, so that nobody in between can pass off as your server. In a terminal on the server, run this command with the code below." : "Your documents are copied to this phone, so you can read, search, scan and upload without a connection."; font-size: 0.9375rem; }
         if Ui.connect-error != "": Rectangle {
             background: Theme.danger-bg;
             border-radius: Theme.radius;
@@ -734,14 +738,22 @@ component ConnectPage inherits VerticalLayout {
                 Text { text: Ui.connect-error; color: Theme.danger; wrap: word-wrap; font-size: 0.9375rem; accessible-role: text; accessible-label: self.text; }
             }
         }
-        Field { label: "Server address"; verbatim: true; placeholder: "documents.example.org"; text <=> Ui.server; enabled: !Ui.connecting; }
-        Field { label: "User name"; verbatim: true; text <=> Ui.user; enabled: !Ui.connecting; }
-        Field { label: "Password"; input-type: InputType.password; text <=> Ui.password; enabled: !Ui.connecting; accepted => { Ui.connect(); } }
-        if Ui.code-needed: Field { label: "Two-factor code"; verbatim: true; hint: "From your authenticator app, or a recovery code."; text <=> Ui.code; enabled: !Ui.connecting; accepted => { Ui.connect(); } }
-        Button { text: Ui.connecting ? "Connecting…" : "Sign in"; primary: true; enabled: !Ui.connecting; clicked => { Ui.connect(); } }
-        if !Ui.has-library: Button { text: "Restore a backup instead"; enabled: !Ui.connecting; clicked => { Ui.restore-instead(); } }
-        if Ui.more-servers: Button { text: "Open another server"; enabled: !Ui.connecting; clicked => { Ui.go(Page.instances); } }
-        NavRow { icon: Icons.label; text: "Own HTTP headers"; hint: "Only if there is a gate in front of your server"; clicked => { Ui.go(Page.headers); } }
+        if Ui.pair-code != "": Card {
+            spacing: 8px;
+            Label { text: "whitepaper phone approve"; font-family: "monospace"; accessible-role: text; accessible-label: self.text; }
+            Heading { text: Ui.pair-code; accessible-role: text; accessible-label: self.text; }
+        }
+        if Ui.pair-code != "": Field { label: "Number the server answers"; verbatim: true; hint: "Go on only if the server accepted the code."; text <=> Ui.pair-answer; accepted => { Ui.finish-pairing(); } }
+        if Ui.pair-code != "": Button { text: "Finish pairing"; primary: true; clicked => { Ui.finish-pairing(); } }
+        if Ui.pair-code != "": Button { text: "Sign in again"; clicked => { Ui.sign-in-again(); } }
+        if Ui.pair-code == "": Field { label: "Server address"; verbatim: true; placeholder: "documents.example.org"; text <=> Ui.server; enabled: !Ui.connecting; }
+        if Ui.pair-code == "": Field { label: "User name"; verbatim: true; text <=> Ui.user; enabled: !Ui.connecting; }
+        if Ui.pair-code == "": Field { label: "Password"; input-type: InputType.password; text <=> Ui.password; enabled: !Ui.connecting; accepted => { Ui.connect(); } }
+        if Ui.pair-code == "" && Ui.code-needed: Field { label: "Two-factor code"; verbatim: true; hint: "From your authenticator app, or a recovery code."; text <=> Ui.code; enabled: !Ui.connecting; accepted => { Ui.connect(); } }
+        if Ui.pair-code == "": Button { text: Ui.connecting ? "Connecting…" : "Sign in"; primary: true; enabled: !Ui.connecting; clicked => { Ui.connect(); } }
+        if Ui.pair-code == "" && !Ui.has-library: Button { text: "Restore a backup instead"; enabled: !Ui.connecting; clicked => { Ui.restore-instead(); } }
+        if Ui.pair-code == "" && Ui.more-servers: Button { text: "Open another server"; enabled: !Ui.connecting; clicked => { Ui.go(Page.instances); } }
+        if Ui.pair-code == "": NavRow { icon: Icons.label; text: "Own HTTP headers"; hint: "Only if there is a gate in front of your server"; clicked => { Ui.go(Page.headers); } }
     }
 }
 

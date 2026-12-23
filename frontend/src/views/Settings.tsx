@@ -24,7 +24,7 @@ interface Phones {
   /** Where paired phones connect; null without an mTLS port. */
   address: string | null;
   key: string | null;
-  phones: { id: string; name: string; key: string; created: string; last_used: string }[];
+  phones: { id: string; name: string; key: string; created: string; last_used: string; approved: boolean }[];
 }
 type Tab = "profile" | "documents" | "security" | "appearance" | "api";
 const TABS: [Tab, string][] = [
@@ -379,7 +379,7 @@ function PhoneList() {
         {p.address ? (
           <>
             These phones connect through {p.address.replace("https://", "")} with a key that never leaves them. To pair
-            one, sign in with the app at the address of this page.
+            one, sign in with the app at the address of this page, then approve it in a terminal on the server.
           </>
         ) : (
           "The port for paired phones is switched off."
@@ -392,7 +392,10 @@ function PhoneList() {
               {x.name}
               <br />
               <small class="muted">
-                paired {fmtDateTime(x.created)} · last active {fmtDateTime(x.last_used)} · key {x.key.slice(0, 16)}…
+                {x.approved
+                  ? `paired ${fmtDateTime(x.created)} · last active ${fmtDateTime(x.last_used)} · `
+                  : "waits: run “whitepaper phone approve” with its code on the server · "}
+                key {x.key.slice(0, 16)}…
               </small>
             </span>
             <button onClick={() => remove(x.id, x.name)}>Remove</button>

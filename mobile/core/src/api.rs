@@ -1,6 +1,7 @@
 //! The paperless-ngx REST API as far as the app needs it.
 use crate::{
     door::{self, Door, Met, PhoneKey},
+    gate::{self, Gate},
     tls, util,
 };
 use reqwest::{
@@ -38,6 +39,8 @@ pub enum NetError {
     Certificate(String),
     /// Whoever answers at the paired server's address does not have its key.
     WrongServer,
+    /// The reverse proxy in front of the paired server is not the right one, or not good enough.
+    Gate(String),
     /// The server answered, but not with what was asked for.
     Refused(u16, String),
     /// Something on the phone, e.g. no space left.
@@ -52,6 +55,7 @@ impl fmt::Display for NetError {
             NetError::Offline(m)
             | NetError::SignIn(m)
             | NetError::Refused(_, m)
+            | NetError::Gate(m)
             | NetError::Local(m) => f.write_str(m),
             NetError::CodeNeeded => f.write_str("This account needs a two-factor code."),
             NetError::Certificate(_) => {
@@ -96,6 +100,8 @@ pub struct Client {
     refused: tls::Refused,
     /// Set when connected through the port for paired phones.
     met: Option<door::LastMet>,
+    /// The connection to the reverse proxy, around everything else.
+    gate: Option<Gate>,
     /// Sent along with every request, e.g. for a gate in front of the server.
     headers: header::HeaderMap,
     /// There are such headers, so requests must not be led to another server.
@@ -282,17 +288,30 @@ impl Client {
             token,
             refused,
             met: None,
+            gate: None,
             headers: Default::default(),
             stay,
         })
     }
 
     /// Through the server's port for paired phones, with this phone's own key.
-    pub fn paired(door: &Door, token: String, key: Arc<dyn PhoneKey>) -> Net<Client> {
+    pub fn paired(
+        door: &Door,
+        token: String,
+        key: Arc<dyn PhoneKey>,
+        data_dir: &Path,
+    ) -> Net<Client> {
+        Client::through(Gate::open(&door.address, data_dir)?, door, token, key)
+    }
+
+    pub fn through(gate: Gate, door: &Door, token: String, key: Arc<dyn PhoneKey>) -> Net<Client> {
         let (cfg, met) = door::config(door, key)?;
         let http = builder(cfg)
             .https_only(true)
             .no_proxy()
+            // there is no other way out for this client than through the gate
+            .unix_socket(gate.socket())
+            .connect_timeout(gate::ALL + Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| NetError::Local(e.to_string()))?;
@@ -302,6 +321,7 @@ impl Client {
             token: Some(token),
             refused: Default::default(),
             met: Some(met),
+            gate: Some(gate),
             headers: Default::default(),
             stay: Default::default(),
         })
@@ -328,6 +348,9 @@ impl Client {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        if let Some(g) = &self.gate {
+            g.trouble(); // of an earlier request
+        }
         if let Some(m) = &self.met {
             *m.lock().unwrap_or_else(|e| e.into_inner()) = Met::Nobody;
         }
@@ -342,6 +365,9 @@ impl Client {
             .take()
         {
             return NetError::Certificate(fp);
+        }
+        if let Some(t) = self.gate.as_ref().and_then(Gate::trouble) {
+            return t;
         }
         match self
             .met

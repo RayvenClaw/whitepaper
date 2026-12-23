@@ -1458,8 +1458,12 @@ mod tests {
                     .to_string()
                     .contains("already contains data")
             );
-            let left = ["phone-port.key", "whitepaper.db-wal", "whitepaper.db-shm"]
-                .map(|f| to.join("data").join(f));
+            let left = [
+                crate::phone::KEY_FILE,
+                "whitepaper.db-wal",
+                "whitepaper.db-shm",
+            ]
+            .map(|f| to.join("data").join(f));
             for f in &left {
                 std::fs::write(f, b"of the old database").unwrap();
             }

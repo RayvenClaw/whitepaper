@@ -161,6 +161,8 @@ enum KeyCmd {
 enum PhoneCmd {
     /// List paired phones
     List,
+    /// Let a phone in that has just signed in: takes the code it shows, prints the number it asks for
+    Approve { code: String },
     /// Shut a phone out, at once; "all" for every phone
     Remove { id: String },
 }
@@ -414,11 +416,18 @@ async fn main() -> Result<()> {
             match action {
                 PhoneCmd::List => {
                     for p in phone::list(&st.pool, None).await? {
-                        println!(
-                            "{}  {}  {}  last used {}",
-                            p.id, p.user, p.name, p.last_used
-                        );
+                        let state = if p.approved {
+                            format!("last used {}", p.last_used)
+                        } else {
+                            "waits to be approved".into()
+                        };
+                        println!("{}  {}  {}  {state}", p.id, p.user, p.name);
                     }
+                }
+                PhoneCmd::Approve { code } => {
+                    let (name, user, answer) = phone::approve(&st.pool, &st.cfg, &code).await?;
+                    println!("{name:?} may now connect as {user}. Enter this number on the phone:");
+                    println!("{} {}", &answer[..3], &answer[3..]);
                 }
                 PhoneCmd::Remove { id } => {
                     let n =

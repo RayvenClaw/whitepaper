@@ -50,7 +50,7 @@ pub async fn phones_list(State(st): State<AppState>, u: AuthUser) -> ApiResult<J
     let phones: Vec<Value> = crate::phone::list(&st.pool, Some(u.id))
         .await?
         .into_iter()
-        .map(|p| json!({"id": p.id, "name": p.name, "key": p.key, "created": p.created, "last_used": p.last_used}))
+        .map(|p| json!({"id": p.id, "name": p.name, "key": p.key, "created": p.created, "last_used": p.last_used, "approved": p.approved}))
         .collect();
     let (address, key) = match &st.cfg.phone {
         Some(d) => (
@@ -1763,8 +1763,10 @@ pub async fn trash_list(
 pub async fn trash_action(
     State(st): State<AppState>,
     u: AuthUser,
+    phone: Option<Extension<crate::phone::PhoneKey>>,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    crate::phone::only_inside(&phone, b["action"] != "restore")?;
     u.require("delete_document")?;
     let action = b["action"].as_str().unwrap_or("");
     // whoever may delete a document may also take that back; deleting for good is up to the owner

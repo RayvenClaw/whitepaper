@@ -238,7 +238,8 @@ impl FromRequestParts<AppState> for AuthUser {
             // a phone's token is worth nothing without the phone's key, and no other token works on
             // its port (`IS` also compares NULL)
             let row = crate::sql::query(
-                "SELECT user_id, last_used FROM tokens WHERE key_hash = ? AND phone_key IS ?",
+                "SELECT user_id, last_used FROM tokens WHERE key_hash = ? AND phone_key IS ?
+                 AND (phone_key IS NULL OR phone_ok != 0)",
             )
             .bind(&h)
             .bind(phone.as_ref().map(|p| &p.0))

@@ -4,7 +4,7 @@
 //! connection, Android ending the job, a dead battery), the next one goes on from what is stored.
 use crate::{
     api::{Client, Fetched, Net, NetError, NewDocument, normalize},
-    door::{Door, PhoneKey},
+    door::{self, Door, PhoneKey},
     store::{self, Edit, KINDS, Store, Upload},
     util,
 };
@@ -165,6 +165,11 @@ impl Engine {
         )?;
         // All or nothing: a token must never meet the address or key of another sign-in.
         // The address to sign in stays; when paired, everything else goes through the other one.
+        let pairing = match (&door, &mine) {
+            (Some(d), Some((k, _))) => Some(door::pairing(&d.key, &door::fingerprint(k), &token)),
+            _ => None,
+        };
+        let (code, answer) = pairing.map(|p| (p.code, p.answer)).unzip();
         let (door, door_key) = door.map(|d| (d.address, d.key)).unzip();
         let mut s = self.store()?;
         let tx = s.tx()?;
@@ -175,6 +180,8 @@ impl Engine {
             ("pin", trust),
             ("door", door.as_deref()),
             ("door_key", door_key.as_deref()),
+            ("door_code", code.as_deref()),
+            ("door_answer", answer.as_deref()),
             ("signed_out", None),
         ] {
             match v {
@@ -186,6 +193,27 @@ impl Engine {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The code to type into the server's console, while the pairing waits for that.
+    pub fn pairing_code(&self) -> Option<String> {
+        self.store().ok()?.get("door_code")
+    }
+
+    /// Finish the pairing with the number the console answered; false if it is not that.
+    pub fn finish_pairing(&self, answer: &str) -> anyhow::Result<bool> {
+        let mut s = self.store()?;
+        let digits: String = answer.chars().filter(char::is_ascii_digit).collect();
+        if s.get("door_answer").is_none_or(|a| a != digits) {
+            return Ok(false);
+        }
+        let tx = s.tx()?;
+        tx.execute(
+            "DELETE FROM meta WHERE key IN ('door_code', 'door_answer')",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Whether signing in as this user there would replace what is on the phone by another library.
@@ -233,6 +261,10 @@ impl Engine {
         let (Some(base), Some(token)) = (s.get("server"), s.get("token")) else {
             return Ok(None);
         };
+        // the keys are not known to be the right ones yet: nothing is sent to anyone
+        if s.get("door_code").is_some() {
+            return Ok(None);
+        }
         // paired: only ever through that port, whatever happens
         if let Some(address) = s.get("door") {
             let door = Door {
@@ -244,7 +276,7 @@ impl Engine {
                     "This phone's key is gone. Sign in again at home or over the VPN.".into(),
                 )
             })?;
-            return Client::paired(&door, token, key).map(Some);
+            return Client::paired(&door, token, key, &self.dir).map(Some);
         }
         Client::new(&base, Some(token), s.get("pin"), &self.dir)?
             .with_headers(&s.json::<Vec<(String, String)>>("headers"))
@@ -389,6 +421,7 @@ impl Engine {
                             NetError::SignIn(_)
                                 | NetError::Certificate(_)
                                 | NetError::WrongServer
+                                | NetError::Gate(_)
                                 | NetError::Local(_)
                         ) =>
                 {
@@ -479,7 +512,10 @@ impl Engine {
                     return Err(NetError::Cancelled);
                 }
                 Err(
-                    e @ (NetError::SignIn(_) | NetError::Certificate(_) | NetError::WrongServer),
+                    e @ (NetError::SignIn(_)
+                    | NetError::Certificate(_)
+                    | NetError::WrongServer
+                    | NetError::Gate(_)),
                 ) => {
                     s.db.execute(
                         "UPDATE uploads SET state = 'waiting', message = ? WHERE id = ? AND state = 'sending'",

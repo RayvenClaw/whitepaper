@@ -396,8 +396,11 @@ pub async fn patch(
     u: AuthUser,
     Extension(ver): Extension<ApiVersion>,
     Path(id): Path<i64>,
+    phone: Option<Extension<crate::phone::PhoneKey>>,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    let hands_over = b.get("owner").is_some() || b.get("set_permissions").is_some();
+    crate::phone::only_inside(&phone, hands_over)?;
     update(st, u, ver, id, b, true).await
 }
 pub async fn put(

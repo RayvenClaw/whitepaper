@@ -5,6 +5,8 @@ import { Theme, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, P
 export struct Line { id: int, key: string, text: string, hint: string, on: bool, bad: bool }
 
 export global Desk {
+    /// Connected as a paired phone: the server deletes nothing for good from there.
+    in property <bool> paired;
     callback back;
     // go to a page by its name
     callback open(string);
@@ -303,10 +305,11 @@ export component TrashPage inherits ListPage {
         HorizontalLayout {
             spacing: 8px;
             Button { text: "Bring back"; enabled: !Desk.loading; clicked => { Desk.act("restore", l.id); } }
-            Button { text: "Delete for good"; danger: true; enabled: !Desk.loading; clicked => { Desk.act("delete", l.id); } }
+            if !Desk.paired: Button { text: "Delete for good"; danger: true; enabled: !Desk.loading; clicked => { Desk.act("delete", l.id); } }
         }
     }
-    if Desk.lines.length > 1: Button { text: "Empty the trash"; danger: true; icon: Icons.trash; enabled: !Desk.loading; clicked => { Desk.act("empty", ""); } }
+    if Desk.paired && Desk.lines.length > 0: Muted { text: "Deleting for good is possible on the web page only, so that nobody can do it with a lost phone."; }
+    if !Desk.paired && Desk.lines.length > 1: Button { text: "Empty the trash"; danger: true; icon: Icons.trash; enabled: !Desk.loading; clicked => { Desk.act("empty", ""); } }
 }
 
 export component LogPage inherits ListPage {

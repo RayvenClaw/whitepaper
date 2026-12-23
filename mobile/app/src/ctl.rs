@@ -237,6 +237,8 @@ enum Banner {
     #[default]
     None,
     SignIn,
+    /// Signed in, but the pairing was not confirmed on the server yet.
+    Pair,
     Held,
     Notice(i64),
     Storage,
@@ -502,6 +504,7 @@ impl Ctl {
         on!(on_go, |c, p| c.go(p));
         on!(on_back, |c| c.back());
         on!(on_connect, |c| c.sign_in(false, None));
+        on!(on_finish_pairing, |c| c.finish_pairing());
         on!(on_restore_instead, |c| c.pick_restore());
         on!(on_query_changed, |c, _t| {
             let w = Rc::downgrade(&c);
@@ -1135,8 +1138,10 @@ impl Ctl {
             (Some(s), Some(u)) => format!("{u} on {}", s.trim_start_matches("https://")).into(),
             _ => "Not connected to a server".into(),
         });
+        self.desk_ui().set_paired(v.door.is_some());
         ui.set_door(
             match &v.door {
+                Some(_) if v.pairing => "Pairing is not finished.".into(),
                 Some(d) => format!(
                     "Paired: connects without VPN through {}, with a key that only this phone has.",
                     d.trim_start_matches("https://")
@@ -1160,6 +1165,8 @@ impl Ctl {
 
         let b = if v.server.is_none() || v.signed_out {
             Banner::SignIn
+        } else if v.pairing {
+            Banner::Pair
         } else if v.held.is_some() {
             Banner::Held
         } else if let Some((id, _)) = v.notices.first() {
@@ -1174,6 +1181,7 @@ impl Ctl {
             Banner::None => (String::new(), "", ""),
             Banner::SignIn if v.server.is_none() => ("This phone is not connected to a server. Your documents can be read; new ones are kept here.".into(), "Sign in", ""),
             Banner::SignIn => ("The server no longer accepts this phone's sign-in. Everything on the phone is kept.".into(), "Sign in again", ""),
+            Banner::Pair => ("This phone is not paired completely. Until then nothing is sent or fetched.".into(), "Finish pairing", ""),
             Banner::Held => {
                 let (gone, all) = v.held.unwrap_or_default();
                 (
@@ -2476,7 +2484,9 @@ impl Ctl {
                     Some(Outcome::Failed(NetError::Certificate(_))) => {
                         c.toast("The server's certificate changed. Sign in again to check it.")
                     }
-                    Some(Outcome::Failed(e @ NetError::WrongServer)) => c.toast(&e.to_string()),
+                    Some(Outcome::Failed(e @ (NetError::WrongServer | NetError::Gate(_)))) => {
+                        c.toast(&e.to_string())
+                    }
                     _ => {}
                 }
             },
@@ -2524,6 +2534,7 @@ impl Ctl {
     fn banner_action(self: &Rc<Self>, first: bool) {
         match self.banner.get() {
             Banner::SignIn => self.show_connect(),
+            Banner::Pair => self.show_pairing(),
             Banner::Held if first => self.go(Page::Backup),
             Banner::Held => self.ask(
                 "Follow the server?",
@@ -2560,7 +2571,38 @@ impl Ctl {
         ui.set_code("".into());
         ui.set_code_needed(false);
         ui.set_connect_error("".into());
+        ui.set_pair_code("".into());
         ui.set_page(Page::Connect);
+    }
+
+    /// The second half of signing in to a server with a port for paired phones.
+    fn show_pairing(&self) {
+        let ui = self.ui();
+        let code = self.engine.pairing_code().unwrap_or_default();
+        let parts: Vec<&str> = (0..code.len())
+            .step_by(4)
+            .filter_map(|i| code.get(i..i + 4))
+            .collect();
+        ui.set_pair_code(parts.join("-").into());
+        ui.set_pair_answer("".into());
+        ui.set_connect_error("".into());
+        ui.set_page(Page::Connect);
+    }
+
+    fn finish_pairing(self: &Rc<Self>) {
+        let ui = self.ui();
+        match self.engine.finish_pairing(&ui.get_pair_answer()) {
+            Ok(true) => {
+                ui.set_pair_code("".into());
+                ui.set_connect_error("".into());
+                self.go(Page::Home);
+                self.refresh();
+                self.reschedule();
+                self.sync(true);
+            }
+            Ok(false) => ui.set_connect_error("This is not the number the server shows for this phone. If the server does not accept the code, do not go on: something in between may have exchanged the keys.".into()),
+            Err(e) => ui.set_connect_error(util::say(&e).into()),
+        }
     }
 
     /// `sure`: what had to be confirmed was. `trust`: a certificate the user accepted.
@@ -2618,8 +2660,11 @@ impl Ctl {
                 ui.set_code("".into());
                 ui.set_code_needed(false);
                 ui.set_has_library(true);
-                self.go(Page::Home);
                 self.refresh();
+                if self.engine.pairing_code().is_some() {
+                    return self.show_pairing();
+                }
+                self.go(Page::Home);
                 self.reschedule();
                 self.sync(true);
             }
@@ -2970,7 +3015,10 @@ pub fn background(e: &Engine, phone: &dyn Phone) -> bool {
         }
         let s = e.store()?;
         let n = s.counts()?;
-        Ok(n.uploads + n.edits > 0 && s.get("token").is_some() && !s.flag("signed_out", false))
+        Ok(n.uploads + n.edits > 0
+            && s.get("token").is_some()
+            && s.get("door_code").is_none()
+            && !s.flag("signed_out", false))
     };
     let left = left().unwrap_or(true);
     on_screen(|c| c.refresh());
@@ -3025,6 +3073,7 @@ struct Snapshot {
     synced: Option<String>,
     sync_error: Option<String>,
     signed_out: bool,
+    pairing: bool,
     held: Option<(usize, usize)>,
     notices: Vec<(i64, String)>,
     storage_full: bool,
@@ -3094,6 +3143,7 @@ impl Snapshot {
             synced: s.get("synced"),
             sync_error: s.get("sync_error"),
             signed_out: s.flag("signed_out", false),
+            pairing: s.get("door_code").is_some(),
             held: Engine::held(s),
             notices: s.notices()?,
             storage_full: s.flag("storage_full", false),

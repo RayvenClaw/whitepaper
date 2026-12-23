@@ -1,4 +1,5 @@
-# whitepaper behind Traefik: the web UI and API only for the VPN, and one public name for paired phones.
+# whitepaper behind Traefik: the web UI and API only for the VPN, and one public name for paired phones,
+# with a certificate of its own.
 #   docker compose -f compose.prod.yaml -f compose.traefik.yaml up -d
 #
 # If phones reach whitepaper on a port other than 443, PAPERLESS_MTLS_ADDRESS has it (name:port) and
@@ -33,16 +34,20 @@ services:
       traefik.http.routers.whitepaper.entrypoints: vpn
       traefik.http.routers.whitepaper.rule: Host(`${WHITEPAPER_HOST:?set WHITEPAPER_HOST in .env}`)
       traefik.http.routers.whitepaper.tls: "true"
+      traefik.http.routers.whitepaper.tls.certresolver: ${TRAEFIK_CERTRESOLVER:-letsencrypt}
       traefik.http.routers.whitepaper.middlewares: whitepaper-vpn
       traefik.http.routers.whitepaper.service: whitepaper
       traefik.http.middlewares.whitepaper-vpn.ipallowlist.sourcerange: ${WHITEPAPER_VPN_RANGE:?set WHITEPAPER_VPN_RANGE in .env}
       traefik.http.services.whitepaper.loadbalancer.server.port: "8000"
 
-      # Paired phones: handed through encrypted. Traefik must not end this TLS connection: only
-      # whitepaper can check the phone's key, and only the phone can check whitepaper's.
+      # Paired phones. Traefik shows its public certificate, takes off that outer layer of TLS and passes
+      # on what is inside as it is: a second TLS connection, between the phone and whitepaper, that it
+      # cannot read. So this is a TCP router with TLS, not an HTTP router, and not `passthrough` either.
+      # The app insists on TLS 1.3 with X25519MLKEM768, which Traefik 3.4 and newer have by default.
       traefik.tcp.routers.whitepaper-phone.entrypoints: websecure
       traefik.tcp.routers.whitepaper-phone.rule: HostSNI(`${WHITEPAPER_PHONE_HOST:-${PAPERLESS_MTLS_ADDRESS}}`)
-      traefik.tcp.routers.whitepaper-phone.tls.passthrough: "true"
+      traefik.tcp.routers.whitepaper-phone.tls: "true"
+      traefik.tcp.routers.whitepaper-phone.tls.certresolver: ${TRAEFIK_CERTRESOLVER:-letsencrypt}
       traefik.tcp.routers.whitepaper-phone.service: whitepaper-phone
       traefik.tcp.services.whitepaper-phone.loadbalancer.server.port: ${PAPERLESS_MTLS_PORT:-8443}
 

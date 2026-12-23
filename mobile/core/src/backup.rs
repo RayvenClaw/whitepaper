@@ -723,7 +723,7 @@ fn restore_inner(
         util::sync_dir(&upload_dir);
         set_meta(&tx, "root", new_root)?;
         // whose library this is, is known again after signing in; see `held` for why that is safe
-        tx.execute("DELETE FROM meta WHERE key IN ('token', 'server', 'pin', 'door', 'door_key', 'held', 'follow_server', 'synced', 'sync_error', 'signed_out')", [])?;
+        tx.execute("DELETE FROM meta WHERE key IN ('token', 'server', 'pin', 'door', 'door_key', 'door_code', 'door_answer', 'held', 'follow_server', 'synced', 'sync_error', 'signed_out')", [])?;
         for (k, v) in [("last_server", &phone.server), ("user", &phone.user)] {
             if let Some(v) = v {
                 set_meta(&tx, k, v)?;
