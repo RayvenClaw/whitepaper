@@ -113,8 +113,19 @@ pub fn fingerprint(spki: &[u8]) -> Option<String> {
 
 // ---- the server's key ----
 
+const KEY_FILE: &str = "phone-port.key";
+
 fn key_file(cfg: &Config) -> PathBuf {
-    cfg.data_dir.join("phone-port.key")
+    cfg.data_dir.join(KEY_FILE)
+}
+
+/// For restores: with the old key a restored database would let phones in that were removed since the
+/// backup was made. The server makes a new one and forgets them.
+pub fn drop_key(data_dir: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(data_dir.join(KEY_FILE)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn read_key(cfg: &Config) -> Result<Arc<dyn rustls::sign::SigningKey>> {

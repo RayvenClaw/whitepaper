@@ -27,7 +27,6 @@ import android.provider.DocumentsContract.Document;
 import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
-import android.security.keystore.StrongBoxUnavailableException;
 import android.util.Base64;
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -35,6 +34,7 @@ import java.lang.ref.WeakReference;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
+import java.security.ProviderException;
 import java.security.Signature;
 import java.security.cert.Certificate;
 import java.security.spec.ECGenParameterSpec;
@@ -322,7 +322,7 @@ final class Bridge {
         if (c != null) return c.getPublicKey().getEncoded();
         try {
             return generate(true); // a chip of its own, where there is one
-        } catch (StrongBoxUnavailableException e) {
+        } catch (ProviderException e) { // there is none, or it fails, as some do
             return generate(false); // the processor's protected part
         }
     }

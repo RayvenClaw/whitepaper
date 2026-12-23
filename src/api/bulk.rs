@@ -126,11 +126,16 @@ async fn finish(
 pub async fn bulk_edit(
     State(st): State<AppState>,
     u: AuthUser,
+    phone: Option<axum::Extension<crate::phone::PhoneKey>>,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let method = b["method"]
         .as_str()
         .ok_or_else(|| ApiError::Fields(json!({"method": ["This field is required."]})))?;
+    // the app changes labels this way; permissions, merging and the like are not for the phone port
+    if phone.is_some() && method != "modify_tags" {
+        return Err(ApiError::forbidden());
+    }
     let docs = resolve_selection(&st, &u, &b).await?;
     let params = b.get("parameters").cloned().unwrap_or_else(|| json!({}));
     let r = execute(&st, &u, method, docs, params).await?;

@@ -163,26 +163,28 @@ impl Engine {
             code,
             mine.as_ref().map(|(k, n)| (k.as_slice(), n.as_str())),
         )?;
-        let s = self.store()?;
-        // the address to sign in stays; from here on everything goes through the other one
-        match door {
-            Some(d) => {
-                s.set("door", &d.address)?;
-                s.set("door_key", &d.key)?;
-            }
-            None => {
-                s.unset("door")?;
-                s.unset("door_key")?;
+        // All or nothing: a token must never meet the address or key of another sign-in.
+        // The address to sign in stays; when paired, everything else goes through the other one.
+        let (door, door_key) = door.map(|d| (d.address, d.key)).unzip();
+        let mut s = self.store()?;
+        let tx = s.tx()?;
+        for (k, v) in [
+            ("server", Some(c.base.as_str())),
+            ("user", Some(user.trim())),
+            ("token", Some(token.as_str())),
+            ("pin", trust),
+            ("door", door.as_deref()),
+            ("door_key", door_key.as_deref()),
+            ("signed_out", None),
+        ] {
+            match v {
+                Some(v) => store::set_meta(&tx, k, v)?,
+                None => {
+                    tx.execute("DELETE FROM meta WHERE key = ?", [k])?;
+                }
             }
         }
-        s.set("server", &c.base)?;
-        s.set("user", user.trim())?;
-        s.set("token", &token)?;
-        match trust {
-            Some(t) => s.set("pin", t)?,
-            None => s.unset("pin")?,
-        }
-        s.unset("signed_out")?;
+        tx.commit()?;
         Ok(())
     }
 

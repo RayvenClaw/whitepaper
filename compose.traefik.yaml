@@ -4,6 +4,10 @@
 # If phones reach whitepaper on a port other than 443, PAPERLESS_MTLS_ADDRESS has it (name:port) and
 # WHITEPAPER_PHONE_HOST must be the bare name.
 #
+# The network must hold Traefik and whitepaper only: other containers on it reach the web UI directly,
+# past Traefik and its allow list. Create one just for this and add it to Traefik:
+#   docker network create whitepaper-traefik      (and TRAEFIK_NETWORK=whitepaper-traefik in .env)
+#
 # Traefik needs two entry points. `vpn` must be bound to the VPN address only; that, not the allow
 # list below, is the real wall. In Traefik's own configuration:
 #   command:
@@ -23,7 +27,7 @@ services:
       PAPERLESS_MTLS_ADDRESS: ${PAPERLESS_MTLS_ADDRESS:?set PAPERLESS_MTLS_ADDRESS in .env}
     labels:
       traefik.enable: "true"
-      traefik.docker.network: ${TRAEFIK_NETWORK:-traefik}
+      traefik.docker.network: ${TRAEFIK_NETWORK:-whitepaper-traefik}
 
       # Web UI and API: entry point `vpn`, never `websecure`.
       traefik.http.routers.whitepaper.entrypoints: vpn
@@ -45,4 +49,4 @@ services:
 networks:
   traefik:
     external: true
-    name: ${TRAEFIK_NETWORK:-traefik}
+    name: ${TRAEFIK_NETWORK:-whitepaper-traefik}

@@ -68,6 +68,16 @@ impl Config {
             "off" => OcrMode::Off,
             v => bail!("PAPERLESS_OCR_MODE={v:?}: allowed values are skip, redo, force, off"),
         };
+        let admin_password = var("PAPERLESS_ADMIN_PASSWORD");
+        // what an older .env.example led to: a password that everyone can read there
+        if admin_password
+            .as_deref()
+            .is_some_and(|p| p.trim_start().starts_with("# required"))
+        {
+            bail!(
+                "PAPERLESS_ADMIN_PASSWORD is a comment from .env.example; set a password of your own (and change it in whitepaper if it was in use)"
+            );
+        }
         let port = var("PAPERLESS_PORT").unwrap_or_else(|| "8000".into());
         let bind = var("PAPERLESS_BIND_ADDR").unwrap_or_else(|| "0.0.0.0".into());
         let phone = match (var("PAPERLESS_MTLS_PORT"), var("PAPERLESS_MTLS_ADDRESS")) {
@@ -121,7 +131,7 @@ impl Config {
             task_workers,
             filename_format: var("PAPERLESS_FILENAME_FORMAT"),
             admin_user: var("PAPERLESS_ADMIN_USER"),
-            admin_password: var("PAPERLESS_ADMIN_PASSWORD"),
+            admin_password,
             empty_trash_delay_days: var("PAPERLESS_EMPTY_TRASH_DELAY")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30),

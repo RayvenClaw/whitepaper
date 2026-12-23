@@ -241,16 +241,19 @@ impl FromRequestParts<AppState> for AuthUser {
                 "SELECT user_id, last_used FROM tokens WHERE key_hash = ? AND phone_key IS ?",
             )
             .bind(&h)
-            .bind(phone.map(|p| p.0))
+            .bind(phone.as_ref().map(|p| &p.0))
             .fetch_optional(&state.pool)
             .await?;
             match row {
                 Some(r) => {
-                    // to the day is enough to tell which ones are still in use
+                    // to the day is enough to tell which ones are still in use; of phones the list
+                    // shows it, where a use nobody expects should be noticed
                     let now = chrono::Utc::now();
-                    if r.get::<String, _>("last_used")
-                        < (now - chrono::Duration::days(1)).to_rfc3339()
-                    {
+                    let step = match phone {
+                        Some(_) => chrono::Duration::minutes(5),
+                        None => chrono::Duration::days(1),
+                    };
+                    if r.get::<String, _>("last_used") < (now - step).to_rfc3339() {
                         crate::sql::query("UPDATE tokens SET last_used = ? WHERE key_hash = ?")
                             .bind(now.to_rfc3339())
                             .bind(&h)

@@ -703,6 +703,7 @@ pub fn restore_archive(
     }
     std::fs::create_dir_all(&data)?;
     std::fs::create_dir_all(&media)?;
+    make_way(&data)?;
     let mut ar = tar::Archive::new(open_archive_reader(path, passphrase)?);
     for e in ar.entries()? {
         let mut e = e?;
@@ -1015,6 +1016,7 @@ pub fn pbs_restore(
     }
     std::fs::create_dir_all(&data)?;
     std::fs::create_dir_all(&media)?;
+    make_way(&data)?;
     let res = (|| -> Result<()> {
         for (archive, dest) in [
             ("whitepaper-db.pxar", &data),
@@ -1049,6 +1051,18 @@ pub fn pbs_restore(
         let _ = std::fs::remove_dir_all(to.join("media"));
     }
     res
+}
+
+/// Before a database is replaced: what belongs to the old one must not be taken for the new one's.
+fn make_way(data: &Path) -> Result<()> {
+    crate::phone::drop_key(data)?;
+    for f in ["whitepaper.db-wal", "whitepaper.db-shm"] {
+        match std::fs::remove_file(data.join(f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Whether `to` already holds a database or media files (empty directories do not count).
@@ -1444,7 +1458,13 @@ mod tests {
                     .to_string()
                     .contains("already contains data")
             );
+            let left = ["phone-port.key", "whitepaper.db-wal", "whitepaper.db-shm"]
+                .map(|f| to.join("data").join(f));
+            for f in &left {
+                std::fs::write(f, b"of the old database").unwrap();
+            }
             assert!(restore_archive(&info.path, &to, pass, true).is_ok());
+            assert!(left.iter().all(|f| !f.exists()));
         }
         assert_eq!(list_local(&out).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(root);

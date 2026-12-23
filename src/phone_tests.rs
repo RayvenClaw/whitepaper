@@ -199,8 +199,12 @@ impl<'a> Try<'a> {
 }
 
 async fn ask(c: &mut Conn, method: &str, path: &str, auth: &str) -> u16 {
+    ask_with(c, method, path, auth, "").await
+}
+
+async fn ask_with(c: &mut Conn, method: &str, path: &str, auth: &str, body: &str) -> u16 {
     c.write_all(
-        format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\n{auth}\r\nContent-Length: 0\r\n\r\n")
+        format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\n{auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
             .as_bytes(),
     )
     .await
@@ -427,6 +431,34 @@ async fn the_phone_port_serves_the_library_only() {
         "trash",
     ] {
         assert_eq!(ask(&mut c, "GET", &format!("/api/{k}/"), &t).await, 200);
+    }
+}
+
+#[tokio::test]
+async fn bulk_edits_from_a_phone_change_labels_only() {
+    let s = server().await;
+    let p = phone();
+    let t = pair_up(&s, &p).await;
+    let mut c = Try::with(&p).connect(&s).await.0.unwrap();
+    crate::sql::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename) VALUES (1,'t','','text/plain','c','2024-01-01','2024-01-01','2024-01-01','1')")
+        .execute(&s.st.pool).await.unwrap();
+    for (method, parameters, status) in [
+        (
+            "modify_tags",
+            json!({"add_tags": [], "remove_tags": []}),
+            200,
+        ),
+        ("set_permissions", json!({"owner": null}), 403),
+        ("delete", json!({}), 403),
+        ("merge", json!({}), 403),
+    ] {
+        let b = json!({"documents": [1], "method": method, "parameters": parameters}).to_string();
+        let path = "/api/documents/bulk_edit/";
+        assert_eq!(
+            ask_with(&mut c, "POST", path, &t, &b).await,
+            status,
+            "{method}"
+        );
     }
 }
 
