@@ -76,8 +76,9 @@ final class Bridge {
     /** What the scanner looks for from now on: a QR code to be stored as this photo, or (empty) pages. */
     static native void lookFor(String code);
 
-    /** One picture of the camera, only its brightness; the answer is described in android.rs. */
-    static native float[] look(ByteBuffer y, int stride, int width, int height, int turns, long ms);
+    /** One picture of the camera, its brightness and its tint; the answer is described in android.rs. */
+    static native float[] look(ByteBuffer y, int stride, ByteBuffer u, ByteBuffer v, int tintStride, int tintStep, int width, int height,
+            int turns, long ms);
 
     /** A photo was taken of what the last picture showed. */
     static native void taken();

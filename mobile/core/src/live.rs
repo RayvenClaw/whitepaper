@@ -1,9 +1,12 @@
 //! The live scanner: looks at the pictures the camera sends while it is pointed at a sheet, says where the
 //! sheet is and when to take the photo. No Android here, so all of it can be tested with drawn pictures.
-use crate::scan::{self, Corners, Found, LIKELY, WORK_SIDE, far};
+use crate::{
+    scan::{self, Corners, WORK_SIDE, far, usable},
+    scene::{self, Found, LIKELY, SURE},
+};
 use anyhow::Result;
 use image::{
-    GrayImage, ImageFormat, Luma,
+    GrayImage, ImageFormat, Luma, Rgb, RgbImage,
     imageops::{self, FilterType},
 };
 use imageproc::{
@@ -12,8 +15,9 @@ use imageproc::{
 };
 use std::{collections::VecDeque, path::Path};
 
-/// From here on the photo is taken without being asked for.
-pub const SURE: f32 = 0.9;
+/// Less than this is nothing at all, and less than `LIKELY` a guess. From `SURE` on the photo is taken without
+/// being asked for.
+const GUESS: f32 = 0.5;
 /// So long, and in so many pictures, the sheet has to lie still: a moving one gives a blurred photo.
 const HOLD_MS: u64 = 700;
 const HOLD_FRAMES: usize = 4;
@@ -66,9 +70,10 @@ pub struct Live {
 }
 
 impl Live {
-    /// `gray`: the picture upright and small, see `upright`. `ms`: any clock that only goes forward.
-    pub fn frame(&mut self, gray: &GrayImage, ms: u64) -> Sight {
-        let found = scan::find(&[gray]);
+    /// `small`: the picture upright and small, see `colours`. `ms`: any clock that only goes forward.
+    pub fn frame(&mut self, small: &RgbImage, ms: u64) -> Sight {
+        let found =
+            scene::glance(small, self.run.back().map(|r| &r.1), usable).filter(|f| f.sure >= GUESS);
         if !found.is_some_and(|f| f.sure >= LIKELY) {
             let since = ms.saturating_sub(*self.seen.get_or_insert(ms));
             self.gone |= since >= GONE_MS;
@@ -117,7 +122,7 @@ impl Live {
         if mean < SURE {
             return sight(0.0, false, Say::Still);
         }
-        let now = print(gray, &corners);
+        let now = print(&imageops::grayscale(small), &corners);
         // The same page gives 0.75 and more, also from elsewhere and in other light, two pages of text
         // rarely 0.5. One that never went out of sight has to be clearly another.
         let same = self
@@ -212,21 +217,48 @@ pub fn brightness(y: &[u8], stride: usize, w: u32, h: u32) -> Option<GrayImage> 
     GrayImage::from_raw(w, h, packed.collect())
 }
 
-/// Small enough to look at several times a second, and turned clockwise by `turns` quarters.
-pub fn upright(gray: &GrayImage, turns: u8) -> GrayImage {
+/// The tint of a picture from the camera, in two parts of a quarter of its size: every `step`-th byte of lines
+/// that are `stride` bytes long.
+#[derive(Clone, Copy)]
+pub struct Tint<'a> {
+    pub u: &'a [u8],
+    pub v: &'a [u8],
+    pub stride: usize,
+    pub step: usize,
+}
+
+/// The picture in colour, small enough to look at several times a second, and turned clockwise by `turns`
+/// quarters. Where the tint is missing, it is grey.
+pub fn colours(gray: &GrayImage, tint: Tint, turns: u8) -> RgbImage {
     let (w, h) = gray.dimensions();
     let m = w.max(h).max(1);
-    let f = |v: u32| (v * WORK_SIDE / m).max(1);
-    let small = if m > WORK_SIDE {
-        imageops::resize(gray, f(w), f(h), FilterType::Triangle)
-    } else {
-        gray.clone()
+    let f = |v: u32| {
+        if m > WORK_SIDE {
+            (v * WORK_SIDE / m).max(1)
+        } else {
+            v
+        }
     };
+    let small = match m > WORK_SIDE {
+        true => &imageops::thumbnail(gray, f(w), f(h)),
+        false => gray,
+    };
+    let (sw, sh) = small.dimensions();
+    let out = RgbImage::from_fn(sw, sh, |x, y| {
+        let l = small.get_pixel(x, y).0[0] as f32;
+        // the middle of what this pixel shows
+        let (cx, cy) = ((2 * x + 1) * w / (4 * sw), (2 * y + 1) * h / (4 * sh));
+        let at = cy as usize * tint.stride + cx as usize * tint.step;
+        let part = |p: &[u8]| p.get(at).map_or(0.0, |v| *v as f32 - 128.0);
+        let (u, v) = (part(tint.u), part(tint.v));
+        Rgb([l + 1.402 * v, l - 0.344 * u - 0.714 * v, l + 1.772 * u]
+            .map(|c| c.round().clamp(0.0, 255.0) as u8))
+    });
     match turns % 4 {
-        1 => imageops::rotate90(&small),
-        2 => imageops::rotate180(&small),
-        3 => imageops::rotate270(&small),
-        _ => small,
+        1 => imageops::rotate90(&out),
+        2 => imageops::rotate180(&out),
+        3 => imageops::rotate270(&out),
+        _ => out,
     }
 }
 
@@ -245,12 +277,11 @@ pub fn code(gray: &GrayImage, photo: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{Rgb, RgbImage};
 
     const FLAT: Corners = [(0.15, 0.1), (0.86, 0.12), (0.84, 0.9), (0.13, 0.88)];
 
     /// A page of text on a table as the camera sees it; `text` decides what is written there, 0: nothing.
-    fn view(at: Corners, text: u32, table: u8) -> GrayImage {
+    fn view(at: Corners, text: u32, table: u8) -> RgbImage {
         let mut seed = text.wrapping_mul(2_654_435_761) | 1;
         let mut next = || {
             seed ^= seed << 13;
@@ -286,7 +317,13 @@ mod tests {
         let mut out = GrayImage::new(375, 500);
         let table = Border::Constant(Luma([table]));
         warp_into(&sheet, p, Interpolation::Bilinear, table, &mut out);
-        out
+        coloured(&out)
+    }
+    fn coloured(g: &GrayImage) -> RgbImage {
+        image::DynamicImage::ImageLuma8(g.clone()).into_rgb8()
+    }
+    fn plain(v: u8) -> RgbImage {
+        RgbImage::from_pixel(375, 500, Rgb([v; 3]))
     }
     fn moved(c: Corners, by: f32) -> Corners {
         c.map(|p| (p.0 + by, p.1 - by / 2.0))
@@ -297,7 +334,7 @@ mod tests {
         l: &mut Live,
         from: u64,
         ms: u64,
-        f: impl Fn(u64) -> GrayImage,
+        f: impl Fn(u64) -> RgbImage,
     ) -> (Option<u64>, Sight) {
         let mut last = None;
         for t in (from..=from + ms).step_by(180) {
@@ -338,9 +375,7 @@ mod tests {
     #[test]
     fn takes_no_photo_of_a_table_or_of_half_a_sheet() {
         let mut l = Live::default();
-        let (at, s) = watch(&mut l, 0, 2000, |_| {
-            GrayImage::from_pixel(375, 500, Luma([90]))
-        });
+        let (at, s) = watch(&mut l, 0, 2000, |_| plain(90));
         assert_eq!((at, s.corners, s.say), (None, None, Say::Looking));
         // the lower end is outside
         let low: Corners = [(0.1, 0.4), (0.9, 0.4), (0.9, 1.4), (0.1, 1.4)];
@@ -351,24 +386,41 @@ mod tests {
         assert_eq!((at, s.say), (None, Say::Closer));
         // a table printed on a page that fills the picture
         let (at, s) = watch(&mut l, 13_000, 2000, |_| {
-            GrayImage::from_fn(375, 500, |x, y| {
+            RgbImage::from_fn(375, 500, |x, y| {
                 let (a, b) = ((50..325).contains(&x), (90..420).contains(&y));
                 let line = |v: u32, from: u32| (v - from) % 55 < 2;
-                Luma([if a && b && (line(x, 50) || line(y, 90)) {
-                    40
-                } else {
-                    230
-                }])
+                let on = a && b && (line(x, 50) || line(y, 90));
+                Rgb([if on { 40 } else { 230 }; 3])
             })
         });
         assert_eq!(at, None, "{s:?}");
+    }
+
+    /// Another sheet looks out from below it: it is marked, but its corners are not sure enough.
+    #[test]
+    fn leaves_the_photo_to_the_user_where_the_outline_is_not_clear() {
+        let mut l = Live::default();
+        let below: Corners = [(0.09, 0.2), (0.8, 0.06), (0.93, 0.8), (0.22, 0.94)];
+        let pile = {
+            let (mut under, over) = (view(below, 0, 50), view(FLAT, 7, 50));
+            for (u, o) in under.pixels_mut().zip(over.pixels()) {
+                // what is not table in the upper picture hides the lower one
+                if o.0[0] != 50 {
+                    *u = *o;
+                }
+            }
+            under
+        };
+        let (at, s) = watch(&mut l, 0, 3000, |_| pile.clone());
+        assert_eq!(at, None, "{s:?}");
+        assert!(s.corners.is_some() && s.sure < SURE, "{s:?}");
     }
 
     #[test]
     fn takes_every_page_once() {
         let mut l = Live::default();
         let mut now = 0;
-        let mut see = |l: &mut Live, ms, f: &dyn Fn(u64) -> GrayImage| {
+        let mut see = |l: &mut Live, ms, f: &dyn Fn(u64) -> RgbImage| {
             now += 100_000;
             watch(l, now, ms, f)
         };
@@ -380,7 +432,7 @@ mod tests {
         let (at, _) = see(&mut l, 3000, &|_| view(moved(FLAT, 0.04), 1, 50));
         assert_eq!(at, None);
         // a hand comes and goes
-        let bare = |_| GrayImage::from_pixel(375, 500, Luma([50]));
+        let bare = |_| plain(50);
         see(&mut l, 1000, &bare);
         let (at, s) = see(&mut l, 3000, &|_| view(FLAT, 1, 50));
         assert_eq!((at, s.say), (None, Say::Same));
@@ -409,7 +461,7 @@ mod tests {
         let mut l = Live::default();
         l.frame(&view(FLAT, 1, 50), 0);
         l.frame(&view(FLAT, 1, 50), 100);
-        let bare = GrayImage::from_pixel(375, 500, Luma([50]));
+        let bare = plain(50);
         assert!(l.frame(&bare, 200).corners.is_some());
         assert_eq!(l.frame(&bare, 500).corners, None);
     }
@@ -425,12 +477,36 @@ mod tests {
         assert_eq!(brightness(&y, 3, 4, 3), None);
         assert_eq!(brightness(&[], 0, 0, 0), None);
         // turned a quarter clockwise: the first line becomes the last column
-        let t = upright(&g, 1);
-        assert_eq!((t.dimensions(), t.get_pixel(2, 3).0[0]), ((3, 4), 3));
-        let big = RgbImage::from_pixel(1280, 960, Rgb([9; 3]));
-        assert_eq!(
-            upright(&imageops::grayscale(&big), 3).dimensions(),
-            (375, 500)
+        let none = Tint {
+            u: &[],
+            v: &[],
+            stride: 0,
+            step: 1,
+        };
+        let t = colours(&g, none, 1);
+        assert_eq!((t.dimensions(), t.get_pixel(2, 3).0), ((3, 4), [3; 3]));
+        // both parts of the tint in one line, as most phones send them: red on the left, blue on the right
+        let gray = GrayImage::from_pixel(1280, 960, Luma([120]));
+        let mut uv = vec![0u8; 1300 * 480];
+        for (i, p) in uv.iter_mut().enumerate() {
+            *p = match (i % 1300 < 640, i % 2 == 0) {
+                (true, true) | (false, false) => 90,
+                _ => 200,
+            };
+        }
+        let tint = Tint {
+            u: &uv,
+            v: &uv[1..],
+            stride: 1300,
+            step: 2,
+        };
+        let c = colours(&gray, tint, 0);
+        assert_eq!(c.dimensions(), (500, 375));
+        let (l, r) = (c.get_pixel(20, 370).0, c.get_pixel(480, 5).0);
+        assert!(
+            l[0] > 200 && l[2] < 70 && r[0] < 80 && r[2] > 230,
+            "{l:?} {r:?}"
         );
+        assert_eq!(colours(&gray, none, 3).dimensions(), (375, 500));
     }
 }

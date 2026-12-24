@@ -13,6 +13,7 @@ pub mod names;
 pub mod places;
 pub mod render;
 pub mod scan;
+pub mod scene;
 pub mod store;
 pub mod sync;
 pub mod tls;

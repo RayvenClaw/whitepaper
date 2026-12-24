@@ -701,9 +701,9 @@ public final class ScanActivity extends Activity {
         float[] r;
         try (Image i = reader.acquireLatestImage()) {
             if (i == null || shooting) return;
-            Image.Plane y = i.getPlanes()[0];
-            r = Bridge.look(y.getBuffer(), y.getRowStride(), i.getWidth(), i.getHeight(), turn() / 90,
-                    SystemClock.elapsedRealtime());
+            Image.Plane[] p = i.getPlanes();
+            r = Bridge.look(p[0].getBuffer(), p[0].getRowStride(), p[1].getBuffer(), p[2].getBuffer(), p[1].getRowStride(),
+                    p[1].getPixelStride(), i.getWidth(), i.getHeight(), turn() / 90, SystemClock.elapsedRealtime());
         } catch (IllegalStateException e) {
             return; // closed meanwhile
         }

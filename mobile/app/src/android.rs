@@ -358,7 +358,7 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_lookFor<'a>(
     .resolve::<LogErrorAndDefault>()
 }
 
-/// Looks at one picture of the camera, of which only the brightness is needed. The answer: what to say
+/// Looks at one picture of the camera: its brightness, and its tint in two parts. The answer: what to say
 /// (`live::Say`, or 5: the code was read and stored), how sure it is, how much of holding still is done,
 /// whether to take the photo; then x and y of the four corners, if a sheet is seen.
 #[unsafe(no_mangle)]
@@ -367,25 +367,38 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_look<'a>(
     _: JClass<'a>,
     y: JByteBuffer<'a>,
     stride: jint,
+    u: JByteBuffer<'a>,
+    v: JByteBuffer<'a>,
+    tint_stride: jint,
+    tint_step: jint,
     width: jint,
     height: jint,
     turns: jint,
     ms: jlong,
 ) -> JFloatArray<'a> {
     env.with_env(|env| -> jni::errors::Result<JFloatArray<'a>> {
-        let (at, len) = (
-            env.get_direct_buffer_address(&y)?,
-            env.get_direct_buffer_capacity(&y)?,
-        );
-        // SAFETY: the buffer belongs to an image that Java closes only after this call has returned, and
-        // the camera does not write into an image that was handed out.
-        let y = unsafe { std::slice::from_raw_parts(at, len) };
+        let mut bytes = |b: &JByteBuffer<'a>| -> jni::errors::Result<&'a [u8]> {
+            let (at, len) = (
+                env.get_direct_buffer_address(b)?,
+                env.get_direct_buffer_capacity(b)?,
+            );
+            // SAFETY: the buffer belongs to an image that Java closes only after this call has returned, and
+            // the camera does not write into an image that was handed out.
+            Ok(unsafe { std::slice::from_raw_parts(at, len) })
+        };
+        let (y, u, v) = (bytes(&y)?, bytes(&u)?, bytes(&v)?);
         let size = |v: jint| u32::try_from(v).unwrap_or(0);
+        let tint = live::Tint {
+            u,
+            v,
+            stride: size(tint_stride) as usize,
+            step: size(tint_step) as usize,
+        };
         let mut out = vec![0.0; 4];
         if let Some(gray) = live::brightness(y, size(stride) as usize, size(width), size(height)) {
             match LOOKING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 Some(Looking::Sheets(l)) => {
-                    let s = l.frame(&live::upright(&gray, turns as u8), ms as u64);
+                    let s = l.frame(&live::colours(&gray, tint, turns as u8), ms as u64);
                     out = vec![s.say as u8 as f32, s.sure, s.held, s.take as u8 as f32];
                     out.extend(s.corners.iter().flatten().flat_map(|c| [c.0, c.1]));
                 }
