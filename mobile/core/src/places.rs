@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
 /// What belongs to the phone rather than to a server goes along to a new library.
-pub(crate) const SHARED: [&str; 20] = [
+pub(crate) const SHARED: [&str; 21] = [
     "theme",
     "lock",
     "lock_after",
@@ -24,6 +24,7 @@ pub(crate) const SHARED: [&str; 20] = [
     "write-size",
     "write-paper",
     "scan_look",
+    "scan_smooth",
     "scan_quality",
     "sync_every",
 ];

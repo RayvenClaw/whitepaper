@@ -67,7 +67,7 @@ CREATE TABLE scan_pages (
 ";
 
 /// Changes to the database since the first release, applied in order; `SCHEMA` is version 1.
-const UPGRADES: [&str; 2] = [
+const UPGRADES: [&str; 3] = [
     "
 ALTER TABLE uploads ADD COLUMN correspondent INTEGER;
 ALTER TABLE uploads ADD COLUMN document_type INTEGER;
@@ -75,6 +75,7 @@ ALTER TABLE uploads ADD COLUMN created TEXT;
 ",
     // `server` with the waiting edits on top; empty while there are none
     "ALTER TABLE docs ADD COLUMN now TEXT;",
+    "ALTER TABLE scan_pages ADD COLUMN smooth INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// A document as it is shown, as JSON, in a query over `docs d`.

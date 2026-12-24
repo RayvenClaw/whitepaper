@@ -2512,6 +2512,7 @@ impl Ctl {
             scan::Look::BlackWhite => 2,
             scan::Look::Photo => 3,
         });
+        ui.set_corner_smooth(p.smooth);
         let corners = p.corners;
         *self.corner.borrow_mut() = Some(p.clone());
         self.set_corners(corners);
@@ -2566,6 +2567,7 @@ impl Ctl {
             scan::Look::BlackWhite,
             scan::Look::Photo,
         ][self.ui().get_corner_look().clamp(0, 3) as usize];
+        p.smooth = self.ui().get_corner_smooth();
         scan::usable(&p.corners).then_some(p)
     }
 

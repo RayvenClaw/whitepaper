@@ -2859,6 +2859,8 @@ mod tests {
             json!({"look": "bw", "pages": []}),
             json!({"look": "bw", "pages": [2]}),
             json!({"look": "bw", "pages": ["1"]}),
+            json!({"look": "bw", "smooth": "yes"}),
+            json!({"look": "original", "smooth": true}),
         ] {
             let (s, _, _) = send(looks.clone(), bad.clone()).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
@@ -2880,8 +2882,21 @@ mod tests {
             let w = shapes(&st, id).await[0];
             assert!((w - 0.74).abs() < 0.05, "still cut: {w}");
         }
-        let (_, _, j) = send(looks.clone(), json!({"look": "bw"})).await;
+        let (_, _, j) = send(looks.clone(), json!({"look": "bw", "smooth": false})).await;
         assert_eq!(j["task_id"], Value::Null, "it looks like that already");
+        // without its creases: another look, and taken from the photo with the same cut
+        let uri = format!("/api/documents/{id}/crops/1/image/?side=200&look=bw&smooth=1");
+        assert_eq!(get(uri).await.0, StatusCode::OK);
+        let (_, _, j) = send(looks.clone(), json!({"look": "bw", "smooth": true})).await;
+        assert!(j["task_id"].is_string(), "{j}");
+        work(&st).await;
+        assert_eq!(stored(&st, id).await.0, "CCITTFaxDecode DeviceGray");
+        let w = shapes(&st, id).await[0];
+        assert!((w - 0.74).abs() < 0.05, "still cut: {w}");
+        assert_eq!(
+            get(looks.clone()).await.2["pages"],
+            json!([{"page": 1, "look": "bw", "smooth": true}])
+        );
         // the thumbnail shows it, and the original is as it was sent
         let thumb = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
         let thumb = image::open(thumb).unwrap().to_luma8();
@@ -2929,11 +2944,14 @@ mod tests {
         assert!(shapes(&st, pid).await.is_empty(), "no archive version yet");
         let (s, _, e) = send(looks.clone(), json!({"look": "gray", "pages": [1]})).await;
         assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("not a picture"));
-        send(looks.clone(), json!({"look": "gray"})).await;
+        send(looks.clone(), json!({"look": "gray", "smooth": true})).await;
         work(&st).await;
         assert_eq!(
             get(looks.clone()).await.2["pages"],
-            json!([{"page": 2, "look": "gray"}, {"page": 3, "look": "gray"}])
+            json!([
+                {"page": 2, "look": "gray", "smooth": true},
+                {"page": 3, "look": "gray", "smooth": true}
+            ])
         );
         let a: String = crate::sql::scalar("SELECT archive_filename FROM documents WHERE id = ?")
             .bind(pid)
@@ -2959,7 +2977,7 @@ mod tests {
         work(&st).await;
         assert_eq!(
             get(looks.clone()).await.2["pages"],
-            json!([{"page": 2, "look": "gray"}])
+            json!([{"page": 2, "look": "gray", "smooth": true}])
         );
 
         // several at once: what has no scans is left out, and what looks like that already

@@ -264,6 +264,7 @@ export global Ui {
     in-out property <[Corner]> corners;
     in-out property <int> corner-tab;
     in-out property <int> corner-look;
+    in-out property <bool> corner-smooth;
     callback corner-moved;
     callback corner-whole;
     callback corner-find;
@@ -1467,6 +1468,8 @@ component CornersPage inherits VerticalLayout {
                 Button { text: Ui.corner-server ? "Whole page" : "Whole photo"; clicked => { Ui.corner-whole(); } }
             }
             if Ui.corner-tab == 1 && !Ui.corner-server: Segments { options: ["Colour", "Grey", "B/W", "Photo"]; current: Ui.corner-look; selected(i) => { Ui.corner-look = i; Ui.corner-show(1); } }
+            // the photo as it is keeps its creases, too
+            if Ui.corner-tab == 1 && !Ui.corner-server && Ui.corner-look != 3: Toggle { text: "Smooth out creases"; hint: "Bent edges and lines become straight again."; checked: Ui.corner-smooth; toggled(v) => { Ui.corner-smooth = v; Ui.corner-show(1); } }
             HorizontalLayout {
                 spacing: 8px;
                 if !Ui.corner-server: Button { text: "Retake"; icon: Icons.camera; clicked => { Ui.corner-retake(); } }

@@ -640,7 +640,7 @@ pub fn extract(
                     page: u32,
                     notes: &mut Vec<String>|
      -> (ocr::PageOcr, DynamicImage, Option<Vec<u8>>) {
-        let Some(look) = chosen.looks.get(&page) else {
+        let Some(how) = chosen.looks.get(&page) else {
             let o = read(&s.img, notes);
             return match o.turns {
                 0 => (o, s.img.clone(), s.jpeg.clone()),
@@ -652,9 +652,9 @@ pub fn extract(
         let mut o = read(&gray, notes);
         let long = |i: &DynamicImage| i.width().max(i.height()) as f32;
         let before = long(&gray);
-        let img = match look {
+        let img = match how.look {
             Look::Gray => gray,
-            l => clean::clean(&s.img, *l),
+            l => clean::clean(&s.img, l),
         };
         let img = turned(&img, o.turns);
         // black and white pages are finer than what was read
@@ -662,20 +662,11 @@ pub fn extract(
         for w in &mut o.words {
             (w.x, w.y, w.w, w.h) = (w.x * k, w.y * k, w.w * k, w.h * k);
         }
-        let jpeg = match look {
+        let jpeg = match how.look {
             Look::BlackWhite => None,
             _ => crops::jpeg(&img, 85).ok(),
         };
         (o, img, jpeg)
-    };
-    let cut_as_wanted = |page: u32, src: Src, notes: &mut Vec<String>| -> Src {
-        let Some(c) = chosen.cut(page) else {
-            return src;
-        };
-        crops::cut(&src, c).unwrap_or_else(|e| {
-            notes.push(format!("page {page} not cut: {e:#}"));
-            src
-        })
     };
     let build_archive = |pages: Vec<OcrPage>, title: &str| -> Result<(Vec<u8>, String, f32)> {
         let mut content = String::new();
@@ -728,10 +719,8 @@ pub fn extract(
                     match &mut new_doc {
                         Some(out) if chosen.changes(*num) => {
                             let done = (|| -> Result<_> {
-                                let mut s = crops::page_picture(&doc, bytes, idx, *pid)?;
-                                if let Some(c) = chosen.cut(*num) {
-                                    s = crops::cut(&s, c)?;
-                                }
+                                let s = crops::page_picture(&doc, bytes, idx, *pid)?;
+                                let s = chosen.sheet(*num, s);
                                 let (o, img, jpeg) = ocr_page(&s, *num, &mut notes);
                                 let size = turned_size(&s, o.turns);
                                 let thumb = make_thumb(&img);
@@ -807,7 +796,7 @@ pub fn extract(
                 match src {
                     Ok(src) => {
                         let src = match is_picture {
-                            true => cut_as_wanted(*num, src, &mut notes),
+                            true => chosen.sheet(*num, src),
                             false => src,
                         };
                         // a page of text that could not be read as such is no picture to clean up
@@ -815,8 +804,10 @@ pub fn extract(
                             true => ocr_page(&src, *num, &mut notes),
                             false => ocr_page(&src, 0, &mut notes),
                         };
+                        // corners are those of the page as it was sent, so not without its creases
                         if is_picture
                             && !known.contains_key(num)
+                            && !chosen.smooth(*num)
                             && let Some(c) = look_for_paper(&src, &o, &img, eng.as_deref())
                         {
                             crops.push((*num, c));
@@ -866,9 +857,10 @@ pub fn extract(
             let n = srcs.len() as i64;
             let mut ocred = vec![];
             for (page, s) in (1u32..).zip(srcs) {
-                let s = cut_as_wanted(page, s, &mut notes);
+                let s = chosen.sheet(page, s);
                 let (o, img, jpeg) = ocr_page(&s, page, &mut notes);
                 if !known.contains_key(&page)
+                    && !chosen.smooth(page)
                     && let Some(c) = look_for_paper(&s, &o, &img, eng.as_deref())
                 {
                     crops.push((page, c));

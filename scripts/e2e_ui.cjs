@@ -208,7 +208,7 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
     l.addColorStop(0, "#e8d9bd"); l.addColorStop(0.5, "#c9b591"); l.addColorStop(0.56, "#87775c"); l.addColorStop(1, "#6d5f49"); g.fillStyle = l; g.fillRect(0, 0, 1240, 1754);
     return c.toDataURL("image/jpeg", 0.8);
   }, "data:image/png;base64," + require("fs").readFileSync(`${fx}/rechnung_stadtwerke.png`).toString("base64"))).split(",")[1], "base64");
-  const lookState = async (id) => (await (await ctx.request.get(`${base}/api/documents/${id}/looks/`)).json()).pages.map((c) => `${c.page}:${c.look}`).join();
+  const lookState = async (id) => (await (await ctx.request.get(`${base}/api/documents/${id}/looks/`)).json()).pages.map((c) => `${c.page}:${c.look}${c.smooth ? "+smooth" : ""}`).join();
   const white = async (id) => p.evaluate(async (u) => {
     const b = await createImageBitmap(await (await fetch(u, { cache: "no-store" })).blob()); const c = new OffscreenCanvas(b.width, b.height); const g = c.getContext("2d"); g.drawImage(b, 0, 0);
     const d = g.getImageData(0, 0, b.width, b.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) n += d[i] > 245 && d[i + 1] > 245 && d[i + 2] > 245; return n / (d.length / 4);
@@ -243,6 +243,37 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.screenshot({ path: `${shots}/clean-up-bulk.png` });
   await p.selectOption(".bulk select[aria-label='Clean up scans']", { label: "Grey" }); await p.waitForSelector(".toast:has-text('being changed')"); await reread(did, was);
   check("several documents are cleaned up at once", (await lookState(did)) === "1:gray,2:gray");
+  await p.goto(`${base}/documents`); await p.waitForSelector("table.docs tbody tr a"); await p.check(".listhead input[type=checkbox]"); await p.waitForSelector(".bulk"); was = await modified(did);
+  await p.selectOption(".bulk select[aria-label='Clean up scans']", { label: "Black and white, smoothed" }); await reread(did, was);
+  check("several documents are smoothed out at once", (await lookState(did)) === "1:bw+smooth,2:bw+smooth", await lookState(did));
+
+  // ---- a letter that was folded and lies in waves is made flat: previews, then the page and its text
+  const waves = Buffer.from((await p.evaluate(async (src) => {
+    const img = new Image(); img.src = src; await img.decode();
+    const c = document.createElement("canvas"); c.width = 1240; c.height = 1754; const g = c.getContext("2d");
+    g.fillStyle = "#f4f1ea"; g.fillRect(0, 0, 1240, 1754); g.globalCompositeOperation = "multiply";
+    const k = 1240 / img.width, up = (x) => 26 * Math.sin(x / 170);
+    for (let x = 0; x < 1240; x++) g.drawImage(img, x / k, 0, 1 / k, img.height, x, up(x), 1, img.height * k);
+    for (const [y, h, l] of [[0, 560, "#f6f2ea"], [560, 620, "#9a8f80"], [1180, 574, "#d8cfc0"]]) {
+      g.fillStyle = l; g.beginPath(); g.moveTo(0, y); g.lineTo(1240, y + 40 * (y > 0)); g.lineTo(1240, y + h + 40); g.lineTo(0, y + h); g.fill();
+    }
+    return c.toDataURL("image/jpeg", 0.85);
+  }, "data:image/png;base64," + require("fs").readFileSync(`${fx}/rechnung_stadtwerke.png`).toString("base64"))).split(",")[1], "base64");
+  await p.goto(base + "/upload"); await p.setInputFiles("input[type=file]", { name: "gefaltet.jpg", mimeType: "image/jpeg", buffer: waves });
+  await p.click(".uploads a:has-text('open document')", { timeout: 120000 }); await p.waitForSelector(".detail iframe"); const bid = docId();
+  await p.click("summary:has-text('File tools')"); await openLooks();
+  check("creases stay unless somebody ticks it", !(await p.isChecked(".modal label:has-text('Smooth out creases') input")));
+  const flatter = p.waitForResponse((r) => /look=bw&smooth=1/.test(r.url())); await p.check(".modal label:has-text('Smooth out creases') input");
+  check("the preview shows the page without its creases", (await flatter).ok());
+  await p.waitForSelector(".looks .large img[src*='smooth=1']"); await p.waitForTimeout(500); await p.screenshot({ path: `${shots}/smooth.png` });
+  await p.click(".looks .choice label:has-text('Colour')"); await p.waitForSelector(".looks .large img[alt*='colour']"); await p.screenshot({ path: `${shots}/smooth-colour.png` });
+  was = await modified(bid); await p.click(".modal button.primary:has-text('Apply')"); await cleaned(bid, was);
+  const flat = await (await ctx.request.get(`${base}/api/documents/${bid}/`)).json();
+  check("the folded letter is flat, white and read", (await lookState(bid)) === "1:color+smooth" && (await white(bid)) > 0.8 && /Stadtwerke/.test(flat.content), `${await lookState(bid)} ${await white(bid)}`);
+  await openLooks(); check("what was chosen is remembered", await p.isChecked(".modal label:has-text('Smooth out creases') input")); await p.keyboard.press("Escape");
+  was = await modified(bid); await p.click("button:has-text('Undo clean-up')"); await cleaned(bid, was);
+  check("smoothing can be undone", (await lookState(bid)) === "" && (await white(bid)) < 0.3, `${await white(bid)}`);
+
   await p.goto(`${base}/settings/security`); await p.waitForSelector("code.key"); const code = await p.locator("code.key").innerText();
   await p.locator("code.key").scrollIntoViewIfNeeded(); await p.screenshot({ path: `${shots}/server-key.png` });
   check("the server's key is shown for the app", /^([A-Z2-7]{4}-){4}[A-Z2-7]{4}$/.test(code), code);

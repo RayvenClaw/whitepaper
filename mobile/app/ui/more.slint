@@ -76,6 +76,7 @@ export global Desk {
     in property <string> up-type;
     in property <string> receipt-tags;
     in property <int> scan-look;
+    in property <bool> scan-smooth;
     in property <int> scan-quality: 1;
     in property <bool> save-reviews;
     in property <int> write-font;
@@ -453,6 +454,7 @@ export component FilingPage inherits VerticalLayout {
             Segments { options: ["Colour", "Grey", "B/W", "Photo"]; current: Desk.scan-look; selected(i) => { Desk.set("scan_look", ["color", "gray", "bw", "photo"][i]); } }
             Segments { options: ["Small", "Normal", "Fine"]; current: Desk.scan-quality; selected(i) => { Desk.set("scan_quality", ["small", "normal", "fine"][i]); } }
             Muted { text: "Small files upload faster; fine ones keep the smallest print."; }
+            Toggle { text: "Smooth out creases"; hint: "For paper that was folded or crumpled. Saving a page takes longer."; checked: Desk.scan-smooth; toggled(v) => { Desk.set("scan_smooth", v ? "1" : "0"); } }
         }
         Card {
             Toggle { text: "Saving takes it out of the inbox"; hint: "A document you edited and saved counts as checked."; checked: Desk.save-reviews; toggled(v) => { Desk.set("save_reviews", v ? "1" : "0"); } }

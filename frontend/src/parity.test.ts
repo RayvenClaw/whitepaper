@@ -192,13 +192,7 @@ describe("the mobile app can do what the web UI can", () => {
   it("knows the same kinds of fields, looks, orders and rules of views", () => {
     const has = (l: string[], where: string) => l.filter((k) => !file(code, where).includes(`"${k}"`));
     expect(has(Object.keys(CF_TYPES), "/ctl/manage.rs"), HOW).toEqual([]);
-    expect(
-      has(
-        LOOKS.map(([k]) => k),
-        "/ctl/papers.rs",
-      ),
-      HOW,
-    ).toEqual([]);
+    expect(has([...LOOKS.map(([k]) => k), "smooth"], "/ctl/papers.rs"), HOW).toEqual([]);
     const orders = COLUMNS.flatMap(([, , by]) => by ?? []);
     expect(has(orders, "/core/src/store.rs"), HOW).toEqual([]);
     const rules = Array.from({ length: 100 }, (_, n) => n).filter((n) => describeRule(n));

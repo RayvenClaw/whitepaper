@@ -957,14 +957,16 @@ pub async fn run(
                     .bind(id).bind(page).bind(corners).bind(state),
             );
         }
-        for (page, look) in crate::looks::exported(&records[d.rec]["__whitepaper_looks__"]) {
+        for (page, look, smooth) in crate::looks::exported(&records[d.rec]["__whitepaper_looks__"])
+        {
             batch.push(
                 sql::query(
-                    "INSERT OR IGNORE INTO page_looks (document_id, page, look) VALUES (?,?,?)",
+                    "INSERT OR IGNORE INTO page_looks (document_id, page, look, smooth) VALUES (?,?,?,?)",
                 )
                 .bind(id)
                 .bind(page)
-                .bind(look),
+                .bind(look)
+                .bind(smooth),
             );
         }
         doc_ids.insert(pk, id);
@@ -1432,7 +1434,7 @@ mod tests {
         let one = json!([
             {"model": "documents.document", "pk": 1, "fields": {"title": "First", "content": "alpha", "mime_type": "text/plain", "checksum": sha(b"one"), "created": "2023-05-04", "added": "2024-01-02T00:00:00Z", "tags": [1, 2], "owner": 1, "archive_serial_number": 7}, "__exported_file_name__": "2023/one.txt",
                 "__whitepaper_crops__": [{"page": 1, "corners": [[0, 0], [0.5, 0], [0.5, 1], [0, 1]], "state": "applied"}, {"page": 2, "corners": [], "state": "applied"}],
-                "__whitepaper_looks__": [{"page": 1, "look": "bw"}, {"page": 2, "look": "sepia"}]},
+                "__whitepaper_looks__": [{"page": 1, "look": "bw", "smooth": true}, {"page": 2, "look": "sepia"}, {"page": 3, "look": "gray"}]},
             {"model": "documents.note", "pk": 1, "fields": {"document": 1, "note": "n", "created": "", "user": 3}},
             {"model": "documents.customfieldinstance", "pk": 1, "fields": {"document": 1, "field": 2, "value_select": "x2"}},
             {"model": "documents.customfieldinstance", "pk": 2, "fields": {"document": 1, "field": 3, "value_document_ids": [2, 77]}},
@@ -1529,9 +1531,10 @@ mod tests {
             "3 1 [[0.0,0.0],[0.5,0.0],[0.5,1.0],[0.0,1.0]] applied"
         );
         assert_eq!(
-            text("SELECT group_concat(document_id || ' ' || page || ' ' || look) FROM page_looks")
+            text("SELECT group_concat(document_id || ' ' || page || ' ' || look || ' ' || smooth) FROM page_looks")
                 .await,
-            "3 1 bw"
+            // an older export says nothing about creases
+            "3 1 bw 1,3 3 gray 0"
         );
         // nothing is left of the unpacked files
         assert_eq!(std::fs::read_dir(&st.cfg.media_root).unwrap().count(), 1);

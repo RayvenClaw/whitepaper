@@ -22,6 +22,8 @@ it("addresses the picture of a page", () => {
   expect(imageUrl(7, 2)).toBe("/api/documents/7/crops/2/image/?side=1400");
   expect(imageUrl(7, 2, WHOLE, 300)).toBe("/api/documents/7/crops/2/image/?side=300&corners=0,0,1,0,1,1,0,1");
   expect(imageUrl(7, 2, undefined, 300, "bw")).toBe("/api/documents/7/crops/2/image/?side=300&look=bw");
+  expect(imageUrl(7, 2, undefined, 300, "bw", true)).toBe("/api/documents/7/crops/2/image/?side=300&look=bw&smooth=1");
+  expect(imageUrl(7, 2, undefined, 300, "original", true)).toBe("/api/documents/7/crops/2/image/?side=300");
   expect(lookName("bw")).toBe("black and white");
 });
 

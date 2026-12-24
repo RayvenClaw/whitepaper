@@ -316,6 +316,7 @@ impl Ctl {
             Some("photo") => 3,
             _ => 0,
         });
+        ui.set_scan_smooth(s.flag("scan_smooth", false));
         ui.set_scan_quality(match s.get("scan_quality").as_deref() {
             Some("small") => 0,
             Some("fine") => 2,

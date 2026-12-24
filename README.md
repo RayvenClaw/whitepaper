@@ -21,6 +21,8 @@ docker compose logs whitepaper | grep password   # the password made up on the f
   sharp writing, in colour, grey or black and white. Only when you ask for it, on the document's page (*File tools → Clean up scan…*, with a
   preview of each) or for many documents at once (*Clean up scans…* in the list). The text is read again from the cleaned page. The original
   file is never changed, so it can be undone.
+* **Smooth out creases**: tick it while cleaning up, and paper that was folded or crumpled becomes flat: bent edges and lines straight, the shadows of the
+  folds gone. No letter is made up or redrawn, and much more of the text is recognised. The app's scanner can do it, too.
 * **Accounts**: HttpOnly cookie sessions with CSRF protection, TOTP two-factor authentication with recovery codes, session management, login throttling, light/dark/system theme.
 * **Backup**: consistent database snapshot + media, to local `tar.zst` archives (optionally passphrase-encrypted, verified after writing, retention) and/or to a **Proxmox Backup Server** (certificate fingerprint pinned manually, optional Proxmox client-side encryption with key management). Scheduler, run history and admin page included; restore is an offline `whitepaper restore`.
 * **Web UI**: filters (dates, several tags, "without", custom field conditions) that save as views, a review mode for the inbox with suggestions, bulk editing, PDF tools (turn, delete pages, split, merge, read again), scanning with the phone camera (several photos, turned and cropped, become one PDF), custom fields, share links with an end date, per-document permissions, users and groups, system status; works on phones.
@@ -50,7 +52,7 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
   also when the app is closed or the phone was restarted. A file is never uploaded twice.
 * **Scanning**: point the camera at a page: its edges are marked while you move, and once the app is 90 % sure and the page lies still it takes the photo by
   itself. Lay down the next page and go on; the same one is not taken twice. A button takes photos by hand, *Auto* can be switched off, and there is a light. Pages are
-  straightened, shadows removed, and all become one PDF; title, date, correspondent, type and tags can be set right there. All on the phone; the server recognises the text after the upload.
+  straightened, shadows removed, creases and folds smoothed out if you like, and all become one PDF; title, date, correspondent, type and tags can be set right there. All on the phone; the server recognises the text after the upload.
 * **Writing**: memos and letters, also without a connection; receipts from the QR code on the till (fetched from the shop, or read from an Austrian register code).
 * **Your phone**: app lock with finger, face or PIN, no screenshots, documents in the system's file picker, a widget, notifications about new documents and
   deadlines (the phone asks your server itself every few hours; no push service), several servers, own HTTP headers.

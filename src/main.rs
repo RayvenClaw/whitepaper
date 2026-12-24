@@ -10,6 +10,9 @@ mod clean;
 #[path = "../mobile/core/src/compose.rs"]
 mod compose;
 mod config;
+// the app's scanner takes creases out the same way
+#[path = "../mobile/core/src/creases.rs"]
+mod creases;
 mod crops;
 mod db;
 mod enc;

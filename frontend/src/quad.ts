@@ -40,8 +40,19 @@ export const LOOKS: readonly (readonly [Look, string])[] = [
 ];
 export const lookName = (l: Look) => (LOOKS.find(([k]) => k === l)?.[1] ?? l).toLowerCase();
 
-export const imageUrl = (id: number, page: number, cut?: Quad, side = 1400, look: Look = "original") =>
-  `/api/documents/${id}/crops/${page}/image/?side=${side}${cut ? `&corners=${cut.flat().join(",")}` : ""}${look === "original" ? "" : `&look=${look}`}`;
+/** `smooth`: without its creases; the page as it was sent keeps them. */
+export const imageUrl = (
+  id: number,
+  page: number,
+  cut?: Quad,
+  side = 1400,
+  look: Look = "original",
+  smooth = false,
+) => {
+  const corners = cut ? `&corners=${cut.flat().join(",")}` : "";
+  const how = look === "original" ? "" : `&look=${look}${smooth ? "&smooth=1" : ""}`;
+  return `/api/documents/${id}/crops/${page}/image/?side=${side}${corners}${how}`;
+};
 
 /** "1", "1 and 2", "1, 2 and 5" */
 export const listed = (n: number[]) => (n.length < 2 ? n.join("") : `${n.slice(0, -1).join(", ")} and ${n.at(-1)}`);

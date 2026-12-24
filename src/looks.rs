@@ -19,30 +19,42 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 /// The pages that were cleaned up; all others stay as they are.
-pub type Looks = HashMap<u32, Look>;
+pub type Looks = HashMap<u32, Cleaned>;
+
+/// What somebody chose for a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cleaned {
+    pub look: Look,
+    /// Its creases are taken out first: bent edges and lines become straight, the shadows of folds go.
+    pub smooth: bool,
+}
 
 // ---- what is stored --------------------------------------------------------------------------------------
 
 pub async fn known(pool: &Pool, id: i64) -> Result<Looks> {
-    let rows: Vec<(i64, String)> =
-        crate::sql::query_as("SELECT page, look FROM page_looks WHERE document_id = ?")
+    let rows: Vec<(i64, String, bool)> =
+        crate::sql::query_as("SELECT page, look, smooth FROM page_looks WHERE document_id = ?")
             .bind(id)
             .fetch_all(pool)
             .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(page, look)| Some((page as u32, Look::from_name(&look)?)))
+        .filter_map(|(page, look, smooth)| {
+            let look = Look::from_name(&look)?;
+            Some((page as u32, Cleaned { look, smooth }))
+        })
         .collect())
 }
 
-async fn put(pool: &Pool, id: i64, page: u32, look: Option<Look>) -> Result<()> {
-    match look {
-        Some(l) => crate::sql::query(
-            "INSERT OR REPLACE INTO page_looks (document_id, page, look) VALUES (?,?,?)",
+async fn put(pool: &Pool, id: i64, page: u32, how: Option<Cleaned>) -> Result<()> {
+    match how {
+        Some(c) => crate::sql::query(
+            "INSERT OR REPLACE INTO page_looks (document_id, page, look, smooth) VALUES (?,?,?,?)",
         )
         .bind(id)
         .bind(page as i64)
-        .bind(l.name()),
+        .bind(c.look.name())
+        .bind(c.smooth),
         None => crate::sql::query("DELETE FROM page_looks WHERE document_id = ? AND page = ?")
             .bind(id)
             .bind(page as i64),
@@ -57,9 +69,9 @@ pub async fn pages_deleted(pool: &Pool, id: i64, gone: &[u32]) -> Result<()> {
     let all = known(pool, id).await?;
     forget(pool, id).await?;
     let gone: std::collections::HashSet<u32> = gone.iter().copied().collect();
-    for (page, look) in all.into_iter().filter(|(p, _)| !gone.contains(p)) {
+    for (page, how) in all.into_iter().filter(|(p, _)| !gone.contains(p)) {
         let before = gone.iter().filter(|g| **g < page).count() as u32;
-        put(pool, id, page - before, Some(look)).await?;
+        put(pool, id, page - before, Some(how)).await?;
     }
     Ok(())
 }
@@ -79,12 +91,12 @@ pub async fn export(pool: &Pool, id: i64) -> Result<Value> {
     all.sort_unstable_by_key(|(page, _)| *page);
     Ok(all
         .into_iter()
-        .map(|(page, look)| json!({"page": page, "look": look.name()}))
+        .map(|(page, c)| json!({"page": page, "look": c.look.name(), "smooth": c.smooth}))
         .collect())
 }
 
-/// What `export` wrote, as page and look; anything else is left out.
-pub fn exported(v: &Value) -> Vec<(i64, &'static str)> {
+/// What `export` wrote, as page, look and whether its creases go; anything else is left out.
+pub fn exported(v: &Value) -> Vec<(i64, &'static str, bool)> {
     v.as_array()
         .into_iter()
         .flatten()
@@ -92,6 +104,8 @@ pub fn exported(v: &Value) -> Vec<(i64, &'static str)> {
             Some((
                 p["page"].as_i64()?,
                 Look::from_name(p["look"].as_str()?)?.name(),
+                // an older export says nothing about it
+                p["smooth"] == true,
             ))
         })
         .collect()
@@ -99,16 +113,28 @@ pub fn exported(v: &Value) -> Vec<(i64, &'static str)> {
 
 // ---- API -------------------------------------------------------------------------------------------------
 
-/// The look a request asks for; `None` is the page as it was sent.
-pub fn wanted(v: &Value) -> ApiResult<Option<Look>> {
-    match v {
-        Value::Null => Err(ApiError::field("look", "This field is required.")),
-        v if v == "original" => Ok(None),
+/// What a request asks for with `look` and `smooth`; `None` is the page as it was sent.
+pub fn wanted(v: &Value) -> ApiResult<Option<Cleaned>> {
+    let smooth = match &v["smooth"] {
+        Value::Null => false,
         v => v
-            .as_str()
-            .and_then(Look::from_name)
-            .map(Some)
-            .ok_or_else(|| ApiError::field("look", "Must be one of original, color, gray and bw.")),
+            .as_bool()
+            .ok_or_else(|| ApiError::field("smooth", "Must be true or false."))?,
+    };
+    match &v["look"] {
+        Value::Null => Err(ApiError::field("look", "This field is required.")),
+        v if v == "original" && smooth => Err(ApiError::field(
+            "smooth",
+            "A page as it was sent keeps its creases. Choose color, gray or bw.",
+        )),
+        v if v == "original" => Ok(None),
+        v => match v.as_str().and_then(Look::from_name) {
+            Some(look) => Ok(Some(Cleaned { look, smooth })),
+            None => Err(ApiError::field(
+                "look",
+                "Must be one of original, color, gray and bw.",
+            )),
+        },
     }
 }
 
@@ -118,7 +144,7 @@ pub async fn set(
     st: &AppState,
     u: &AuthUser,
     id: i64,
-    look: Option<Look>,
+    how: Option<Cleaned>,
     pages: Option<Vec<u32>>,
 ) -> ApiResult<Option<Option<String>>> {
     let f = crops::file(st, u, id).await?;
@@ -140,8 +166,8 @@ pub async fn set(
     let before = known(&st.pool, id).await?;
     let mut changed = false;
     for p in pages {
-        if before.get(&p).copied() != look {
-            put(&st.pool, id, p, look).await?;
+        if before.get(&p).copied() != how {
+            put(&st.pool, id, p, how).await?;
             changed = true;
         }
     }
@@ -167,7 +193,8 @@ pub async fn get(
     ))
 }
 
-/// `{"look": "bw", "pages": [1, 2]}`; without `pages` every page that is a picture, `"look": "original"` undoes it.
+/// `{"look": "bw", "smooth": true, "pages": [1, 2]}`; without `smooth` creases stay, without `pages` it is every page
+/// that is a picture, `"look": "original"` undoes it.
 /// The archive version is made anew in the background if it changes.
 pub async fn post(
     State(st): State<AppState>,
@@ -177,7 +204,7 @@ pub async fn post(
 ) -> ApiResult<Json<Value>> {
     u.require("change_document")?;
     documents::require_change(&st, &u, id).await?;
-    let look = wanted(&b["look"])?;
+    let how = wanted(&b)?;
     let pages = match &b["pages"] {
         Value::Null => None,
         v => Some(
@@ -191,7 +218,7 @@ pub async fn post(
                 .ok_or_else(|| ApiError::field("pages", "Must be a list of page numbers."))?,
         ),
     };
-    let task = set(&st, &u, id, look, pages).await?.ok_or_else(|| {
+    let task = set(&st, &u, id, how, pages).await?.ok_or_else(|| {
         ApiError::bad("No page of this document is a picture, so there is nothing to clean up.")
     })?;
     Ok(Json(json!({"task_id": task})))

@@ -578,12 +578,12 @@ impl Ctl {
         self.load_picture(
             o,
             &format!("now{n}"),
-            image_path(id, n, None, 700, "original"),
+            image_path(id, n, None, 700, "original", false),
         );
         self.load_picture(
             o,
             &format!("cut{n}"),
-            image_path(id, n, Some(&p["corners"]), 700, "original"),
+            image_path(id, n, Some(&p["corners"]), 700, "original", false),
         );
     }
 
@@ -677,7 +677,7 @@ impl Ctl {
         ui.set_page(Page::Corners);
         self.ask_server(
             move |c| {
-                c.bytes(&image_path(id, &page.into(), None, 1400, "original"))
+                c.bytes(&image_path(id, &page.into(), None, 1400, "original", false))
                     .map(|b| decode(&b))
             },
             move |c, p| match p {
@@ -712,8 +712,15 @@ impl Ctl {
         self.corner_job.set(job);
         self.ask_server(
             move |c| {
-                c.bytes(&image_path(id, &page.into(), Some(&k), 1200, "original"))
-                    .map(|b| decode(&b))
+                c.bytes(&image_path(
+                    id,
+                    &page.into(),
+                    Some(&k),
+                    1200,
+                    "original",
+                    false,
+                ))
+                .map(|b| decode(&b))
             },
             move |c, p| {
                 if let Some(p) = p.filter(|_| c.corner_job.get() == job) {
@@ -761,7 +768,7 @@ impl Ctl {
                     v["crops"] = c.get(&format!("/api/documents/{id}/crops/"), &[])?["pages"].take();
                     Ok(v)
                 })
-                .form(|_| json!({"page": 0, "look": 3}))
+                .form(|d| json!({"page": 0, "look": 3, "smooth": rows(&d["pages"]).iter().any(|p| p["smooth"] == true)}))
                 .view(move |_, o| {
                     let d = o.data.borrow();
                     let l = ints(&d["pictures"]);
@@ -770,17 +777,22 @@ impl Ctl {
                     }
                     let at = (o.id("page").unwrap_or(0) as usize).min(l.len() - 1);
                     let now = rows(&d["pages"]);
-                    let look = now.iter().find(|p| p["page"] == l[at]).map_or("original", |p| s(p, "look"));
-                    let name = LOOKS.iter().find(|k| k.0 == look).map_or(look, |k| k.1);
+                    let is = now.iter().find(|p| p["page"] == l[at]);
+                    let look = is.map_or("original", |p| s(p, "look"));
+                    let mut name = LOOKS.iter().find(|k| k.0 == look).map_or(look, |k| k.1).to_string();
+                    if is.is_some_and(|p| p["smooth"] == true) {
+                        name += ", smoothed";
+                    }
                     let mut c = vec![note("Takes away shadows, folds and the tint of the paper and makes the writing dark and sharp. The original file is kept, so this can be undone.")];
                     if l.len() > 1 {
                         c.push(note(&format!("Page {}, {} of {} scanned pages.", l[at], at + 1, l.len())));
                         c.push(buttons("step", &["Previous page", "Next page"]));
                     }
-                    c.push(fact("It is now", name));
+                    c.push(fact("It is now", &name));
                     for (i, (_, t)) in LOOKS.iter().enumerate() {
                         c.push(with_value(crate::Cell { kind: CellKind::Choice, key: "look".into(), text: (*t).into(), on: o.id("look") == Some(i as i64), ..Default::default() }, &i.to_string()));
                     }
+                    c.push(switch("smooth", "Smooth out creases and folds", "For paper that was folded or crumpled: bent edges and lines become straight again.", o.on("smooth")));
                     c.push(picture(o, &clean_key(o, &l), "The page"));
                     c.push(primary("all", if l.len() > 1 { "Apply to all pages" } else { "Apply" }));
                     if l.len() > 1 {
@@ -797,7 +809,8 @@ impl Ctl {
                     let look = LOOKS[(o.id("look").unwrap_or(3) as usize).min(3)].0;
                     let send = |look: &'static str, page: Option<i64>| {
                         let before = before.clone();
-                        let mut b = json!({"look": look});
+                        // a page as it was sent keeps its creases, too
+                        let mut b = json!({"look": look, "smooth": o.on("smooth") && look != "original"});
                         if let Some(p) = page {
                             b["pages"] = json!([p]);
                         }
@@ -817,7 +830,7 @@ impl Ctl {
                             c.show_clean(o, id);
                             c.draw_board();
                         }
-                        "set:look" => c.show_clean(o, id),
+                        "set:look" | "set:smooth" => c.show_clean(o, id),
                         "all" => send(look, None),
                         "one" => send(look, l.get(at as usize).copied()),
                         "undo" => send("original", None),
@@ -842,7 +855,14 @@ impl Ctl {
             .iter()
             .find(|p| p["page"] == *page && p["state"] == "applied");
         let look = LOOKS[(o.id("look").unwrap_or(3) as usize).min(3)].0;
-        let path = image_path(id, &(*page).into(), cut.map(|p| &p["corners"]), 1200, look);
+        let path = image_path(
+            id,
+            &(*page).into(),
+            cut.map(|p| &p["corners"]),
+            1200,
+            look,
+            o.on("smooth"),
+        );
         self.load_picture(o, &key, path);
     }
 
@@ -1099,10 +1119,15 @@ impl Ctl {
                         "field" => c.open_bulk_field(),
                         "merge" => c.open_merge(ids),
                         "clean" => {
-                            let names: Vec<&str> = LOOKS.iter().map(|l| l.1).collect();
+                            // each look, and each but the page as it was sent without creases
+                            let all: Vec<(&str, String, bool)> = (LOOKS.iter().map(|l| (l.0, l.1.to_string(), false)))
+                                .chain(LOOKS[1..].iter().map(|l| (l.0, format!("{}, creases smoothed out", l.1), true)))
+                                .collect();
+                            let names: Vec<&str> = all.iter().map(|l| l.1.as_str()).collect();
+                            let ways: Vec<(&str, bool)> = all.iter().map(|l| (l.0, l.2)).collect();
                             let o = o.clone();
                             c.choose_word("Clean up scans", &names, 3, move |c, i| {
-                                let b = json!({"documents": ids, "method": "clean_up", "parameters": {"look": LOOKS[i].0}});
+                                let b = json!({"documents": ids, "method": "clean_up", "parameters": {"look": ways[i].0, "smooth": ways[i].1}});
                                 c.work(&o, move |c| c.call("POST", "/api/documents/bulk_edit/", Some(&b)), move |c, v| {
                                     let n = rows(&v["affected_documents"]).len();
                                     c.done_with_ticked(&if n == 0 {
@@ -1715,10 +1740,22 @@ fn proposed(v: &Value) -> Vec<Value> {
 
 fn clean_key(o: &Open, l: &[i64]) -> String {
     let at = o.id("page").unwrap_or(0) as usize;
-    format!("{}-{}", l.get(at).unwrap_or(&0), o.id("look").unwrap_or(3))
+    let smooth = if o.on("smooth") { "-smooth" } else { "" };
+    format!(
+        "{}-{}{smooth}",
+        l.get(at).unwrap_or(&0),
+        o.id("look").unwrap_or(3)
+    )
 }
 
-fn image_path(id: i64, page: &Value, cut: Option<&Value>, side: u32, look: &str) -> String {
+fn image_path(
+    id: i64,
+    page: &Value,
+    cut: Option<&Value>,
+    side: u32,
+    look: &str,
+    smooth: bool,
+) -> String {
     let mut p = format!("/api/documents/{id}/crops/{page}/image/?side={side}");
     if let Some(k) = cut {
         let l: Vec<String> = (rows(k).iter())
@@ -1727,7 +1764,7 @@ fn image_path(id: i64, page: &Value, cut: Option<&Value>, side: u32, look: &str)
         p += &format!("&corners={}", l.join(","));
     }
     if look != "original" {
-        p += &format!("&look={look}");
+        p += &format!("&look={look}{}", if smooth { "&smooth=1" } else { "" });
     }
     p
 }
@@ -1767,12 +1804,16 @@ mod tests {
     fn pictures_of_pages_have_the_address_the_web_page_uses() {
         let k = json!([[0.0, 0.1], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
         assert_eq!(
-            image_path(7, &json!(2), Some(&k), 700, "bw"),
+            image_path(7, &json!(2), Some(&k), 700, "bw", false),
             "/api/documents/7/crops/2/image/?side=700&corners=0.0,0.1,1.0,0.0,1.0,1.0,0.0,1.0&look=bw"
         );
         assert_eq!(
-            image_path(7, &json!(1), None, 700, "original"),
+            image_path(7, &json!(1), None, 700, "original", true),
             "/api/documents/7/crops/1/image/?side=700"
+        );
+        assert_eq!(
+            image_path(7, &json!(1), None, 700, "gray", true),
+            "/api/documents/7/crops/1/image/?side=700&look=gray&smooth=1"
         );
     }
 }

@@ -382,11 +382,11 @@ pub async fn execute(
         }
         // not in paperless-ngx: scanned pages in white, gray or black and white (src/looks.rs)
         "clean_up" => {
-            let look = crate::looks::wanted(&params["look"])?;
+            let how = crate::looks::wanted(&params)?;
             let (mut changed, mut scans) = (vec![], 0);
             for id in &docs {
                 // what has no picture, such as a text file, needs none of this
-                if let Some(task) = crate::looks::set(&st, &u, *id, look, None).await? {
+                if let Some(task) = crate::looks::set(&st, &u, *id, how, None).await? {
                     scans += 1;
                     changed.extend(task.map(|_| *id));
                 }

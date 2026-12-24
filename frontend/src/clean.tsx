@@ -1,4 +1,5 @@
-// Cleaning up scanned pages: white paper, dark writing, no shadows. Only when somebody asks for it.
+// Cleaning up scanned pages: white paper, dark writing, no shadows and, if wanted, no creases. Only when somebody
+// asks for it.
 import { useEffect, useState } from "preact/hooks";
 import { api, type Doc, fileChanged, type Page } from "./api";
 import { loadCrops } from "./crops";
@@ -10,7 +11,7 @@ interface Looks {
   /** Pages that are pictures; the others are text and need none of this. */
   pictures: number[];
   /** Pages that are cleaned up. */
-  pages: { page: number; look: Look }[];
+  pages: { page: number; look: Look; smooth: boolean }[];
 }
 
 /** Part of the file tools: choose how scanned pages look, or take it back. */
@@ -30,12 +31,12 @@ export function CleanTool({ id, off, onChanged }: { id: number; off: boolean; on
     };
   }, [id, off]);
   if (!looks?.pictures.length) return null;
-  const save = async (look: Look, pages?: number[]) => {
+  const save = async (look: Look, smooth = false, pages?: number[]) => {
     setBusy(true);
     try {
       const { task_id } = await api<{ task_id: string | null }>(`/api/documents/${id}/looks/`, {
         method: "POST",
-        json: { look, pages },
+        json: { look, smooth, pages },
       });
       setOpen(false);
       if (!task_id) return toast("It looks like that already");
@@ -73,12 +74,16 @@ function CleanDialog({
   looks: Looks;
   busy: boolean;
   onClose: () => void;
-  onSave: (look: Look, pages?: number[]) => void;
+  onSave: (look: Look, smooth: boolean, pages?: number[]) => void;
 }) {
   const { pictures } = looks;
   const [page, setPage] = useState(pictures[0] as number);
   const now = (p: number) => looks.pages.find((x) => x.page === p)?.look ?? "original";
+  const smoothed = (p: number) => looks.pages.some((x) => x.page === p && x.smooth);
   const [look, setLook] = useState<Look>(() => (now(page) === "original" ? "bw" : now(page)));
+  const [flat, setFlat] = useState(() => smoothed(page));
+  // a page as it was sent keeps its creases, too
+  const smooth = flat && look !== "original";
   // the pages are shown cut as they are stored
   const [cuts, setCuts] = useState<Record<number, Quad>>();
   useEffect(() => {
@@ -88,7 +93,7 @@ function CleanDialog({
       )
       .catch(() => setCuts({}));
   }, [id]);
-  const url = (l: Look) => imageUrl(id, page, cuts?.[page], 1400, l);
+  const url = (l: Look) => imageUrl(id, page, cuts?.[page], 1400, l, flat);
   const [ready, setReady] = useState<Record<string, boolean>>({});
   const [failed, setFailed] = useState(false);
   const many = pictures.length > 1;
@@ -105,12 +110,17 @@ function CleanDialog({
             {pictures.map((p) => (
               <option key={p} value={p}>
                 {p}
-                {now(p) === "original" ? "" : ` (${lookName(now(p))})`}
+                {now(p) === "original" ? "" : ` (${lookName(now(p))}${smoothed(p) ? ", smoothed" : ""})`}
               </option>
             ))}
           </select>
         </label>
       )}
+      <label class="inline">
+        <input type="checkbox" checked={flat} onChange={(e) => setFlat(e.currentTarget.checked)} />
+        Smooth out creases and folds
+      </label>
+      <p class="muted">For paper that was folded or crumpled: bent edges and lines become straight again.</p>
       {failed && <p class="err">This page cannot be shown.</p>}
       {cuts && (
         <div class="looks" hidden={failed}>
@@ -140,11 +150,11 @@ function CleanDialog({
         </div>
       )}
       <div class="row">
-        <button class="primary" disabled={busy || failed} onClick={() => onSave(look)}>
+        <button class="primary" disabled={busy || failed} onClick={() => onSave(look, smooth)}>
           {many ? `Apply to all ${pictures.length} pages` : "Apply"}
         </button>
         {many && (
-          <button disabled={busy || failed} onClick={() => onSave(look, [page])}>
+          <button disabled={busy || failed} onClick={() => onSave(look, smooth, [page])}>
             Only page {page}
           </button>
         )}
@@ -160,7 +170,7 @@ function CleanDialog({
 const pagesWord = (l: number[]) => (l.length > 8 ? `${l.length} pages` : `pages ${listed(l)}`);
 
 /** Clean up the scanned pages of several documents. `onNew` is called whenever some of them are done. */
-export async function cleanAll(ids: number[], look: Look, onNew: () => void) {
+export async function cleanAll(ids: number[], look: Look, smooth: boolean, onNew: () => void) {
   const times = async (of: number[]) =>
     new Map(
       (
@@ -170,7 +180,7 @@ export async function cleanAll(ids: number[], look: Look, onNew: () => void) {
   const before = await times(ids);
   const { affected_documents } = await api<{ affected_documents: number[] }>("/api/documents/bulk_edit/", {
     method: "POST",
-    json: { documents: ids, method: "clean_up", parameters: { look } },
+    json: { documents: ids, method: "clean_up", parameters: { look, smooth } },
   });
   const n = affected_documents.length;
   if (!n) return toast("They look like that already");

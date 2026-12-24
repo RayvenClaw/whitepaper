@@ -387,9 +387,9 @@ export default function Documents({ path }: { path: string }) {
                 aria-label="Clean up scans"
                 title="White paper and dark writing, without shadows. The original files are kept."
                 onChange={(e) => {
-                  const look = e.currentTarget.value as Look;
+                  const [look, smooth] = e.currentTarget.value.split("+") as [Look | "", string?];
                   e.currentTarget.value = "";
-                  if (look) void attempt(() => cleanAll([...sel], look, load));
+                  if (look) void attempt(() => cleanAll([...sel], look, smooth !== undefined, load));
                 }}
               >
                 <option value="">Clean up scans…</option>
@@ -398,6 +398,13 @@ export default function Documents({ path }: { path: string }) {
                     {name}
                   </option>
                 ))}
+                <optgroup label="Also smooth out creases and folds">
+                  {LOOKS.filter(([k]) => k !== "original").map(([k, name]) => (
+                    <option key={k} value={`${k}+smooth`}>
+                      {name}, smoothed
+                    </option>
+                  ))}
+                </optgroup>
               </select>
               <button onClick={() => setDialog("permissions")}>Permissions…</button>
               <button

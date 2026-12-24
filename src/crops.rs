@@ -5,7 +5,7 @@
 use crate::{
     api::{documents, util::*},
     auth::AuthUser,
-    clean,
+    clean, creases,
     error::{ApiError, ApiResult},
     ingest::{self, Src},
     looks::Looks,
@@ -46,6 +46,17 @@ impl Chosen {
     }
     pub fn cut(&self, page: u32) -> Option<&Corners> {
         self.cuts.get(&page)?.as_ref()
+    }
+    /// The page as it is wanted, but not cleaned up yet: cut, and without its creases.
+    pub fn sheet(&self, page: u32, s: Src) -> Src {
+        match (self.cut(page), self.smooth(page)) {
+            (c, true) => smoothed(&s, c.unwrap_or(&WHOLE)),
+            (Some(c), false) => cut(&s, c),
+            (None, false) => s,
+        }
+    }
+    pub fn smooth(&self, page: u32) -> bool {
+        self.looks.get(&page).is_some_and(|c| c.smooth)
     }
     /// Whether the page is to be another one than in the original.
     pub fn changes(&self, page: u32) -> bool {
@@ -477,19 +488,33 @@ pub fn page_picture(doc: &Document, bytes: &[u8], idx: usize, page: ObjectId) ->
     })
 }
 
+/// The size on paper of a part of a page: every bit of it stays as large as it was.
+fn size_of(img: &DynamicImage, from: &Src) -> Option<(f32, f32)> {
+    let (w, h) = from.size_pt?;
+    let k = (w / from.img.width() as f32).min(h / from.img.height() as f32);
+    Some((img.width() as f32 * k, img.height() as f32 * k))
+}
+
+/// The part of a page that is kept, as if it had never been folded. For pages that are cleaned up afterwards.
+fn smoothed(s: &Src, c: &Corners) -> Src {
+    let img = DynamicImage::ImageRgb8(creases::smooth(&sheet::opaque(&s.img), c));
+    Src {
+        size_pt: size_of(&img, s),
+        jpeg: None,
+        img,
+    }
+}
+
 /// The part of a page that is kept. Its size on paper stays what it was.
-pub fn cut(s: &Src, c: &Corners) -> Result<Src> {
+pub fn cut(s: &Src, c: &Corners) -> Src {
     let img = sheet::cut(&s.img, c);
-    let size_pt = s.size_pt.map(|(w, h)| {
-        let k = (w / s.img.width() as f32).min(h / s.img.height() as f32);
-        (img.width() as f32 * k, img.height() as f32 * k)
-    });
+    let size_pt = size_of(&img, s);
     // without one the picture is stored as it is, e.g. if it is too long for a JPEG
     let jpeg = match img.color().has_color() {
         true => jpeg(&img, 90).ok(),
         false => None,
     };
-    Ok(Src { img, jpeg, size_pt })
+    Src { img, jpeg, size_pt }
 }
 
 pub fn jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
@@ -596,8 +621,8 @@ pub async fn get(
     ))
 }
 
-/// A page before cutting, or with `corners` (eight numbers) what cutting it that way gives, and with `look` what
-/// cleaning it up gives.
+/// A page before cutting, or with `corners` (eight numbers) what cutting it that way gives, and with `look` (and
+/// `smooth=1`) what cleaning it up gives.
 pub async fn image(
     State(st): State<AppState>,
     u: AuthUser,
@@ -615,8 +640,8 @@ pub async fn image(
         }
         None => None,
     };
-    let look = match p.get1("look") {
-        Some(l) => crate::looks::wanted(&json!(l))?,
+    let how = match p.get1("look") {
+        Some(l) => crate::looks::wanted(&json!({"look": l, "smooth": p.flag("smooth")}))?,
         None => None,
     };
     let side = p
@@ -626,7 +651,7 @@ pub async fn image(
         .clamp(100, 2000);
     let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         // small first: a preview need not straighten all pixels of the page
-        let enough = match (look, corners) {
+        let enough = match (how, corners) {
             // but dirt and thin lines must not be lost before it is cleaned up
             (Some(_), _) => side.max(2400),
             (None, Some(_)) => side * 3 / 2,
@@ -634,11 +659,14 @@ pub async fn image(
         };
         let shrink = |img: &DynamicImage, side| DynamicImage::ImageRgb8(sheet::shrink(img, side));
         let mut out = shrink(&picture(&f, page)?.img, enough);
-        if let Some(c) = &corners {
+        if how.is_some_and(|h| h.smooth) {
+            let c = corners.unwrap_or(WHOLE);
+            out = DynamicImage::ImageRgb8(creases::smooth(&sheet::opaque(&out), &c));
+        } else if let Some(c) = &corners {
             out = sheet::cut(&out, c);
         }
-        if let Some(l) = look {
-            out = clean::at_most(&out, l, enough);
+        if let Some(h) = how {
+            out = clean::at_most(&out, h.look, enough);
         }
         jpeg(&shrink(&out, side), 82)
     })
@@ -816,7 +844,7 @@ mod tests {
         let s = page_picture(&d, &[], 0, page).unwrap();
         assert_eq!((s.img.width(), s.size_pt), (80, Some((560.0, 420.0))));
         let half = [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)];
-        let c = cut(&s, &half).unwrap();
+        let c = cut(&s, &half);
         let (w, h) = c.size_pt.unwrap();
         assert!((w / h - c.img.width() as f32 / c.img.height() as f32).abs() < 0.01);
         assert!(

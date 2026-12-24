@@ -529,6 +529,18 @@ fn a_day_with_the_app() {
     s.until("result", |s| s.ctl.app.global::<Ui>().get_corner_ready());
     s.shot("16-result");
     s.narrow("16-result");
+    s.tap("Smooth out creases");
+    s.until("smoothed result", |s| {
+        s.ctl.app.global::<Ui>().get_corner_ready()
+    });
+    s.shot("16-smooth");
+    // the photo as it is keeps its creases
+    s.tap("Photo");
+    s.until("photo", |s| s.ctl.app.global::<Ui>().get_corner_ready());
+    assert!(!s.has("Smooth out creases"));
+    s.tap("B/W");
+    s.until("result", |s| s.ctl.app.global::<Ui>().get_corner_ready());
+    assert!(ui().get_corner_smooth());
     // turned, then moved behind the other page
     s.tap("Turn page");
     s.until("turned result", |s| {

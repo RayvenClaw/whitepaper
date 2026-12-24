@@ -1,5 +1,6 @@
 //! Scanning paper: find the sheet in a photo, flatten it, clean it up, and make one PDF of the pages.
 use crate::{
+    creases,
     store::{About, Store},
     util,
 };
@@ -70,6 +71,8 @@ pub struct Page {
     /// Clockwise quarter turns.
     pub turns: u8,
     pub look: Look,
+    /// Without its creases, unless it stays the photo it is.
+    pub smooth: bool,
 }
 
 // ---- pictures ----
@@ -685,7 +688,9 @@ fn develop(img: RgbImage, look: Look) -> DynamicImage {
 /// The page as it will be saved, its longest side at most `side`.
 pub fn render(page: &Page, side: u32) -> Result<DynamicImage> {
     let photo = fit(load(&page.photo)?, side.saturating_mul(3) / 2);
-    let flat = if page.corners == WHOLE {
+    let flat = if page.smooth && page.look != Look::Photo {
+        creases::smooth(&photo, &page.corners)
+    } else if page.corners == WHOLE {
         photo
     } else {
         flatten(&photo, &page.corners)
@@ -717,7 +722,9 @@ impl Store {
     pub fn scan_pages(&self) -> Result<Vec<Page>> {
         let dir = self.scan_dir();
         self.db
-            .prepare("SELECT id, photo, corners, turns, look FROM scan_pages ORDER BY pos, id")?
+            .prepare(
+                "SELECT id, photo, corners, turns, look, smooth FROM scan_pages ORDER BY pos, id",
+            )?
             .query_map([], |r| {
                 Ok((
                     r.get(0)?,
@@ -725,16 +732,18 @@ impl Store {
                     r.get::<_, String>(2)?,
                     r.get(3)?,
                     r.get::<_, String>(4)?,
+                    r.get(5)?,
                 ))
             })?
             .map(|r| {
-                let (id, photo, corners, turns, look) = r?;
+                let (id, photo, corners, turns, look, smooth) = r?;
                 Ok(Page {
                     id,
                     photo: dir.join(photo),
                     corners: serde_json::from_str(&corners)?,
                     turns,
                     look: Look::from_name(&look),
+                    smooth,
                 })
             })
             .collect()
@@ -772,8 +781,8 @@ impl Store {
         }
         let look = self.get("scan_look").unwrap_or_else(|| "color".into());
         self.db.execute(
-            "INSERT INTO scan_pages (pos, photo, corners, look) VALUES ((SELECT coalesce(max(pos), 0) + 1 FROM scan_pages), ?, ?, ?)",
-            params![name, corners, look],
+            "INSERT INTO scan_pages (pos, photo, corners, look, smooth) VALUES ((SELECT coalesce(max(pos), 0) + 1 FROM scan_pages), ?, ?, ?, ?)",
+            params![name, corners, look, self.flag("scan_smooth", false)],
         )?;
         Ok(self.db.last_insert_rowid())
     }
@@ -886,16 +895,18 @@ impl Store {
 
     pub fn set_scan_page(&self, p: &Page) -> Result<()> {
         self.db.execute(
-            "UPDATE scan_pages SET corners = ?, turns = ?, look = ? WHERE id = ?",
+            "UPDATE scan_pages SET corners = ?, turns = ?, look = ?, smooth = ? WHERE id = ?",
             params![
                 serde_json::to_string(&p.corners)?,
                 p.turns % 4,
                 p.look.name(),
+                p.smooth,
                 p.id
             ],
         )?;
         // the next page probably wants the same
-        self.set("scan_look", p.look.name())
+        self.set("scan_look", p.look.name())?;
+        self.set("scan_smooth", if p.smooth { "1" } else { "0" })
     }
 
     /// Move a page one place forward (`-1`) or back (`1`).
@@ -1228,14 +1239,20 @@ pub mod tests {
             photo: p,
             turns: 0,
             look,
+            smooth: false,
         }
     }
 
     #[test]
     fn evens_out_shadows() {
         let d = TempDir::new();
-        for look in [Look::BlackWhite, Look::Gray, Look::Color] {
-            let img = render(&page(&d, look), 1200).unwrap().into_luma8();
+        let looks = [Look::BlackWhite, Look::Gray, Look::Color];
+        for (look, smooth) in looks.into_iter().flat_map(|l| [(l, false), (l, true)]) {
+            let page = Page {
+                smooth,
+                ..page(&d, look)
+            };
+            let img = render(&page, 1200).unwrap().into_luma8();
             let (w, h) = img.dimensions();
             assert!((h as f32 / w as f32 - 1.36).abs() < 0.15, "{w}x{h}");
             // paper is white and text dark in both halves
@@ -1300,6 +1317,19 @@ pub mod tests {
         let pages = s.scan_pages().unwrap();
         assert_eq!(pages.len(), 3);
         assert!(pages.iter().all(|p| p.corners != WHOLE));
+        // the next page probably wants to be smoothed as well
+        s.set_scan_page(&Page {
+            smooth: true,
+            ..pages[2].clone()
+        })
+        .unwrap();
+        let smooth =
+            |s: &Store| -> Vec<bool> { s.scan_pages().unwrap().iter().map(|p| p.smooth).collect() };
+        assert_eq!(smooth(&s), [false, false, true]);
+        std::fs::write(s.start_capture(None).unwrap(), &img).unwrap();
+        let fourth = s.finish_capture().unwrap().unwrap();
+        assert_eq!(smooth(&s), [false, false, true, true]);
+        s.remove_scan_page(fourth).unwrap();
         s.move_scan_page(third, -5).unwrap();
         assert_eq!(s.scan_pages().unwrap()[0].id, third);
         // replacing keeps the place

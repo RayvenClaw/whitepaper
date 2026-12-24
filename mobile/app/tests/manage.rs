@@ -373,10 +373,18 @@ fn everything_the_web_page_manages() {
     });
     page(&s, "m15-clean");
     s.tap("Grey");
+    s.scroll_tap("Smooth out creases and folds");
+    s.until("asked for without creases", |_| {
+        srv.hits("look=gray&smooth=1") > 0
+    });
+    s.until("picture", |s| {
+        s.has("The page") && !s.has("The page, loading")
+    });
+    page(&s, "m15-smooth");
     s.scroll_tap("Only this page");
     assert_eq!(
         asked(&s, &srv, "POST /api/documents/1/looks/"),
-        json!({"look": "gray", "pages": [1]})
+        json!({"look": "gray", "smooth": true, "pages": [1]})
     );
     s.ctl.back();
     // pages: nonsense is refused here, sense is asked about
