@@ -42,6 +42,8 @@ pub struct State {
     pub broken: Vec<String>,
     /// Seconds to wait in the middle of the next file.
     pub slow_file: Option<u64>,
+    /// What becomes of a request for mutual TLS; 0: the server does not know it.
+    pub upgrade: u16,
     /// The thumbnail of every document, as PNG.
     pub thumb: Option<Vec<u8>>,
 }
@@ -139,6 +141,9 @@ impl Server {
             .filter_map(|p| p.split_once('='))
             .map(|(k, v)| (k.to_string(), v.replace("%2C", ",")))
             .collect();
+        if path == "/api/mtls/" && st.upgrade > 0 {
+            return answer(c, st.upgrade, &json!({"detail": "Not like this."}));
+        }
         if path == "/api/token/" {
             let b: Value = serde_json::from_slice(&body).unwrap();
             return match (b["password"].as_str(), b["code"].as_str()) {

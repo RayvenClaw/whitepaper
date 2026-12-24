@@ -16,30 +16,35 @@ use serde_json::{Value, json};
 // ---- token / profile --------------------------------------------------------------------
 pub async fn token(
     State(st): State<AppState>,
+    inside: Option<Extension<crate::phone::PhoneKey>>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> ApiResult<Json<Value>> {
     let b = body.map(|j| j.0).unwrap_or(Value::Null);
-    // The app sends its public key along. With an mTLS port it gets a token for that port alone, and
-    // what it needs to find and recognise it; otherwise an ordinary token, like everyone else.
-    let phone = match &st.cfg.phone {
-        Some(door) if !b["phone"].is_null() => Some((
-            door,
+    // The app signs in over mutual TLS where it can (src/phone.rs), and its token is then good for its key alone.
+    // Otherwise it sends its public key along, which is of use if there is a phone port. Everyone else, and
+    // apps that know nothing of this, get an ordinary token.
+    let door = st.cfg.phone.as_ref();
+    let phone = match (inside, door) {
+        (Some(Extension(p)), _) => Some(p.key),
+        (None, Some(_)) if !b["phone"].is_null() => Some(
             b["phone"]["key"]
                 .as_str()
                 .and_then(crate::enc::b64_decode)
                 .and_then(|k| crate::phone::fingerprint(&k))
                 .ok_or_else(|| ApiError::field("phone", "Not a P-256 public key."))?,
-        )),
+        ),
         _ => None,
     };
     let uid = super::account::check_credentials(&st, &headers, &b).await?;
-    if let Some((door, key)) = phone {
+    if let Some(key) = phone {
         let server = crate::phone::server_fingerprint(&st.cfg)?;
         let name = b["phone"]["name"].as_str().unwrap_or("Phone");
-        let token = crate::phone::pair(&st.pool, uid, &key, name).await?;
+        // with a phone port, that is where phones go, once they are approved
+        let token = crate::phone::pair(&st.pool, uid, &key, name, door.is_none()).await?;
+        let address = door.map(|d| &d.url);
         return Ok(Json(
-            json!({"token": token, "phone": {"address": door.url, "key": server}}),
+            json!({"token": token, "phone": {"address": address, "key": server}}),
         ));
     }
     let key = issue_token(&st, uid).await?;
@@ -52,15 +57,11 @@ pub async fn phones_list(State(st): State<AppState>, u: AuthUser) -> ApiResult<J
         .into_iter()
         .map(|p| json!({"id": p.id, "name": p.name, "key": p.key, "created": p.created, "last_used": p.last_used, "approved": p.approved}))
         .collect();
-    let (address, key) = match &st.cfg.phone {
-        Some(d) => (
-            Some(&d.url),
-            Some(crate::phone::server_fingerprint(&st.cfg)?),
-        ),
-        None => (None, None),
-    };
+    let address = st.cfg.phone.as_ref().map(|d| &d.url);
+    let key = crate::phone::server_fingerprint(&st.cfg)?;
+    let code = crate::phone::code_of(&key);
     Ok(Json(
-        json!({"address": address, "key": key, "phones": phones}),
+        json!({"address": address, "key": key, "code": code, "phones": phones}),
     ))
 }
 

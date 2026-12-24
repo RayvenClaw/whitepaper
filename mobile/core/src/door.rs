@@ -1,7 +1,6 @@
-//! The server's port for phones with their own key (the server's `src/phone.rs`), reached through a
-//! reverse proxy (`gate`). The phone speaks to nobody but the holder of the server's key, whose
-//! fingerprint it got when it was paired. In TLS 1.3 it shows its own key only after it checked the
-//! server's, and nothing is sent before both are done.
+//! Mutual TLS with the server (its `src/phone.rs`): inside of whatever leads there (`gate`), the phone speaks to
+//! nobody but the holder of the server's key, whose fingerprint it got when it signed in. In TLS 1.3 it shows
+//! its own key only after it checked the server's, and nothing is sent before both are done.
 use crate::util::hex;
 use anyhow::Result;
 use rustls::{
@@ -33,17 +32,26 @@ pub trait PhoneKey: Send + Sync {
     fn name(&self) -> String;
 }
 
-/// Where the phone was paired.
+/// How the server is reached with this phone's key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Door {
-    /// `https://host[:port]`
-    pub address: String,
+    /// Its port for paired phones, `https://host[:port]` behind a reverse proxy or `mtls://host[:port]`. `None`: on
+    /// the address where the phone signed in.
+    pub address: Option<String>,
     /// SHA-256 of the server's public key, hex.
     pub key: String,
 }
 
 pub fn fingerprint(spki: &[u8]) -> String {
     hex(Sha256::digest(spki))
+}
+
+/// A server's key as people compare it. The server's web page and `whitepaper phone list` show it, too.
+pub fn code_of(fingerprint: &str) -> String {
+    let b = data_encoding::BASE32_NOPAD
+        .encode(&Sha256::digest(format!("whitepaper key 1\n{fingerprint}\n"))[..15]);
+    let four: Vec<&str> = (0..20).step_by(4).map(|i| &b[i..i + 4]).collect();
+    four.join("-")
 }
 
 /// What both sides make of a pairing; see the same function on the server (`src/phone.rs`). The sign-in
@@ -80,6 +88,8 @@ pub enum Met {
     Stranger,
 }
 pub type LastMet = Arc<Mutex<Met>>;
+/// The fingerprint of the key the server proved to have.
+pub type Shown = Arc<Mutex<Option<String>>>;
 
 struct Key(Arc<dyn PhoneKey>);
 impl fmt::Debug for Key {
@@ -110,8 +120,10 @@ impl Signer for Key {
 
 #[derive(Debug)]
 struct Exactly {
-    key: String,
+    /// `None` when signing in: it is not known yet, and the caller decides about it before anything is sent.
+    key: Option<String>,
     met: LastMet,
+    shown: Shown,
     provider: Arc<CryptoProvider>,
 }
 impl ServerCertVerifier for Exactly {
@@ -126,7 +138,7 @@ impl ServerCertVerifier for Exactly {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        if fingerprint(key) == self.key {
+        if self.key.as_ref().is_none_or(|k| *k == fingerprint(key)) {
             return Ok(ServerCertVerified::assertion());
         }
         *self.met.lock().unwrap_or_else(|e| e.into_inner()) = Met::Stranger;
@@ -154,6 +166,7 @@ impl ServerCertVerifier for Exactly {
             &self.provider.signature_verification_algorithms,
         )?;
         *self.met.lock().unwrap_or_else(|e| e.into_inner()) = Met::Server;
+        *self.shown.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint(key));
         Ok(ok)
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -162,21 +175,25 @@ impl ServerCertVerifier for Exactly {
 }
 
 /// Exactly what the server does, of everything the strongest: ML-KEM-1024 together with P-384,
-/// AES-256-GCM, and a server that signs with ML-DSA-87.
-pub fn config(door: &Door, key: Arc<dyn PhoneKey>) -> Result<(ClientConfig, LastMet)> {
+/// AES-256-GCM, and a server that signs with ML-DSA-87. `server` is the fingerprint of the only key to accept.
+pub fn config(
+    server: Option<String>,
+    key: Arc<dyn PhoneKey>,
+) -> Result<(ClientConfig, LastMet, Shown)> {
     let provider = Arc::new(CryptoProvider {
         kx_groups: vec![aws_lc_rs::kx_group::SECP384R1MLKEM1024],
         cipher_suites: vec![aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384],
         ..aws_lc_rs::default_provider()
     });
-    let met = LastMet::default();
+    let (met, shown) = (LastMet::default(), Shown::default());
     let public = CertificateDer::from(key.public()?);
     let mut cfg = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Exactly {
-            key: door.key.clone(),
+            key: server,
             met: met.clone(),
+            shown: shown.clone(),
             provider,
         }))
         .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(Arc::new(
@@ -184,7 +201,7 @@ pub fn config(door: &Door, key: Arc<dyn PhoneKey>) -> Result<(ClientConfig, Last
         ))));
     cfg.resumption = Resumption::disabled();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok((cfg, met))
+    Ok((cfg, met, shown))
 }
 
 #[cfg(test)]
@@ -199,5 +216,11 @@ mod tests {
             (p.code.as_str(), p.answer.as_str()),
             ("4IE3UVUW3DX5X5PMLIQ3", "081795")
         );
+    }
+
+    /// The same as on the server's web page (src/phone_tests.rs has this test too).
+    #[test]
+    fn both_sides_show_the_key_alike() {
+        assert_eq!(code_of(&"ab".repeat(32)), "EKG5-7BZR-CLTS-5UET-QWIT");
     }
 }

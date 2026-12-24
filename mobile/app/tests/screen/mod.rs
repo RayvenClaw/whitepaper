@@ -20,7 +20,7 @@ use whitepaper_app::{
     ctl::{self, Ctl},
     phone::{Event, Incoming, Phone, Shot},
 };
-use whitepaper_mobile_core::{Engine, backup::Folder, sync::Connection, util};
+use whitepaper_mobile_core::{Engine, backup::Folder, door::PhoneKey, sync::Connection, util};
 
 type Queue = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
 
@@ -231,6 +231,10 @@ pub const HEIGHT: u32 = 933;
 
 impl Screen {
     pub fn start(queue: &Queue, dir: &Path) -> Screen {
+        Screen::with_key(queue, dir, None)
+    }
+
+    pub fn with_key(queue: &Queue, dir: &Path, key: Option<Arc<dyn PhoneKey>>) -> Screen {
         let phone = Arc::new(FakePhone {
             dir: dir.to_path_buf(),
             net: Mutex::new(Some(Connection { free: true })),
@@ -243,7 +247,7 @@ impl Screen {
             finger: Mutex::new(true),
             told: Default::default(),
         });
-        let engine = whitepaper_app::engine(dir, None);
+        let engine = whitepaper_app::engine(dir, key);
         let ctl = Ctl::start(engine.clone(), phone.clone()).unwrap();
         ctl.app.show().unwrap();
         let window = WINDOW.with_borrow(|w| w.clone()).unwrap();

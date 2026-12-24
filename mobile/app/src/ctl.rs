@@ -28,9 +28,9 @@ use std::{
 use whitepaper_mobile_core::{
     Engine, Store,
     api::{self, NetError},
-    backup, names, places, render, scan,
+    backup, door, names, places, render, scan,
     store::{About, DocDetail, Entity, Filter, Order, SavedView},
-    sync::{Outcome, Progress},
+    sync::{Outcome, Progress, Trust},
     tls, util,
 };
 
@@ -503,7 +503,7 @@ impl Ctl {
         on!(on_open_again, |c| c.open_library());
         on!(on_go, |c, p| c.go(p));
         on!(on_back, |c| c.back());
-        on!(on_connect, |c| c.sign_in(false, None));
+        on!(on_connect, |c| c.sign_in(Trust::default()));
         on!(on_finish_pairing, |c| c.finish_pairing());
         on!(on_restore_instead, |c| c.pick_restore());
         on!(on_query_changed, |c, _t| {
@@ -1142,13 +1142,18 @@ impl Ctl {
         });
         self.desk_ui().set_paired(v.door.is_some());
         ui.set_door(
-            match &v.door {
-                Some(_) if v.pairing => "Pairing is not finished.".into(),
-                Some(d) => format!(
+            match (&v.door, &v.door_key) {
+                (Some(_), _) if v.pairing => "Pairing is not finished.".into(),
+                (Some(d), _) => format!(
                     "Paired: connects without VPN through {}, with a key that only this phone has.",
-                    d.trim_start_matches("https://")
+                    d.trim_start_matches("https://").trim_start_matches("mtls://")
                 ),
-                None => String::new(),
+                (None, Some(k)) => format!(
+                    "Protected from end to end: only this phone and the server have the keys to this connection. The server's key is {}.",
+                    door::code_of(k)
+                ),
+                // it could be, but something is in the way
+                (None, None) => v.door_note.clone().unwrap_or_default(),
             }
             .into(),
         );
@@ -2624,8 +2629,8 @@ impl Ctl {
         }
     }
 
-    /// `sure`: what had to be confirmed was. `trust`: a certificate the user accepted.
-    fn sign_in(self: &Rc<Self>, sure: bool, trust: Option<String>) {
+    /// `trust`: what the user confirmed after an earlier attempt.
+    fn sign_in(self: &Rc<Self>, mut trust: Trust) {
         let ui = self.ui();
         let (address, user, password, code) = (
             ui.get_server().to_string(),
@@ -2641,17 +2646,9 @@ impl Ctl {
         if user.trim().is_empty() || password.is_empty() {
             return ui.set_connect_error("Enter your user name and password.".into());
         }
-        if base.starts_with("http://") && !sure {
-            return self.ask(
-                "Connect without encryption?",
-                "Your password and documents can be read by others on the same network. Continue only at home or over a VPN.",
-                "Continue",
-                true,
-                move |c| c.sign_in(true, trust),
-            );
-        }
         ui.set_connecting(true);
         let e = self.engine.clone();
+        let confirmed = trust.clone();
         std::thread::spawn(wrap(
             move || -> Result<bool, NetError> {
                 if e.is_other_library(&base, &user)? {
@@ -2659,18 +2656,19 @@ impl Ctl {
                 }
                 // a certificate accepted earlier for this server
                 let s = e.store()?;
-                let pin = trust.clone().or_else(|| {
-                    s.get("pin")
-                        .filter(|_| s.get("server").as_deref() == Some(base.as_str()))
-                });
-                e.sign_in(&base, &user, &password, Some(&code), pin.as_deref())?;
+                if trust.certificate.is_none() {
+                    trust.certificate = s
+                        .get("pin")
+                        .filter(|_| s.get("server").as_deref() == Some(base.as_str()));
+                }
+                e.sign_in(&base, &user, &password, Some(&code), &trust)?;
                 Ok(true)
             },
-            move |c, r| c.signed_in(r),
+            move |c, r| c.signed_in(r, confirmed),
         ));
     }
 
-    fn signed_in(self: &Rc<Self>, r: Result<bool, NetError>) {
+    fn signed_in(self: &Rc<Self>, r: Result<bool, NetError>, trust: Trust) {
         let ui = self.ui();
         ui.set_connecting(false);
         match r {
@@ -2687,14 +2685,43 @@ impl Ctl {
                 self.reschedule();
                 self.sync(true);
             }
-            Ok(false) => self.confirm_replace(),
+            Ok(false) => self.confirm_replace(trust),
             Err(NetError::CodeNeeded) => ui.set_code_needed(true),
             Err(NetError::Certificate(fp)) => self.ask(
                 "Trust this certificate?",
                 &format!("This phone does not know who issued the server's certificate. Compare its SHA-256 fingerprint with the one on your server:\n\n{}", tls::pretty(&fp)),
                 "Trust",
                 false,
-                move |c| c.sign_in(true, Some(fp)),
+                move |c| {
+                    c.sign_in(Trust {
+                        certificate: Some(fp),
+                        ..trust
+                    })
+                },
+            ),
+            Err(NetError::Key(fp)) => self.ask(
+                "Is this your server?",
+                &format!("The address begins with http://, so the phone cannot tell who answered. Compare this code with the one on your server's web page (Settings → Security) or from the command “whitepaper phone list”:\n\n{}\n\nYour password has not been sent yet. From here on, only the server with this key can read anything.", door::code_of(&fp)),
+                "It is the same",
+                false,
+                move |c| {
+                    c.sign_in(Trust {
+                        key: Some(fp),
+                        ..trust
+                    })
+                },
+            ),
+            Err(NetError::Unencrypted) => self.ask(
+                "Connect without encryption?",
+                "Your password and documents can be read by others on the same network. Continue only at home or over a VPN.",
+                "Continue",
+                true,
+                move |c| {
+                    c.sign_in(Trust {
+                        plain: true,
+                        ..trust
+                    })
+                },
             ),
             Err(e) => ui.set_connect_error(e.to_string().into()),
         }
@@ -2732,13 +2759,13 @@ impl Ctl {
         )
     }
 
-    fn confirm_replace(self: &Rc<Self>) {
+    fn confirm_replace(self: &Rc<Self>, trust: Trust) {
         self.ask(
             "Replace the documents on this phone?",
             &format!("They belong to another account or server.{} The documents on that server are not touched.", self.unsent()),
             "Replace",
             true,
-            |c| c.erase(|c| c.sign_in(true, None)),
+            |c| c.erase(|c| c.sign_in(trust)),
         );
     }
 
@@ -3088,6 +3115,10 @@ struct Snapshot {
     server: Option<String>,
     /// The port for paired phones, if this is one.
     door: Option<String>,
+    /// The server's key, if this phone signed in with its own.
+    door_key: Option<String>,
+    /// Why it did not, though the server could.
+    door_note: Option<String>,
     user: Option<String>,
     synced: Option<String>,
     sync_error: Option<String>,
@@ -3158,6 +3189,8 @@ impl Snapshot {
             uploads: s.uploads()?,
             server: s.get("server"),
             door: s.get("door"),
+            door_key: s.get("door_key"),
+            door_note: s.get("door_note"),
             user: s.get("user"),
             synced: s.get("synced"),
             sync_error: s.get("sync_error"),

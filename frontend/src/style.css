@@ -1989,6 +1989,10 @@ input[role="switch"]:disabled {
   max-width: 100%;
   max-height: 58dvh;
 }
+code.key {
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+}
 @media (max-width: 760px) {
   .looks {
     grid-template-columns: minmax(0, 1fr);

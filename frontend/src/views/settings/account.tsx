@@ -19,9 +19,10 @@ interface Session {
   current: boolean;
 }
 interface Phones {
-  /** Where paired phones connect; null without an mTLS port. */
+  /** Where phones connect from outside; null without a port for them. */
   address: string | null;
-  key: string | null;
+  /** The server's key, as the app shows it. */
+  code: string;
   phones: { id: string; name: string; key: string; created: string; last_used: string; approved: boolean }[];
 }
 export function ProfilePage() {
@@ -348,25 +349,27 @@ function PhoneList() {
   useEffect(() => {
     void load();
   }, []);
-  if (!p?.address && !p?.phones.length) return null;
+  if (!p) return null;
   const remove = (id: string, name: string) =>
-    confirm(`Remove “${name}”? It is shut out at once and has to sign in again from inside your network.`) &&
+    confirm(`Remove “${name}”? It is shut out at once and has to sign in again.`) &&
     attempt(async () => {
       await api(`/api/profile/phones/${id}/`, { method: "DELETE" });
       toast("Phone removed");
       void load();
     });
   return (
-    <Card title="Paired phones">
+    <Card title="Phones">
       <p class="muted">
-        {p.address ? (
-          <>
-            These phones connect through {p.address.replace("https://", "")} with a key that never leaves them. To pair
-            one, sign in with the app at the address of this page, then approve it in a terminal on the server.
-          </>
-        ) : (
-          "The port for paired phones is switched off."
-        )}
+        The app and this server know each other’s keys, and only they can read what goes between them. A phone’s key
+        never leaves it, so nobody can use its sign-in from elsewhere.{" "}
+        {p.address
+          ? `Phones connect through ${p.address.replace(/^\w+:\/\//, "")}. To pair one, sign in with the app at the address of this page, then approve it in a terminal on the server.`
+          : "There is nothing to set up: sign in with the app at the address of this page."}
+      </p>
+      <p>
+        This server’s key: <code class="key">{p.code}</code>
+        <br />
+        <small class="muted">If the app asks whether it found the right server, it must show the same.</small>
       </p>
       <ul class="lines">
         {p.phones.map((x) => (
@@ -384,7 +387,9 @@ function PhoneList() {
           </li>
         ))}
       </ul>
-      {p.address && !p.phones.length && <p>No phone is paired yet.</p>}
+      {!p.phones.length && (
+        <p class="muted">No phone yet. One that signed in with an older version is listed once it signs in again.</p>
+      )}
     </Card>
   );
 }

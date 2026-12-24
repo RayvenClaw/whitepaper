@@ -1,17 +1,31 @@
 //! Against a real whitepaper server; skipped unless WHITEPAPER_E2E_URL is set (user admin, password
 //! WHITEPAPER_E2E_PASSWORD). Leaves a backup of the phone in WHITEPAPER_E2E_BACKUP for `whitepaper import`.
+mod key;
+
 use serde_json::json;
 use std::{sync::atomic::AtomicBool, time::Duration};
 use whitepaper_mobile_core::{
     Engine,
-    api::Client,
+    api::NetError,
     backup,
     store::Filter,
-    sync::{Connection, Outcome},
+    sync::{Connection, Outcome, Trust},
     util,
 };
 
 const WIFI: Connection = Connection { free: true };
+
+/// As the app does it: asks for what it wants to have confirmed, which over http is the server's key.
+fn sign_in(e: &Engine, url: &str, password: &str) {
+    let mut trust = Trust::default();
+    loop {
+        match e.sign_in(url, "admin", password, None, &trust) {
+            Err(NetError::Key(k)) if trust.key.is_none() => trust.key = Some(k),
+            Err(NetError::Unencrypted) if !trust.plain => trust.plain = true,
+            r => return r.unwrap(),
+        }
+    }
+}
 
 /// A page with real words, so that the server's text recognition has something to find.
 fn paper() -> Vec<u8> {
@@ -75,8 +89,9 @@ fn a_phone_and_a_real_server() {
     let password = std::env::var("WHITEPAPER_E2E_PASSWORD").unwrap();
     let dir = std::env::temp_dir().join(format!("wp-e2e-{}", util::unique()));
     let mut e = Engine::new(&dir, Box::new(|_| {}));
+    e.key = Some(key::Key::new());
     e.task_wait = Duration::from_secs(120);
-    e.sign_in(&url, "admin", &password, None, None).unwrap();
+    sign_in(&e, &url, &password);
     let mut s = e.store().unwrap();
 
     // scan offline, then deliver
@@ -144,7 +159,7 @@ fn a_phone_and_a_real_server() {
     text.push(b'!');
 
     // what is known already goes along with the file
-    let c = Client::new(&s.get("server").unwrap(), s.get("token"), None, &dir).unwrap();
+    let c = e.connect().unwrap();
     let new = |kind: &str| {
         c.post(
             &format!("/api/{kind}/"),
@@ -190,7 +205,7 @@ fn a_phone_and_a_real_server() {
     );
 
     // edits
-    let c = Client::new(&s.get("server").unwrap(), s.get("token"), None, &dir).unwrap();
+    let c = e.connect().unwrap();
     let name = |n: &str| format!("{n} {}", util::unique());
     let tag = c
         .post("/api/tags/", &json!({"name": name("Steuer")}))
@@ -291,10 +306,11 @@ fn saved_views_match_the_server() {
     let password = std::env::var("WHITEPAPER_E2E_PASSWORD").unwrap();
     let dir = std::env::temp_dir().join(format!("wp-views-{}", util::unique()));
     let mut e = Engine::new(&dir, Box::new(|_| {}));
+    e.key = Some(key::Key::new());
     e.task_wait = Duration::from_secs(120);
-    e.sign_in(&url, "admin", &password, None, None).unwrap();
+    sign_in(&e, &url, &password);
     let mut s = e.store().unwrap();
-    let c = Client::new(&s.get("server").unwrap(), s.get("token"), None, &dir).unwrap();
+    let c = e.connect().unwrap();
     let make = |kind: &str, mut b: serde_json::Value| {
         b["name"] = json!(format!(
             "{} {}",

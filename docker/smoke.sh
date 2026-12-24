@@ -39,4 +39,12 @@ case $answer in *HTTP/*) fail "the phone port answers plain HTTP" ;; esac
 nc -z -w 3 whitepaper 8443 || fail "nothing listens on the phone port"
 echo "ok   the phone port listens and answers no stranger"
 
+# without a phone's key the general port says what is missing, and with it switches the protocol
+[ "$(status "$base/api/mtls/")" = 426 ] || fail "/api/mtls/ is not 426 for browsers"
+# (the pause keeps this side open: the server drops a connection whose other side is closed already)
+answer=$({ printf 'GET /api/mtls/ HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: whitepaper-mtls\r\n\r\n'; sleep 1; } \
+  | nc -w 3 whitepaper 8000 | head -n 1 | tr -d '\0\r' || true)
+[ "$answer" = "HTTP/1.1 101 Switching Protocols" ] || fail "no mutual TLS on the general port: $answer"
+echo "ok   the general port offers mutual TLS"
+
 echo "smoke: all checks passed"

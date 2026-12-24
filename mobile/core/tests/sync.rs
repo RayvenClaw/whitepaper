@@ -1,4 +1,5 @@
 //! The sync engine against a server that fails in every way a connection can.
+mod key;
 mod server;
 
 use serde_json::json;
@@ -8,7 +9,7 @@ use whitepaper_mobile_core::{
     Engine, Store,
     api::NetError,
     store::Filter,
-    sync::{Connection, Outcome},
+    sync::{Connection, Outcome, Trust},
     util,
 };
 
@@ -19,6 +20,13 @@ struct Phone {
 impl Drop for Phone {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn plain() -> Trust {
+    Trust {
+        plain: true,
+        ..Default::default()
     }
 }
 
@@ -34,7 +42,7 @@ impl Phone {
     }
     fn signed_in(s: &Server) -> Phone {
         let p = Phone::new();
-        p.e.sign_in(&s.url, "eva", "right", Some("123456"), None)
+        p.e.sign_in(&s.url, "eva", "right", Some("123456"), &plain())
             .unwrap();
         p
     }
@@ -80,7 +88,10 @@ fn signing_in() {
     let s = Server::start();
     let p = Phone::new();
     assert_eq!(p.e.sync(WIFI), Some(Outcome::NoServer));
-    let r = |pw, code| p.e.sign_in(&s.url, "eva", pw, code, None);
+    let r = |pw, code| p.e.sign_in(&s.url, "eva", pw, code, &plain());
+    // the address is http://, which wants to be confirmed before the password is sent
+    let unasked = p.e.sign_in(&s.url, "eva", "right", None, &Trust::default());
+    assert_eq!(unasked, Err(NetError::Unencrypted));
     assert!(matches!(r("wrong", None), Err(NetError::SignIn(_))));
     assert_eq!(r("right", None), Err(NetError::CodeNeeded));
     assert!(matches!(
@@ -90,9 +101,32 @@ fn signing_in() {
     r("right", Some("123456")).unwrap();
     assert_eq!(p.store().get("token").as_deref(), Some("tok"));
     assert!(matches!(
-        p.e.sign_in("http://127.0.0.1:9", "a", "b", None, None),
+        p.e.sign_in("http://127.0.0.1:9", "a", "b", None, &plain()),
         Err(NetError::Offline(_))
     ));
+}
+
+#[test]
+fn signing_in_where_mutual_tls_does_not_get_through() {
+    for (status, said) in [(0, None), (426, Some("Upgrade")), (502, Some("(502)"))] {
+        let s = Server::start();
+        s.state().upgrade = status;
+        s.add(1, "One");
+        let mut p = Phone::new();
+        p.e.key = Some(key::Key::new());
+        // still asked, as nothing else protects the password
+        let r = |t: &Trust| p.e.sign_in(&s.url, "eva", "right", Some("123456"), t);
+        assert_eq!(r(&Trust::default()), Err(NetError::Unencrypted));
+        assert!(!s.state().log.iter().any(|l| l.contains("/api/token/")));
+        r(&plain()).unwrap();
+        // as before then, and the phone says why
+        let note = p.store().get("door_note");
+        assert_eq!(note.is_some(), said.is_some(), "{status}: {note:?}");
+        assert!(said.is_none_or(|w| note.unwrap().contains(w)));
+        assert_eq!(p.store().get("door_key"), None);
+        assert_eq!(p.sync(), Outcome::Done);
+        assert_eq!(p.titles(), ["One"]);
+    }
 }
 
 #[test]
@@ -399,7 +433,7 @@ fn a_revoked_token_keeps_everything() {
         (p.state(a).as_str(), p.state(b).as_str(), p.titles().len()),
         ("waiting", "waiting", 1)
     );
-    p.e.sign_in(&s.url, "eva", "right", Some("123456"), None)
+    p.e.sign_in(&s.url, "eva", "right", Some("123456"), &plain())
         .unwrap();
     assert_eq!(p.sync(), Outcome::Done);
     assert_eq!(

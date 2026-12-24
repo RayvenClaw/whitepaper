@@ -228,23 +228,26 @@ impl FromRequestParts<AppState> for AuthUser {
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        // set by the phone port only: the key the connection was made with
+        // set for connections with mutual TLS only: the phone's key
         let phone = parts.extensions.get::<crate::phone::PhoneKey>().cloned();
         let uid = if let Some(key) = header_val
             .strip_prefix("Token ")
             .or_else(|| header_val.strip_prefix("token "))
         {
             let h = token_hash(key.trim());
-            // a phone's token is worth nothing without the phone's key, and no other token works on
-            // its port (`IS` also compares NULL)
-            let row = crate::sql::query(
-                "SELECT user_id, last_used FROM tokens WHERE key_hash = ? AND phone_key IS ?
-                 AND (phone_key IS NULL OR phone_ok != 0)",
-            )
-            .bind(&h)
-            .bind(phone.as_ref().map(|p| &p.0))
-            .fetch_optional(&state.pool)
-            .await?;
+            let row = match &phone {
+                // a phone's token is worth nothing without the phone's key, and no other token works on
+                // a connection made with one
+                Some(p) => crate::phone::token(&state.pool, &h, p).await?,
+                None => {
+                    crate::sql::query(
+                        "SELECT user_id, last_used FROM tokens WHERE key_hash = ? AND phone_key IS NULL",
+                    )
+                    .bind(&h)
+                    .fetch_optional(&state.pool)
+                    .await?
+                }
+            };
             match row {
                 Some(r) => {
                     // to the day is enough to tell which ones are still in use; of phones the list

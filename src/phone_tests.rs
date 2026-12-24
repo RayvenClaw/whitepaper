@@ -19,7 +19,10 @@ const HOST: &str = "phone.example.org";
 struct Server {
     st: AppState,
     general: Router,
+    /// The phone port.
     addr: SocketAddr,
+    /// The general port.
+    open: SocketAddr,
     dir: PathBuf,
 }
 impl Drop for Server {
@@ -29,13 +32,18 @@ impl Drop for Server {
 }
 
 async fn server() -> Server {
+    server_with(true).await
+}
+
+/// `port`: there is a phone port in the configuration. The tests can reach it in any case.
+async fn server_with(port: bool) -> Server {
     let dir = std::env::temp_dir().join(format!("wp-phone-{}", uuid::Uuid::new_v4()));
     let mut cfg = Config::from_env().unwrap();
     cfg.data_dir = dir.join("data");
     cfg.media_root = dir.join("media");
     let mut door = Door::new("127.0.0.1", "8443", Some(HOST), "8000").unwrap();
     door.bind = "127.0.0.1:0".into();
-    cfg.phone = Some(door.clone());
+    cfg.phone = port.then(|| door.clone());
     let pool = crate::db::connect(&cfg.db_path()).await.unwrap();
     crate::auth::create_user(&pool, "admin", "pw", true)
         .await
@@ -48,22 +56,11 @@ async fn server() -> Server {
     };
     // as `listen`, but on a port the test gets to know
     ensure_key(&st.pool, &st.cfg).await.unwrap();
-    let key = read_key(&st.cfg).unwrap();
-    let tls = Arc::new(Tls {
-        pool: st.pool.clone(),
-        provider: Arc::new(provider()),
-        name: Arc::new(OnlyByName {
-            host: door.host,
-            key: Arc::new(CertifiedKey::new(
-                vec![CertificateDer::from(public(key.as_ref()).unwrap())],
-                key,
-            )),
-        }),
-    });
+    let tls = Arc::new(Tls::new(&st.cfg, Some(door.host)).unwrap());
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let listener = PhoneListener {
-        ready: accept(l, tls),
+        ready: accept(l, st.pool.clone(), tls),
     };
     let app = guarded(crate::api::router(st.clone()));
     tokio::spawn(async move {
@@ -73,7 +70,24 @@ async fn server() -> Server {
         )
         .await
     });
+    // as in main.rs
+    let (tunnel, inside) = tunnel(&st.cfg).unwrap();
+    let app = guarded(crate::api::router(st.clone()));
+    tokio::spawn(async move {
+        axum::serve(
+            inside,
+            app.into_make_service_with_connect_info::<PhoneKey>(),
+        )
+        .await
+    });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open = l.local_addr().unwrap();
+    let app = crate::api::router(st.clone())
+        .merge(tunnel)
+        .layer(tower_http::compression::CompressionLayer::new());
+    tokio::spawn(async move { axum::serve(l, app).await });
     Server {
+        open,
         general: crate::api::router(st.clone()),
         st,
         addr,
@@ -165,6 +179,15 @@ impl<'a> Try<'a> {
     }
     /// The connection if it can be used, and the server's key if it was shown.
     async fn connect(self, s: &Server) -> (Option<Conn>, Option<String>) {
+        self.over(TcpStream::connect(s.addr).await.unwrap()).await
+    }
+    /// On the general port.
+    async fn inside(self, s: &Server) -> (Option<Conn>, Option<String>) {
+        let (tcp, status) = switch(s, "Connection: Upgrade\r\nUpgrade: whitepaper-mtls\r\n").await;
+        assert_eq!(status, 101);
+        self.over(tcp).await
+    }
+    async fn over(self, tcp: TcpStream) -> (Option<Conn>, Option<String>) {
         let seen = Arc::new(Curious::default());
         let b = ClientConfig::builder_with_provider(Arc::new(self.provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -180,7 +203,6 @@ impl<'a> Try<'a> {
             )),
             None => b.with_no_client_auth(),
         };
-        let tcp = TcpStream::connect(s.addr).await.unwrap();
         let name = ServerName::try_from(self.name.to_string()).unwrap();
         let c = tokio_rustls::TlsConnector::from(Arc::new(cfg))
             .connect(name, tcp)
@@ -201,11 +223,28 @@ impl<'a> Try<'a> {
     }
 }
 
+/// Ask the general port to go on with another protocol; the connection and the status of the answer.
+async fn switch(s: &Server, headers: &str) -> (TcpStream, u16) {
+    let mut tcp = TcpStream::connect(s.open).await.unwrap();
+    let ask = format!("GET {TUNNEL} HTTP/1.1\r\nHost: any.example\r\n{headers}\r\n");
+    tcp.write_all(ask.as_bytes()).await.unwrap();
+    let mut b = vec![];
+    while !b.ends_with(b"\r\n\r\n") {
+        b.push(tcp.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(b).unwrap();
+    (tcp, head.split(' ').nth(1).unwrap().parse().unwrap())
+}
+
 async fn ask(c: &mut Conn, method: &str, path: &str, auth: &str) -> u16 {
     ask_with(c, method, path, auth, "").await
 }
 
 async fn ask_with(c: &mut Conn, method: &str, path: &str, auth: &str, body: &str) -> u16 {
+    talk(c, method, path, auth, body).await.0
+}
+
+async fn talk(c: &mut Conn, method: &str, path: &str, auth: &str, body: &str) -> (u16, Value) {
     c.write_all(
         format!("{method} {path} HTTP/1.1\r\nHost: {HOST}\r\n{auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
             .as_bytes(),
@@ -229,7 +268,10 @@ async fn ask_with(c: &mut Conn, method: &str, path: &str, auth: &str, body: &str
     while b.len() < head + len {
         assert!(c.read_buf(&mut b).await.unwrap() > 0, "closed");
     }
-    h.split(' ').nth(1).unwrap().parse().unwrap()
+    (
+        h.split(' ').nth(1).unwrap().parse().unwrap(),
+        serde_json::from_slice(&b[head..]).unwrap_or(Value::Null),
+    )
 }
 
 async fn general(s: &Server, method: &str, path: &str, auth: &str, body: Value) -> (u16, Value) {
@@ -640,6 +682,143 @@ fn both_sides_agree_on_the_code() {
     );
 }
 
+/// Sign in on the general port over mutual TLS: the header with the token.
+async fn sign_in_inside(s: &Server, p: &Phone) -> (Conn, String, Value) {
+    let (c, seen) = Try {
+        name: "whitepaper",
+        ..Try::with(p)
+    }
+    .inside(s)
+    .await;
+    assert_eq!(seen, server_fingerprint(&s.st.cfg).ok());
+    let mut c = c.unwrap();
+    let b = json!({"username": "admin", "password": "pw", "phone": {"name": "Pixel"}}).to_string();
+    let (st, j) = talk(&mut c, "POST", "/api/token/", "X-Nothing: 1", &b).await;
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["phone"]["key"], server_fingerprint(&s.st.cfg).unwrap());
+    let token = format!("Authorization: Token {}", j["token"].as_str().unwrap());
+    (c, token, j["phone"]["address"].clone())
+}
+
+#[tokio::test]
+async fn the_general_port_will_do() {
+    let s = server_with(false).await;
+    let (a, b) = (phone(), phone());
+    let doc = "/api/documents/";
+    let (mut c, token, address) = sign_in_inside(&s, &a).await;
+    assert!(address.is_null(), "there is nowhere else to go");
+    // at once, without the console: the password alone opens this port anyway
+    assert_eq!(ask(&mut c, "GET", doc, &token).await, 200);
+    // all the user may do, as with an ordinary token there
+    for path in ["/api/users/", "/api/config/", "/api/profile/phones/"] {
+        assert_eq!(ask(&mut c, "GET", path, &token).await, 200, "{path}");
+    }
+    let empty = json!({"action": "empty"}).to_string();
+    let r = ask_with(&mut c, "POST", "/api/trash/", &token, &empty).await;
+    assert_eq!(r, 200);
+
+    // stolen, the token is worth nothing: neither in the open nor with another key
+    assert_eq!(general(&s, "GET", doc, &token, Value::Null).await.0, 401);
+    let mut other = Try::with(&b).inside(&s).await.0.unwrap();
+    let (_, j) = general(
+        &s,
+        "POST",
+        "/api/token/",
+        "",
+        json!({"username": "admin", "password": "pw", "phone": {"key": "AAAA"}}),
+    )
+    .await;
+    assert!(
+        j["phone"].is_null(),
+        "an app that does not know of this: {j}"
+    );
+    let ordinary = format!("Authorization: Token {}", j["token"].as_str().unwrap());
+    let basic = format!("Authorization: Basic {}", crate::enc::b64("admin:pw"));
+    for auth in [&token, &ordinary, &basic, "X-Nothing: 1"] {
+        assert_eq!(ask(&mut other, "GET", doc, auth).await, 401, "{auth}");
+    }
+    // nor for a phone port, were there one: that wants to be approved
+    assert!(Try::with(&a).connect(&s).await.0.is_none());
+
+    // signing in again replaces the token; removing the phone ends it at once
+    let (mut again, new, _) = sign_in_inside(&s, &a).await;
+    assert_eq!(ask(&mut c, "GET", doc, &token).await, 401);
+    assert_eq!(ask(&mut again, "GET", doc, &new).await, 200);
+    let l = list(&s.st.pool, None).await.unwrap();
+    assert!(l.len() == 1 && l[0].approved);
+    remove(&s.st.pool, None, Some(&l[0].id)).await.unwrap();
+    assert_eq!(ask(&mut again, "GET", doc, &new).await, 401);
+}
+
+#[tokio::test]
+async fn on_the_general_port_only_the_strongest_is_spoken_too() {
+    let s = server_with(false).await;
+    let (mine, strange) = (phone(), phone());
+    let none = Try {
+        key: None,
+        ..Try::with(&mine)
+    };
+    assert!(none.inside(&s).await.0.is_none(), "no key");
+    let copied = Try {
+        key: Some((&mine, &strange)),
+        ..Try::with(&mine)
+    };
+    assert!(copied.inside(&s).await.0.is_none(), "copied public key");
+    let mut weaker = Try::with(&mine);
+    weaker.provider.kx_groups = vec![super::aws_lc_rs::kx_group::X25519MLKEM768];
+    assert!(weaker.inside(&s).await.0.is_none());
+    // the address says what it is for
+    for headers in [
+        "",
+        "Connection: Upgrade\r\nUpgrade: websocket\r\n",
+        "Upgrade: whitepaper-mtls\r\n",
+    ] {
+        assert_eq!(switch(&s, headers).await.1, 426, "{headers}");
+    }
+    // the way proxies write it
+    let (_, status) = switch(
+        &s,
+        "Connection: keep-alive, upgrade\r\nUpgrade: Whitepaper-mTLS\r\n",
+    )
+    .await;
+    assert_eq!(status, 101);
+    // not once more inside
+    let (mut c, token, _) = sign_in_inside(&s, &mine).await;
+    assert_eq!(ask(&mut c, "GET", TUNNEL, &token).await, 404);
+}
+
+#[tokio::test]
+async fn with_a_phone_port_the_console_still_decides() {
+    let s = server().await;
+    let p = phone();
+    let (mut c, token, address) = sign_in_inside(&s, &p).await;
+    assert_eq!(address, "https://phone.example.org");
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &token).await, 401);
+    let code = code_of(&s, &p, &token);
+    approve(&s.st.pool, &s.st.cfg, &code).await.unwrap();
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &token).await, 200);
+    let mut out = Try::with(&p).connect(&s).await.0.unwrap();
+    assert_eq!(ask(&mut out, "GET", "/api/tasks/", &token).await, 200);
+    assert_eq!(ask(&mut out, "GET", "/api/users/", &token).await, 404);
+}
+
+#[tokio::test]
+async fn silent_strangers_do_not_block_the_general_port() {
+    let s = server_with(false).await;
+    let mut silent = vec![];
+    for _ in 0..HANDSHAKES + 20 {
+        silent.push(switch(&s, "Connection: Upgrade\r\nUpgrade: whitepaper-mtls\r\n").await);
+    }
+    let (mut c, token, _) = sign_in_inside(&s, &phone()).await;
+    assert_eq!(ask(&mut c, "GET", "/api/tasks/", &token).await, 200);
+}
+
+/// The app makes the same of the same (mobile/core/src/door.rs has this test too).
+#[test]
+fn both_sides_show_the_key_alike() {
+    assert_eq!(super::code_of(&"ab".repeat(32)), "EKG5-7BZR-CLTS-5UET-QWIT");
+}
+
 #[test]
 fn half_a_configuration_is_refused() {
     let d = |p: &str, a: Option<&str>| Door::new("0.0.0.0", p, a, "8000");
@@ -651,6 +830,13 @@ fn half_a_configuration_is_refused() {
     assert_eq!(d("8443", Some("a.b:9443")).unwrap().url, "https://a.b:9443");
     assert_eq!(d("8443", Some("a.b:443")).unwrap().url, "https://a.b");
     assert!(d("8443", Some("[2001:db8::1]:9443")).is_ok());
+    // without a reverse proxy
+    let direct = d("8443", Some("mtls://a.b:8443")).unwrap();
+    assert_eq!(
+        (direct.host.as_str(), direct.url.as_str()),
+        ("a.b", "mtls://a.b:8443")
+    );
+    assert_eq!(d("8443", Some("mtls://a.b")).unwrap().url, "mtls://a.b");
     for (p, a) in [
         ("8443", None),
         ("8000", Some("a.b")),

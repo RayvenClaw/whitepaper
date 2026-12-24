@@ -1,7 +1,7 @@
 //! The paperless-ngx REST API as far as the app needs it.
 use crate::{
     door::{self, Door, Met, PhoneKey},
-    gate::{self, Gate},
+    gate::{self, Gate, Trouble},
     tls, util,
 };
 use reqwest::{
@@ -24,6 +24,7 @@ use std::{
 
 /// Version 9: the newest both paperless-ngx 2.x and whitepaper speak.
 const ACCEPT: &str = "application/json; version=9";
+pub(crate) const AGENT: &str = concat!("whitepaper-android/", env!("CARGO_PKG_VERSION"));
 /// How long nothing may happen before the connection counts as dead.
 const QUIET: Duration = Duration::from_secs(60);
 
@@ -37,6 +38,11 @@ pub enum NetError {
     CodeNeeded,
     /// The certificate is not trusted; its SHA-256.
     Certificate(String),
+    /// The address is not encrypted, so nothing vouches for the key the server showed; its SHA-256. Nothing was
+    /// sent.
+    Key(String),
+    /// The address is not encrypted, and the server has no key of its own either. Nothing was sent.
+    Unencrypted,
     /// Whoever answers at the paired server's address does not have its key.
     WrongServer,
     /// The reverse proxy in front of the paired server is not the right one, or not good enough.
@@ -61,7 +67,9 @@ impl fmt::Display for NetError {
             NetError::Certificate(_) => {
                 f.write_str("The server's certificate is not trusted by this phone.")
             }
-            NetError::WrongServer => f.write_str("The answer did not come from the server this phone was paired with, so nothing was sent. If the server was set up anew, sign in again at home or over the VPN."),
+            NetError::Key(_) => f.write_str("Nobody confirmed yet that this is the right server."),
+            NetError::Unencrypted => f.write_str("The connection to this address is not encrypted."),
+            NetError::WrongServer => f.write_str("The answer did not come from the server this phone signed in to, so nothing was sent. If the server was set up anew or restored from a backup, sign in again."),
             NetError::Cancelled => f.write_str("Stopped."),
         }
     }
@@ -98,14 +106,23 @@ pub struct Client {
     pub base: String,
     token: Option<String>,
     refused: tls::Refused,
-    /// Set when connected through the port for paired phones.
-    met: Option<door::LastMet>,
-    /// The connection to the reverse proxy, around everything else.
+    /// Set when connected with this phone's own key.
+    met: Option<(door::LastMet, door::Shown)>,
+    /// What is around that connection.
     gate: Option<Gate>,
     /// Sent along with every request, e.g. for a gate in front of the server.
     headers: header::HeaderMap,
     /// There are such headers, so requests must not be led to another server.
     stay: Arc<AtomicBool>,
+}
+
+/// Who answered when the phone asked for a connection with keys at the server's ordinary address.
+#[derive(Debug, PartialEq)]
+pub enum Knock {
+    /// A server that proved to have the key with this fingerprint.
+    Key(String),
+    /// One that does not do that, or something in front of it that does not let it through; the HTTP status.
+    No(u16),
 }
 
 /// What a download brought.
@@ -165,6 +182,12 @@ pub fn own_header(
     Ok((n, v))
 }
 
+fn own_headers(l: &[(String, String)]) -> Net<header::HeaderMap> {
+    l.iter()
+        .map(|(n, v)| own_header(n, v).map_err(NetError::Local))
+        .collect()
+}
+
 fn error_text(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
@@ -208,7 +231,7 @@ pub struct NewDocument<'a> {
 fn builder(cfg: rustls::ClientConfig) -> reqwest::blocking::ClientBuilder {
     reqwest::blocking::Client::builder()
         .tls_backend_preconfigured(cfg)
-        .user_agent(concat!("whitepaper-android/", env!("CARGO_PKG_VERSION")))
+        .user_agent(AGENT)
         .connect_timeout(Duration::from_secs(15))
         .timeout(QUIET)
 }
@@ -221,15 +244,23 @@ fn unchanged_on_the_way(base: &str) -> bool {
 }
 
 fn door_of(v: &Value) -> Option<Door> {
-    let (address, key) = (v["address"].as_str()?, v["key"].as_str()?);
-    let ok = address.starts_with("https://")
-        && normalize(address).as_deref() == Ok(address)
-        && key.len() == 64
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    ok.then(|| Door {
-        address: address.into(),
+    let key = v["key"].as_str().filter(|k| {
+        k.len() == 64
+            && k.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })?;
+    let address = match &v["address"] {
+        Value::Null => None,
+        a => Some(a.as_str().filter(|a| {
+            // the same rules, whether a reverse proxy is in front or not
+            let https = a.replacen("mtls://", "https://", 1);
+            https.starts_with("https://")
+                && https.matches('/').count() == 2
+                && normalize(&https).as_deref() == Ok(https.as_str())
+        })?),
+    };
+    Some(Door {
+        address: address.map(str::to_string),
         key: key.into(),
     })
 }
@@ -296,16 +327,47 @@ impl Client {
 
     /// Through the server's port for paired phones, with this phone's own key.
     pub fn paired(
-        door: &Door,
+        address: &str,
+        server: String,
         token: String,
         key: Arc<dyn PhoneKey>,
         data_dir: &Path,
     ) -> Net<Client> {
-        Client::through(Gate::open(&door.address, data_dir)?, door, token, key)
+        Client::through(
+            Gate::open(address, data_dir)?,
+            address,
+            Some(server),
+            Some(token),
+            key,
+        )
     }
 
-    pub fn through(gate: Gate, door: &Door, token: String, key: Arc<dyn PhoneKey>) -> Net<Client> {
-        let (cfg, met) = door::config(door, key)?;
+    /// On the server's ordinary address, with this phone's own key. `server` is the fingerprint of the server's
+    /// key; without one, find out with `knock` before anything else is sent. `headers` go to
+    /// whoever answers at that address, the rest only to the server.
+    pub fn inside(
+        base: &str,
+        server: Option<String>,
+        token: Option<String>,
+        key: Arc<dyn PhoneKey>,
+        pin: Option<String>,
+        headers: &[(String, String)],
+        data_dir: &Path,
+    ) -> Net<Client> {
+        let headers = own_headers(headers)?;
+        let gate = Gate::ordinary(base, pin, &headers, data_dir)?;
+        // the name is for the inner connection only, where nobody asks for it
+        Client::through(gate, "https://whitepaper", server, token, key)
+    }
+
+    pub fn through(
+        gate: Gate,
+        address: &str,
+        server: Option<String>,
+        token: Option<String>,
+        key: Arc<dyn PhoneKey>,
+    ) -> Net<Client> {
+        let (cfg, met, shown) = door::config(server, key)?;
         let http = builder(cfg)
             .https_only(true)
             .no_proxy()
@@ -317,27 +379,59 @@ impl Client {
             .map_err(|e| NetError::Local(e.to_string()))?;
         Ok(Client {
             http,
-            base: door.address.clone(),
-            token: Some(token),
+            base: address.replacen("mtls://", "https://", 1),
+            token,
             refused: Default::default(),
-            met: Some(met),
+            met: Some((met, shown)),
             gate: Some(gate),
             headers: Default::default(),
             stay: Default::default(),
         })
     }
 
+    /// Ask at the ordinary address for a connection with keys. Says who answered; nothing that matters is sent.
+    pub fn knock(&self) -> Net<Knock> {
+        // read here and not by `broken`, which would make an error of it
+        let r = self
+            .prepare(self.http.get(format!("{}/api/", self.base)))
+            .send();
+        let trouble = self.gate.as_ref().and_then(Gate::trouble);
+        match (r, trouble) {
+            (_, Some(Trouble::Answer(s))) => Ok(Knock::No(s)),
+            (_, Some(t)) => Err(t.into()),
+            (Err(e), None) => Err(self.broken(e)),
+            (Ok(_), None) => self
+                .met
+                .as_ref()
+                .and_then(|(_, s)| s.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                .map(Knock::Key)
+                .ok_or_else(|| NetError::Local("The server showed no key.".into())),
+        }
+    }
+
+    /// Whether this connection is one with keys on both sides.
+    pub fn with_keys(&self) -> bool {
+        self.met.is_some()
+    }
+
+    /// The fingerprint of the key the server proved to have.
+    pub fn shown(&self) -> Option<String> {
+        let (_, s) = self.met.as_ref()?;
+        s.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Send these headers too. Names the app needs itself are left out.
     pub fn with_headers(mut self, l: &[(String, String)]) -> Net<Client> {
-        for (n, v) in l {
-            let (n, v) = own_header(n, v).map_err(NetError::Local)?;
-            self.headers.insert(n, v);
-        }
+        self.headers = own_headers(l)?;
         self.stay.store(!self.headers.is_empty(), Ordering::Relaxed);
         Ok(self)
     }
 
     fn send(&self, r: RequestBuilder) -> Net<Response> {
+        self.prepare(r).send().map_err(|e| self.broken(e))
+    }
+
+    fn prepare(&self, r: RequestBuilder) -> RequestBuilder {
         let mut r = r
             .headers(self.headers.clone())
             .header(header::ACCEPT, ACCEPT);
@@ -351,10 +445,10 @@ impl Client {
         if let Some(g) = &self.gate {
             g.trouble(); // of an earlier request
         }
-        if let Some(m) = &self.met {
+        if let Some((m, _)) = &self.met {
             *m.lock().unwrap_or_else(|e| e.into_inner()) = Met::Nobody;
         }
-        r.send().map_err(|e| self.broken(e))
+        r
     }
 
     fn broken(&self, e: reqwest::Error) -> NetError {
@@ -367,12 +461,12 @@ impl Client {
             return NetError::Certificate(fp);
         }
         if let Some(t) = self.gate.as_ref().and_then(Gate::trouble) {
-            return t;
+            return t.into();
         }
         match self
             .met
             .as_ref()
-            .map(|m| *m.lock().unwrap_or_else(|e| e.into_inner()))
+            .map(|(m, _)| *m.lock().unwrap_or_else(|e| e.into_inner()))
         {
             Some(Met::Stranger) => return NetError::WrongServer,
             // said by the server itself, not by someone in between
@@ -406,6 +500,10 @@ impl Client {
             .and_then(error_text)
             .unwrap_or_else(|| format!("The server answered with an error ({s})."));
         Err(match s {
+            // a token that is only good for this phone's key: it was removed there
+            StatusCode::UNAUTHORIZED if self.with_keys() && self.token.is_some() => {
+                NetError::SignIn("The server no longer knows this phone. Sign in again.".into())
+            }
             StatusCode::UNAUTHORIZED => NetError::SignIn(msg),
             _ => NetError::Refused(s.as_u16(), msg),
         })
@@ -469,7 +567,7 @@ impl Client {
     }
 
     /// With `phone`, a server that has a port for paired phones gives a token for that port only, and
-    /// says where it is.
+    /// says where it is. Over a connection with keys, the token is good for this phone's key alone.
     pub fn sign_in(
         &self,
         user: &str,
@@ -508,7 +606,7 @@ impl Client {
             )
         })?;
         // its key came with this answer; if someone could have changed that, it is worth nothing
-        if !unchanged_on_the_way(&self.base) {
+        if self.met.is_none() && !unchanged_on_the_way(&self.base) {
             return Err(NetError::Refused(
                 0,
                 "This server pairs phones with a key, which needs an encrypted connection. Use its https:// address.".into(),
@@ -752,6 +850,11 @@ mod tests {
         let k = "ab".repeat(32);
         let d = |a: &str, k: &str| door_of(&json!({"address": a, "key": k})).is_some();
         assert!(d("https://phone.example.org", &k));
+        assert!(d("mtls://phone.example.org:8443", &k));
+        assert!(d("mtls://192.168.1.5:8443", &k));
+        assert!(!d("mtls://phone.example.org/x", &k) && !d("", &k));
+        let same = door_of(&json!({"address": null, "key": k})).unwrap();
+        assert_eq!(same.address, None);
         assert!(d("https://phone.example.org:8443", &k));
         assert!(!d("http://phone.example.org", &k));
         assert!(!d("https://me@phone.example.org", &k));

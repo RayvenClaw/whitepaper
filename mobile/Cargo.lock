@@ -6676,6 +6676,7 @@ version = "0.1.0"
 dependencies = [
  "android_logger",
  "anyhow",
+ "aws-lc-rs",
  "data-encoding",
  "i-slint-backend-testing",
  "i-slint-core",
@@ -6683,6 +6684,7 @@ dependencies = [
  "imageproc",
  "jni 0.22.5",
  "log",
+ "rustls",
  "serde_json",
  "sha2",
  "slint",

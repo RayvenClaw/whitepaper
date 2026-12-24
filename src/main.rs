@@ -117,7 +117,7 @@ enum Cmd {
     },
     /// Rebuild the full-text index
     Reindex,
-    /// List or remove phones that may use the mTLS port
+    /// List or remove phones that signed in with a key of their own (mutual TLS)
     Phone {
         #[command(subcommand)]
         action: PhoneCmd,
@@ -164,9 +164,9 @@ enum KeyCmd {
 
 #[derive(Subcommand)]
 enum PhoneCmd {
-    /// List paired phones
+    /// List them, and this server's key as the app shows it
     List,
-    /// Let a phone in that has just signed in: takes the code it shows, prints the number it asks for
+    /// Let a phone use the phone port that has just signed in: takes the code it shows, prints the number it asks for
     Approve { code: String },
     /// Shut a phone out, at once; "all" for every phone
     Remove { id: String },
@@ -244,6 +244,17 @@ async fn main() -> Result<()> {
             api::import::clean_up(&st.cfg);
             ingest::spawn_background(st.clone());
             backup::spawn_scheduler(st.clone());
+            phone::ensure_key(&st.pool, &st.cfg).await?;
+            let layers = |app: Router| {
+                app.layer(tower_http::compression::CompressionLayer::new())
+                    .layer(tower_http::trace::TraceLayer::new_for_http())
+            };
+            let to_phones = |app: Router| {
+                let app = tower::util::MapRequestLayer::new(rewrite_slash).layer(layers(app));
+                axum::ServiceExt::<Request>::into_make_service_with_connect_info::<phone::PhoneKey>(
+                    app,
+                )
+            };
             let phones = match &st.cfg.phone {
                 Some(door) => {
                     let l = phone::listen(&st.pool, &st.cfg, door).await?;
@@ -252,22 +263,19 @@ async fn main() -> Result<()> {
                         door.bind,
                         door.url
                     );
-                    let app = phone::guarded(api::router(st.clone()))
-                        .layer(tower_http::compression::CompressionLayer::new())
-                        .layer(tower_http::trace::TraceLayer::new_for_http());
-                    Some((
-                        l,
-                        tower::util::MapRequestLayer::new(rewrite_slash).layer(app),
-                    ))
+                    Some((l, to_phones(phone::guarded(api::router(st.clone())))))
                 }
                 None => None,
             };
-            let app: Router = api::router(st.clone())
-                .fallback(ui::serve)
-                .layer(tower_http::compression::CompressionLayer::new())
-                .layer(tower_http::trace::TraceLayer::new_for_http());
+            let (tunnel, inside) = phone::tunnel(&st.cfg)?;
+            let app = layers(api::router(st.clone()).merge(tunnel).fallback(ui::serve));
             let app = tower::util::MapRequestLayer::new(rewrite_slash).layer(app);
-            let listener = tokio::net::TcpListener::bind(&st.cfg.bind).await?;
+            let listener = axum::serve::ListenerExt::tap_io(
+                tokio::net::TcpListener::bind(&st.cfg.bind).await?,
+                |s| {
+                    let _ = phone::keep_alive(s);
+                },
+            );
             tracing::info!(
                 "whitepaper {}{} listening on {}",
                 st.cfg.version,
@@ -281,19 +289,19 @@ async fn main() -> Result<()> {
                 axum::ServiceExt::<Request>::into_make_service(app),
             )
             .with_graceful_shutdown(shutdown_signal());
-            match phones {
-                None => general.await?,
-                Some((l, app)) => {
-                    let phones = axum::serve(
-                        l,
-                        axum::ServiceExt::<Request>::into_make_service_with_connect_info::<
-                            phone::PhoneKey,
-                        >(app),
-                    )
-                    .with_graceful_shutdown(shutdown_signal());
-                    tokio::try_join!(general.into_future(), phones.into_future())?;
+            let inside = axum::serve(inside, to_phones(phone::guarded(api::router(st.clone()))))
+                .with_graceful_shutdown(shutdown_signal());
+            let phones = async {
+                match phones {
+                    Some((l, app)) => {
+                        axum::serve(l, app)
+                            .with_graceful_shutdown(shutdown_signal())
+                            .await
+                    }
+                    None => Ok(()),
                 }
-            }
+            };
+            tokio::try_join!(general.into_future(), inside.into_future(), phones)?;
         }
         Cmd::Healthcheck => {
             let cfg = config::Config::from_env()?;
@@ -422,6 +430,9 @@ async fn main() -> Result<()> {
             let st = state_from_env().await?;
             match action {
                 PhoneCmd::List => {
+                    phone::ensure_key(&st.pool, &st.cfg).await?;
+                    let key = phone::server_fingerprint(&st.cfg)?;
+                    println!("This server's key: {}", phone::code_of(&key));
                     for p in phone::list(&st.pool, None).await? {
                         let state = if p.approved {
                             format!("last used {}", p.last_used)

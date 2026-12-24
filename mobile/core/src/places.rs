@@ -171,7 +171,7 @@ pub fn any_paired(base: &Path) -> bool {
     // one that cannot be read may be
     ids(base)
         .iter()
-        .any(|i| Store::open(&dir_of(base, i)).map_or(true, |s| s.get("door").is_some()))
+        .any(|i| Store::open(&dir_of(base, i)).map_or(true, |s| s.get("door_key").is_some()))
 }
 
 /// Directories of the libraries that are not open but have something to send.
@@ -224,7 +224,7 @@ mod tests {
         assert!(remove(b, &id).is_err());
         assert!(choose(b, "../x").is_err());
         assert!(!any_paired(b));
-        second.set("door", "https://phone.example").unwrap();
+        second.set("door_key", "00").unwrap();
         assert!(any_paired(b));
         choose(b, "").unwrap();
         drop(second);

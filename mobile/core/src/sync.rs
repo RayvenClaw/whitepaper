@@ -3,8 +3,9 @@
 //! One sync at a time: edits, uploads, the library, running tasks, files. Whatever stops it (no
 //! connection, Android ending the job, a dead battery), the next one goes on from what is stored.
 use crate::{
-    api::{Client, Fetched, Net, NetError, NewDocument, normalize},
+    api::{Client, Fetched, Knock, Net, NetError, NewDocument, normalize},
     door::{self, Door, PhoneKey},
+    gate,
     store::{self, Edit, KINDS, Store, Upload},
     util,
 };
@@ -54,6 +55,17 @@ pub struct Connection {
     pub free: bool,
 }
 
+/// What the user confirmed about a server when an earlier attempt to sign in asked for it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Trust {
+    /// The fingerprint of a certificate the phone does not know.
+    pub certificate: Option<String>,
+    /// The fingerprint of the server's key, where nothing else vouches for it.
+    pub key: Option<String>,
+    /// To send the password without any encryption.
+    pub plain: bool,
+}
+
 type Listener = Box<dyn Fn(&Progress) + Send + Sync>;
 
 pub struct Engine {
@@ -72,7 +84,7 @@ pub struct Engine {
     opening: Mutex<Arc<AtomicBool>>,
     /// How long to wait for the server to process an upload within a sync.
     pub task_wait: Duration,
-    /// This phone's own key, for servers with a port for paired phones.
+    /// This phone's own key, for servers that know what to do with it.
     pub key: Option<Arc<dyn PhoneKey>>,
 }
 
@@ -138,50 +150,98 @@ impl Engine {
 
     // ---- account ----
 
-    /// Sign in. `trust` is a certificate fingerprint the user confirmed for this address.
+    /// Sign in. Where the server can do it, over mutual TLS from the first word on.
     pub fn sign_in(
         &self,
         address: &str,
         user: &str,
         password: &str,
         code: Option<&str>,
-        trust: Option<&str>,
+        trust: &Trust,
     ) -> Net<()> {
         let base = normalize(address).map_err(|e| NetError::Refused(0, e))?;
-        let headers = self.store()?.json::<Vec<(String, String)>>("headers");
-        let mut c = Client::new(&base, None, trust.map(str::to_string), &self.dir)?
-            .with_headers(&headers)?;
+        let s = self.store()?;
+        let headers = s.json::<Vec<(String, String)>>("headers");
+        let pin = trust.certificate.clone();
+        let mut c = Client::new(&base, None, pin.clone(), &self.dir)?.with_headers(&headers)?;
         c.locate()?;
+        let base = c.base.clone();
+        let encrypted = base.starts_with("https://");
         // a phone that cannot make a key can still be used where it needs none
         let mine = self
             .key
             .as_ref()
             .and_then(|k| Some((k.public().ok()?, k.name())));
+        let mut note = None;
+        if let (Some(k), Some(_)) = (&self.key, &mine) {
+            let inside = Client::inside(&base, None, None, k.clone(), pin, &headers, &self.dir)?;
+            match inside.knock()? {
+                Knock::Key(shown) => {
+                    // the key this phone knew already, if it is the same server
+                    let known = s
+                        .get("door_key")
+                        .filter(|_| s.get("server").as_deref() == Some(base.as_str()));
+                    if !encrypted
+                        && trust.key.as_ref() != Some(&shown)
+                        && known.as_ref() != Some(&shown)
+                    {
+                        return Err(NetError::Key(shown));
+                    }
+                    c = inside;
+                }
+                // it could, but something is in the way
+                Knock::No(426) => note = Some(gate::PROXY_DROPS_IT.to_string()),
+                Knock::No(s) if s >= 500 || s == 400 => {
+                    note = Some(format!(
+                        "The server answered with an error ({s}) when this phone asked for a protected connection; maybe a reverse proxy does not allow “Upgrade” requests, as for WebSockets."
+                    ));
+                }
+                // paperless-ngx, or a whitepaper that does not know this yet
+                Knock::No(_) => {}
+            }
+        }
+        if !c.with_keys() && !encrypted && !trust.plain {
+            return Err(NetError::Unencrypted);
+        }
         let (token, door) = c.sign_in(
             user.trim(),
             password,
             code,
             mine.as_ref().map(|(k, n)| (k.as_slice(), n.as_str())),
         )?;
+        // it proved to have one, so this is the one that counts, whatever it says
+        if let (Some(d), Some(shown)) = (&door, c.shown())
+            && d.key != shown
+        {
+            return Err(NetError::WrongServer);
+        }
         // All or nothing: a token must never meet the address or key of another sign-in.
-        // The address to sign in stays; when paired, everything else goes through the other one.
+        // The address to sign in stays; with a port for paired phones, everything else goes through that one.
         let pairing = match (&door, &mine) {
-            (Some(d), Some((k, _))) => Some(door::pairing(&d.key, &door::fingerprint(k), &token)),
+            (
+                Some(Door {
+                    address: Some(_),
+                    key,
+                }),
+                Some((k, _)),
+            ) => Some(door::pairing(key, &door::fingerprint(k), &token)),
             _ => None,
         };
         let (code, answer) = pairing.map(|p| (p.code, p.answer)).unzip();
         let (door, door_key) = door.map(|d| (d.address, d.key)).unzip();
-        let mut s = self.store()?;
+        let door = door.flatten();
+        let mut s = s;
         let tx = s.tx()?;
         for (k, v) in [
-            ("server", Some(c.base.as_str())),
+            ("server", Some(base.as_str())),
             ("user", Some(user.trim())),
             ("token", Some(token.as_str())),
-            ("pin", trust),
+            ("pin", trust.certificate.as_deref()),
             ("door", door.as_deref()),
             ("door_key", door_key.as_deref()),
             ("door_code", code.as_deref()),
             ("door_answer", answer.as_deref()),
+            ("door_note", note.as_deref()),
             ("signed_out", None),
         ] {
             match v {
@@ -265,31 +325,43 @@ impl Engine {
         if s.get("door_code").is_some() {
             return Ok(None);
         }
-        // paired: only ever through that port, whatever happens
-        if let Some(address) = s.get("door") {
-            let door = Door {
-                address,
-                key: s.get("door_key").unwrap_or_default(),
-            };
+        let headers = s.json::<Vec<(String, String)>>("headers");
+        let pin = s.get("pin");
+        // signed in with this phone's key: only ever that way, whatever happens
+        let (door, server) = (s.get("door"), s.get("door_key"));
+        if door.is_some() || server.is_some() {
             let key = self.key.clone().ok_or_else(|| {
-                NetError::SignIn(
-                    "This phone's key is gone. Sign in again at home or over the VPN.".into(),
-                )
+                NetError::SignIn("This phone's key is gone. Sign in again.".into())
             })?;
-            return Client::paired(&door, token, key, &self.dir).map(Some);
+            let server = server.unwrap_or_default();
+            return match door {
+                Some(address) => Client::paired(&address, server, token, key, &self.dir),
+                None => Client::inside(
+                    &base,
+                    Some(server),
+                    Some(token),
+                    key,
+                    pin,
+                    &headers,
+                    &self.dir,
+                ),
+            }
+            .map(Some);
         }
-        Client::new(&base, Some(token), s.get("pin"), &self.dir)?
-            .with_headers(&s.json::<Vec<(String, String)>>("headers"))
+        Client::new(&base, Some(token), pin, &self.dir)?
+            .with_headers(&headers)
             .map(Some)
+    }
+
+    /// The server this phone is signed in to.
+    pub fn connect(&self) -> Net<Client> {
+        self.client(&self.store()?)?
+            .ok_or_else(|| NetError::SignIn("Sign in to your server first.".into()))
     }
 
     /// Ask the server something that is not kept on the phone.
     pub fn ask<T>(&self, f: impl FnOnce(&Client) -> Net<T>) -> Net<T> {
-        let s = self.store()?;
-        match self.client(&s)? {
-            Some(c) => f(&c),
-            None => Err(NetError::SignIn("Sign in to your server first.".into())),
-        }
+        f(&self.connect()?)
     }
 
     /// Run `f` while no sync is running.

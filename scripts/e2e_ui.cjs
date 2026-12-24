@@ -243,6 +243,9 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.screenshot({ path: `${shots}/clean-up-bulk.png` });
   await p.selectOption(".bulk select[aria-label='Clean up scans']", { label: "Grey" }); await p.waitForSelector(".toast:has-text('being changed')"); await reread(did, was);
   check("several documents are cleaned up at once", (await lookState(did)) === "1:gray,2:gray");
+  await p.goto(`${base}/settings/security`); await p.waitForSelector("code.key"); const code = await p.locator("code.key").innerText();
+  await p.locator("code.key").scrollIntoViewIfNeeded(); await p.screenshot({ path: `${shots}/server-key.png` });
+  check("the server's key is shown for the app", /^([A-Z2-7]{4}-){4}[A-Z2-7]{4}$/.test(code), code);
 
   // ---- theme
   await p.click("button.themebtn"); await p.click("button.themebtn");

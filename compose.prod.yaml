@@ -21,9 +21,11 @@ services:
       PAPERLESS_ADMIN_USER: ${PAPERLESS_ADMIN_USER:-admin}
       PAPERLESS_ADMIN_PASSWORD: ${PAPERLESS_ADMIN_PASSWORD:?set PAPERLESS_ADMIN_PASSWORD in .env}
 
-      # Port for paired phones (mutual TLS), the only one to make public. See "Phones without a VPN" in README.md.
+      # The app speaks mutual TLS with the port above by itself; nothing has to be set for that.
+      # Optional: a port for paired phones only, to make public instead of the one above. See "Phones without a VPN" in README.md.
+      # Without a reverse proxy it also has to be published under `ports`.
       PAPERLESS_MTLS_PORT: ${PAPERLESS_MTLS_PORT:-}        # e.g. 8443; empty = off
-      PAPERLESS_MTLS_ADDRESS: ${PAPERLESS_MTLS_ADDRESS:-}  # public host[:port] where phones reach it
+      PAPERLESS_MTLS_ADDRESS: ${PAPERLESS_MTLS_ADDRESS:-}  # public host[:port] where phones reach it; mtls://host:port without a reverse proxy
 
       # OCR
       PAPERLESS_OCR_LANGUAGE: ${PAPERLESS_OCR_LANGUAGE:-deu+eng}   # image ships deu + eng
