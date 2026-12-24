@@ -127,7 +127,7 @@ pub fn cut(img: &DynamicImage, c: &Corners) -> DynamicImage {
 }
 
 /// Clear areas are paper, not black.
-fn opaque(img: &DynamicImage) -> RgbImage {
+pub fn opaque(img: &DynamicImage) -> RgbImage {
     if !img.color().has_alpha() {
         return img.to_rgb8();
     }

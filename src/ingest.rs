@@ -1,7 +1,8 @@
 //! Ingestion: persistent task queue, extraction/OCR pipeline, matching, consume-directory watcher.
 use crate::{
     classifier,
-    crops::{self, Known},
+    clean::{self, Look},
+    crops::{self, Chosen},
     matching,
     ocr::{self, Engine},
     pdfgen::{self, PdfPage},
@@ -88,7 +89,7 @@ pub async fn enqueue_reprocess(st: &AppState, doc_id: i64, owner: Option<i64>) -
     enqueue_again(st, doc_id, owner, json!({"reprocess": doc_id})).await
 }
 
-/// Reprocess after the cuts of the pages changed. Without any, a PDF with text needs no archive version.
+/// Reprocess after the cuts or the looks of the pages changed. Without any, a PDF with text needs no archive version.
 pub async fn enqueue_recrop(st: &AppState, doc_id: i64, owner: Option<i64>) -> Result<String> {
     let payload = json!({"reprocess": doc_id, "recrop": true});
     enqueue_again(st, doc_id, owner, payload).await
@@ -505,6 +506,13 @@ fn embedded_image(
     let side = |n: i64| u32::try_from(n).map_err(|_| anyhow!("invalid image size"));
     let (w, h) = (side(best.width)?, side(best.height)?);
     check_pixels(w as u64, h as u64)?;
+    if filters == ["CCITTFaxDecode"] {
+        return Ok(Src {
+            img: DynamicImage::ImageLuma8(pdfgen::read_fax(doc, stream, w, h)?),
+            jpeg: None,
+            size_pt: None,
+        });
+    }
     let raw = stream
         // at most three bytes per pixel are used below, plus one per row for PNG predictors
         .decompressed_content_with_limit((w as usize * 3 + 1) * h as usize + 1024)
@@ -538,10 +546,9 @@ fn make_thumb(img: &DynamicImage) -> DynamicImage {
 }
 
 /// Size of a page after recognition: turned upright by a quarter, it turns with its image.
-fn turned_size(src: &Src, img: &DynamicImage) -> Option<(f32, f32)> {
-    let quarter = img.width() != src.img.width();
+fn turned_size(src: &Src, turns: u8) -> Option<(f32, f32)> {
     src.size_pt
-        .map(|(w, h)| if quarter { (h, w) } else { (w, h) })
+        .map(|(w, h)| if turns % 2 == 1 { (h, w) } else { (w, h) })
 }
 
 /// How to cut a page that was just recognised, if it does not fit. `img` is the page as recognised, which
@@ -598,14 +605,15 @@ fn placeholder_thumb(text: &str) -> DynamicImage {
     DynamicImage::ImageRgb8(img)
 }
 
-/// `known` are the pages whose cut is decided; for the others one is looked for.
+/// `chosen` is what somebody decided for the pages; for the others a cut is looked for.
 pub fn extract(
     st: &AppState,
     bytes: &[u8],
     mime: &str,
     name: &str,
-    known: &Known,
+    chosen: &Chosen,
 ) -> Result<Extracted> {
+    let known = &chosen.cuts;
     let mut crops = vec![];
     let mode = st.cfg.ocr_mode();
     let mut notes = vec![];
@@ -614,31 +622,54 @@ pub fn extract(
     } else {
         engine(st)
     };
+    let read = |img: &DynamicImage, notes: &mut Vec<String>| -> ocr::PageOcr {
+        match &eng {
+            Some(e) => match e.recognize(img, dpi_for(img) as u32) {
+                Ok((o, turns)) => return ocr::PageOcr { turns, ..o },
+                Err(err) => notes.push(format!("OCR failed: {err:#}")),
+            },
+            None if mode != crate::config::OcrMode::Off && notes.is_empty() => {
+                notes.push("OCR unavailable (Tesseract missing or language not installed): text not extracted".into());
+            }
+            None => {}
+        }
+        Default::default()
+    };
+    // the text of a page, and the page as it is stored: upright, and cleaned up if somebody asked for that
     let ocr_page = |s: &Src,
+                    page: u32,
                     notes: &mut Vec<String>|
      -> (ocr::PageOcr, DynamicImage, Option<Vec<u8>>) {
-        match &eng {
-            Some(e) => match e.recognize(&s.img, dpi_for(&s.img) as u32) {
-                Ok((o, 0)) => (o, s.img.clone(), s.jpeg.clone()),
-                Ok((mut o, turns)) => {
-                    o.turns = turns;
-                    (o, turned(&s.img, turns), None)
-                }
-                Err(err) => {
-                    notes.push(format!("OCR failed: {err:#}"));
-                    (ocr::PageOcr::default(), s.img.clone(), s.jpeg.clone())
-                }
-            },
-            None => {
-                if mode != crate::config::OcrMode::Off && notes.is_empty() {
-                    notes.push("OCR unavailable (Tesseract missing or language not installed): text not extracted".into());
-                }
-                (ocr::PageOcr::default(), s.img.clone(), s.jpeg.clone())
-            }
+        let Some(look) = chosen.looks.get(&page) else {
+            let o = read(&s.img, notes);
+            return match o.turns {
+                0 => (o, s.img.clone(), s.jpeg.clone()),
+                t => (o, turned(&s.img, t), None),
+            };
+        };
+        // evenly lit, bad photos are read better, too
+        let gray = clean::clean(&s.img, Look::Gray);
+        let mut o = read(&gray, notes);
+        let long = |i: &DynamicImage| i.width().max(i.height()) as f32;
+        let before = long(&gray);
+        let img = match look {
+            Look::Gray => gray,
+            l => clean::clean(&s.img, *l),
+        };
+        let img = turned(&img, o.turns);
+        // black and white pages are finer than what was read
+        let k = long(&img) / before;
+        for w in &mut o.words {
+            (w.x, w.y, w.w, w.h) = (w.x * k, w.y * k, w.w * k, w.h * k);
         }
+        let jpeg = match look {
+            Look::BlackWhite => None,
+            _ => crops::jpeg(&img, 85).ok(),
+        };
+        (o, img, jpeg)
     };
     let cut_as_wanted = |page: u32, src: Src, notes: &mut Vec<String>| -> Src {
-        let Some(Some(c)) = known.get(&page) else {
+        let Some(c) = chosen.cut(page) else {
             return src;
         };
         crops::cut(&src, c).unwrap_or_else(|e| {
@@ -685,29 +716,24 @@ pub fn extract(
                 .next()
                 .and_then(|p| pdf_page_image(&doc, *p, None).ok())
                 .map(|s| make_thumb(&s.img));
-            let to_cut = pages.keys().any(|n| matches!(known.get(n), Some(Some(_))));
+            let to_change = pages.keys().any(|n| chosen.changes(*n));
             use crate::config::OcrMode::*;
             if (all_text && mode != Force)
                 || mode == Off
                 || (mode == Skip && per_page.iter().any(has_text))
             {
-                // nothing is read here, but a scan that brought its text may still need a cut
-                let (mut cut_doc, mut cut_thumb) = (to_cut.then(|| doc.clone()), None);
+                // nothing is read here, but a scan that brought its text may still be cut or cleaned up
+                let (mut new_doc, mut new_thumb) = (to_change.then(|| doc.clone()), None);
                 for (idx, (num, pid)) in pages.iter().enumerate() {
-                    match (known.get(num), &mut cut_doc) {
-                        (None, _) if crops::is_scan(&doc, *pid) => {
-                            if let Ok(s) = crops::page_picture(&doc, bytes, idx, *pid)
-                                && let Some(c) = sheet::propose(&s.img, None)
-                            {
-                                crops.push((*num, c));
-                            }
-                        }
-                        (Some(Some(c)), Some(out)) => {
+                    match &mut new_doc {
+                        Some(out) if chosen.changes(*num) => {
                             let done = (|| -> Result<_> {
-                                let s = crops::page_picture(&doc, bytes, idx, *pid)?;
-                                let s = crops::cut(&s, c)?;
-                                let (o, img, jpeg) = ocr_page(&s, &mut notes);
-                                let size = turned_size(&s, &img);
+                                let mut s = crops::page_picture(&doc, bytes, idx, *pid)?;
+                                if let Some(c) = chosen.cut(*num) {
+                                    s = crops::cut(&s, c)?;
+                                }
+                                let (o, img, jpeg) = ocr_page(&s, *num, &mut notes);
+                                let size = turned_size(&s, o.turns);
                                 let thumb = make_thumb(&img);
                                 let (pdf, text, _) =
                                     build_archive(vec![(o, img, jpeg, size)], name)?;
@@ -720,16 +746,23 @@ pub fn extract(
                                         per_page[idx] = text;
                                     }
                                     if idx == 0 {
-                                        cut_thumb = Some(thumb);
+                                        new_thumb = Some(thumb);
                                     }
                                 }
-                                Err(e) => notes.push(format!("page {num} not cut: {e:#}")),
+                                Err(e) => notes.push(format!("page {num} not changed: {e:#}")),
+                            }
+                        }
+                        _ if !known.contains_key(num) && crops::is_scan(&doc, *pid) => {
+                            if let Ok(s) = crops::page_picture(&doc, bytes, idx, *pid)
+                                && let Some(c) = sheet::propose(&s.img, None)
+                            {
+                                crops.push((*num, c));
                             }
                         }
                         _ => {}
                     }
                 }
-                let archive = match cut_doc {
+                let archive = match new_doc {
                     Some(mut d) => {
                         d.prune_objects();
                         d.compress();
@@ -742,7 +775,7 @@ pub fn extract(
                 let text = per_page.join("\n").trim().to_string();
                 return Ok(Extracted {
                     thumb: Some(
-                        cut_thumb
+                        new_thumb
                             .or(thumb_from_img)
                             .or_else(|| crate::render::render_page(bytes, 0, 500).ok())
                             .unwrap_or_else(|| placeholder_thumb(&text)),
@@ -777,14 +810,18 @@ pub fn extract(
                             true => cut_as_wanted(*num, src, &mut notes),
                             false => src,
                         };
-                        let (o, img, jpeg) = ocr_page(&src, &mut notes);
+                        // a page of text that could not be read as such is no picture to clean up
+                        let (o, img, jpeg) = match is_picture {
+                            true => ocr_page(&src, *num, &mut notes),
+                            false => ocr_page(&src, 0, &mut notes),
+                        };
                         if is_picture
                             && !known.contains_key(num)
                             && let Some(c) = look_for_paper(&src, &o, &img, eng.as_deref())
                         {
                             crops.push((*num, c));
                         }
-                        let size = turned_size(&src, &img);
+                        let size = turned_size(&src, o.turns);
                         ocred.push((o, img, jpeg, size));
                     }
                     Err(e) => {
@@ -802,7 +839,7 @@ pub fn extract(
                 }
             }
             let thumb = ocred.first().map(|p| make_thumb(&p.1));
-            if eng.is_none() && !to_cut {
+            if eng.is_none() && !to_change {
                 return Ok(Extracted {
                     content: String::new(),
                     pages: n,
@@ -830,7 +867,7 @@ pub fn extract(
             let mut ocred = vec![];
             for (page, s) in (1u32..).zip(srcs) {
                 let s = cut_as_wanted(page, s, &mut notes);
-                let (o, img, jpeg) = ocr_page(&s, &mut notes);
+                let (o, img, jpeg) = ocr_page(&s, page, &mut notes);
                 if !known.contains_key(&page)
                     && let Some(c) = look_for_paper(&s, &o, &img, eng.as_deref())
                 {
@@ -1057,8 +1094,8 @@ async fn consume(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)
         anyhow!("{name}: Unsupported mime type for this file (no converter installed)")
     })?;
     let (st2, b2, n2) = (st.clone(), bytes.clone(), name.clone());
-    let ex =
-        tokio::task::spawn_blocking(move || extract(&st2, &b2, mime, &n2, &Known::new())).await??;
+    let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, mime, &n2, &Chosen::default()))
+        .await??;
     let owner: Option<i64> = payload["owner"].as_i64();
     let id = store_document(
         st,
@@ -1271,9 +1308,9 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
     let name: String = r
         .get::<Option<String>, _>("original_filename")
         .unwrap_or_default();
-    let known = crops::known(&st.pool, id).await?;
+    let chosen = Chosen::of(&st.pool, id).await?;
     let (st2, b2, n2, m2) = (st.clone(), bytes.clone(), name.clone(), mime.clone());
-    let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, &m2, &n2, &known)).await??;
+    let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, &m2, &n2, &chosen)).await??;
     crops::suggest(&st.pool, id, &ex.crops).await?;
     // Reading can take minutes: the document may have been renamed or deleted meanwhile.
     let names = crate::files::names().await;
@@ -1301,7 +1338,7 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
         crate::files::replace(ap, data.clone()).await?;
         archive = Some(an);
     } else if payload["recrop"] == true {
-        // the last cut was undone: the original is all there is again
+        // the last change was undone: the original is all there is again
         archive = None;
     }
     if let Some(t) = &ex.thumb {

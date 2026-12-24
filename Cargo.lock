@@ -3277,6 +3277,7 @@ dependencies = [
  "chrono",
  "clap",
  "data-encoding",
+ "fax",
  "flate2",
  "hmac",
  "image",

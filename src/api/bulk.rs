@@ -380,6 +380,24 @@ pub async fn execute(
                 }
             }
         }
+        // not in paperless-ngx: scanned pages in white, gray or black and white (src/looks.rs)
+        "clean_up" => {
+            let look = crate::looks::wanted(&params["look"])?;
+            let (mut changed, mut scans) = (vec![], 0);
+            for id in &docs {
+                // what has no picture, such as a text file, needs none of this
+                if let Some(task) = crate::looks::set(&st, &u, *id, look, None).await? {
+                    scans += 1;
+                    changed.extend(task.map(|_| *id));
+                }
+            }
+            if scans == 0 {
+                return Err(ApiError::bad(
+                    "None of these documents has scanned pages, so there is nothing to clean up.",
+                ));
+            }
+            return Ok(json!({"result": "OK", "affected_documents": changed}));
+        }
         "rotate" | "delete_pages" | "merge" | "split" | "edit_pdf" | "remove_password" => {
             return crate::pdfops::run(&st, &u, method, &docs, &params).await;
         }

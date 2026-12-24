@@ -1,9 +1,9 @@
 //! Searchable-PDF writer: page image + invisible text layer.
 use crate::ocr::Word;
-use anyhow::Result;
-use image::{DynamicImage, ImageEncoder};
+use anyhow::{Result, anyhow, bail};
+use image::{DynamicImage, GrayImage, ImageEncoder};
 use lopdf::{
-    Document, Object, Stream, StringFormat,
+    Dictionary, Document, Object, Stream, StringFormat,
     content::{Content, Operation},
     dictionary,
 };
@@ -94,6 +94,12 @@ fn image_stream(page: &PdfPage) -> Result<Stream> {
         let dict = dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "Filter" => "DCTDecode" };
         return Ok(Stream::new(dict, buf));
     }
+    if is_gray {
+        let gray = page.img.to_luma8();
+        if let Some(s) = fax(&gray) {
+            return Ok(s);
+        }
+    }
     let (data, cs) = if is_gray {
         (page.img.to_luma8().into_raw(), "DeviceGray")
     } else {
@@ -103,6 +109,77 @@ fn image_stream(page: &PdfPage) -> Result<Stream> {
     let mut s = Stream::new(dict, data);
     s.compress()?;
     Ok(s)
+}
+
+/// A picture of nothing but black and white the way fax machines send it: nothing is lost, and a page of text
+/// takes some 50 KB. `None` for other pictures.
+fn fax(img: &GrayImage) -> Option<Stream> {
+    let (w, h) = img.dimensions();
+    let width = u16::try_from(w).ok().filter(|w| *w > 0)?;
+    if h == 0 || !crate::clean::is_two_tone(img) {
+        return None;
+    }
+    let mut enc = fax::encoder::Encoder::new(fax::VecWriter::new());
+    for row in img.as_raw().chunks_exact(w as usize) {
+        let ink = row.iter().map(|v| match v {
+            0 => fax::Color::Black,
+            _ => fax::Color::White,
+        });
+        enc.encode_line(ink, width).ok()?;
+    }
+    let data = enc.finish().ok()?.finish();
+    let dict = dictionary! { "Type" => "XObject", "Subtype" => "Image", "Width" => w as i64, "Height" => h as i64, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 1,
+    "Filter" => "CCITTFaxDecode", "DecodeParms" => dictionary! { "K" => -1, "Columns" => w as i64, "Rows" => h as i64 } };
+    Some(Stream::new(dict, data))
+}
+
+/// The other way round: what `fax` wrote, and what office scanners make. Anything out of the ordinary is
+/// refused, for the caller to have the page drawn.
+pub fn read_fax(doc: &Document, s: &Stream, w: u32, h: u32) -> Result<GrayImage> {
+    let get = |d: &Dictionary, key: &[u8]| {
+        d.get(key)
+            .and_then(|o| doc.dereference(o))
+            .ok()
+            .map(|o| o.1.clone())
+    };
+    let parms = match get(&s.dict, b"DecodeParms") {
+        Some(Object::Dictionary(d)) => d,
+        Some(Object::Array(a)) if a.len() == 1 => doc.dereference(&a[0])?.1.as_dict()?.clone(),
+        _ => bail!("fax picture without parameters"),
+    };
+    let number = |key: &[u8]| get(&parms, key).and_then(|o| o.as_i64().ok());
+    let is = |key: &[u8]| get(&parms, key).is_some_and(|o| matches!(o, Object::Boolean(true)));
+    let plain = get(&s.dict, b"ColorSpace")
+        .is_some_and(|c| matches!(c.as_name(), Ok(b"DeviceGray")))
+        && !s.dict.has(b"Decode")
+        && !is(b"EncodedByteAlign");
+    let width = u16::try_from(w).ok().filter(|_| {
+        plain
+            && number(b"K").is_some_and(|k| k < 0)
+            && number(b"Columns").unwrap_or(1728) == w as i64
+    });
+    let (Some(width), Ok(height)) = (width, u16::try_from(h)) else {
+        bail!("unusual fax picture");
+    };
+    let (ink, paper) = match is(b"BlackIs1") {
+        // then the bits are the other way round, and so is what they mean
+        true => (255, 0),
+        false => (0, 255),
+    };
+    let mut px = Vec::with_capacity(w as usize * h as usize);
+    // the decoder may stumble over damaged data
+    let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fax::decoder::decode_g4(s.content.iter().copied(), width, Some(height), |line| {
+            px.extend(fax::decoder::pels(line, width).map(|c| match c {
+                fax::Color::Black => ink,
+                fax::Color::White => paper,
+            }));
+        })
+    }));
+    if !matches!(done, Ok(Some(()))) {
+        bail!("damaged fax picture");
+    }
+    GrayImage::from_raw(w, h, px).ok_or_else(|| anyhow!("fax picture of another size"))
 }
 
 pub fn build(pages: &[PdfPage], title: &str) -> Result<Vec<u8>> {
@@ -172,4 +249,57 @@ pub fn build(pages: &[PdfPage], title: &str) -> Result<Vec<u8>> {
     let mut out = vec![];
     doc.save_to(&mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Luma;
+
+    #[test]
+    fn black_and_white_pages_are_stored_small_and_without_loss() {
+        // starts with black, white and changes at every kind of distance
+        let img = GrayImage::from_fn(1003, 700, |x, y| {
+            let ink = (y % 3 == 0 && x < 40)
+                || (x * x / 97 + y) % 31 < 4
+                || (200..210).contains(&y)
+                || (x > 900 && y > 300);
+            Luma([if ink { 0 } else { 255 }])
+        });
+        let page = PdfPage {
+            img: DynamicImage::ImageLuma8(img.clone()),
+            jpeg: None,
+            words: vec![],
+            size_pt: None,
+            dpi: 100.0,
+        };
+        let s = image_stream(&page).unwrap();
+        assert_eq!(
+            s.dict.get(b"BitsPerComponent").unwrap().as_i64().unwrap(),
+            1
+        );
+        let doc = Document::new();
+        let read = |s: &Stream| read_fax(&doc, s, 1003, 700);
+        assert!(read(&s).unwrap() == img, "read as something else");
+        // cut short, and what this does not know
+        for bad in [&s.content[..s.content.len() / 2], &[]] {
+            let bad = Stream::new(s.dict.clone(), bad.to_vec());
+            assert!(read(&bad).is_err(), "{} bytes", bad.content.len());
+        }
+        // noise may look like something, but does no harm
+        for v in 0..=255u8 {
+            let _ = read(&Stream::new(s.dict.clone(), vec![v; 99]));
+        }
+        for (key, value) in [
+            ("Decode", vec![1.into(), 0.into()].into()),
+            ("ColorSpace", "Indexed".into()),
+        ] {
+            let mut odd = s.clone();
+            odd.dict.set(key, Object::clone(&value));
+            assert!(read(&odd).is_err(), "{key}");
+        }
+        // anything between black and white is kept as it is
+        let gray = GrayImage::from_pixel(20, 20, Luma([99]));
+        assert!(fax(&gray).is_none());
+    }
 }

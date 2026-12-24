@@ -199,6 +199,51 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   p.off("request", previews); const made = Date.parse(await modified(oid));
   check("a document opened while it is being cut ends up showing the cut", loaded > made && (await cropState(oid)) === "1:applied" && Math.abs((await thumbShape(oid)) - 0.707) < 0.03, `${loaded} ${made}`);
 
+  // ---- a badly lit photo is cleaned up on request: looks to compare, one page or all, undone, several documents
+  const dim = Buffer.from((await p.evaluate(async (src) => {
+    const img = new Image(); img.src = src; await img.decode();
+    const c = document.createElement("canvas"); c.width = 1240; c.height = 1754; const g = c.getContext("2d");
+    g.fillStyle = "#fff"; g.fillRect(0, 0, 1240, 1754); g.drawImage(img, 0, 0, 1240, (1240 * img.height) / img.width);
+    g.globalCompositeOperation = "multiply"; const l = g.createLinearGradient(0, 0, 1240, 900);
+    l.addColorStop(0, "#e8d9bd"); l.addColorStop(0.5, "#c9b591"); l.addColorStop(0.56, "#87775c"); l.addColorStop(1, "#6d5f49"); g.fillStyle = l; g.fillRect(0, 0, 1240, 1754);
+    return c.toDataURL("image/jpeg", 0.8);
+  }, "data:image/png;base64," + require("fs").readFileSync(`${fx}/rechnung_stadtwerke.png`).toString("base64"))).split(",")[1], "base64");
+  const lookState = async (id) => (await (await ctx.request.get(`${base}/api/documents/${id}/looks/`)).json()).pages.map((c) => `${c.page}:${c.look}`).join();
+  const white = async (id) => p.evaluate(async (u) => {
+    const b = await createImageBitmap(await (await fetch(u, { cache: "no-store" })).blob()); const c = new OffscreenCanvas(b.width, b.height); const g = c.getContext("2d"); g.drawImage(b, 0, 0);
+    const d = g.getImageData(0, 0, b.width, b.height).data; let n = 0; for (let i = 0; i < d.length; i += 4) n += d[i] > 245 && d[i + 1] > 245 && d[i + 2] > 245; return n / (d.length / 4);
+  }, `${base}/api/documents/${id}/thumb/`);
+  const cleaned = async (id, before) => { await reread(id, before); await p.waitForFunction(() => !document.querySelector("details summary .badge"), null, { timeout: 60000 }); };
+  const openLooks = async () => {
+    await p.click("button:has-text('Clean up scan…')"); await p.waitForFunction(() => [...document.querySelectorAll(".looks .choice img")].filter((i) => i.complete && i.naturalWidth).length === 4, null, { timeout: 60000 });
+  };
+  await p.goto(base + "/upload/scan"); await p.setInputFiles("input[type=file][multiple]", [1, 2].map((n) => ({ name: `d${n}.jpg`, mimeType: "image/jpeg", buffer: Buffer.concat([dim, Buffer.from(String(n))]) })));
+  await p.waitForFunction(() => document.querySelectorAll(".scans img").length === 2); await p.click("button:has-text('as PDF')");
+  await p.click(".uploads a:has-text('open document')", { timeout: 120000 }); await p.waitForSelector(".detail iframe"); const did = docId();
+  check("a badly lit scan is stored as it was sent", (await white(did)) < 0.05 && (await lookState(did)) === "");
+  await p.click("summary:has-text('File tools')"); await openLooks();
+  await p.waitForSelector(".looks .large img"); await p.screenshot({ path: `${shots}/clean-up.png` });
+  await p.click(".looks .choice label:has-text('Colour')"); await p.waitForSelector(".looks .large img[alt*='colour']"); await p.screenshot({ path: `${shots}/clean-up-colour.png` });
+  was = await modified(did); await p.click(".modal button:has-text('Only page 1')"); await p.waitForSelector(".toast:has-text('Cleaning up')"); await cleaned(did, was);
+  check("one page is cleaned up in colour", (await lookState(did)) === "1:color" && (await white(did)) > 0.8, `${await lookState(did)} ${await white(did)}`);
+  await openLooks(); await p.click(".looks .choice label:has-text('Black and white')"); was = await modified(did); await p.click(".modal button:has-text('Apply to all 2 pages')"); await cleaned(did, was);
+  const clean = await (await ctx.request.get(`${base}/api/documents/${did}/`)).json();
+  check("all pages become black and white and are read again", (await lookState(did)) === "1:bw,2:bw" && (await white(did)) > 0.8 && /Stadtwerke/.test(clean.content), await lookState(did));
+  await p.waitForTimeout(1500); await p.screenshot({ path: `${shots}/clean-up-done.png` });
+  was = await modified(did); await p.click("button:has-text('Undo clean-up')"); await cleaned(did, was);
+  check("cleaning up can be undone", (await lookState(did)) === "" && (await white(did)) < 0.05);
+  await p.setViewportSize({ width: 390, height: 844 }); await p.reload(); await p.click("summary:has-text('File tools')"); await openLooks();
+  check("the looks fit on a phone", await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth && document.querySelector(".modal").scrollWidth <= document.querySelector(".modal").clientWidth));
+  await p.screenshot({ path: `${shots}/clean-up-phone.png` }); await p.keyboard.press("Escape"); await p.setViewportSize({ width: 1280, height: 900 });
+  await p.goto(base + "/upload"); await p.setInputFiles("input[type=file]", { name: "nur-text.pdf", mimeType: "application/pdf", buffer: Buffer.concat([require("fs").readFileSync(`${fx}/quartalsbericht.pdf`), Buffer.from("\n")]) });
+  await p.click(".uploads a:has-text('open document')", { timeout: 120000 }); await p.waitForSelector("summary:has-text('File tools')"); const asked = p.waitForResponse((r) => /\/looks\//.test(r.url())); await p.reload(); await asked;
+  await p.click("summary:has-text('File tools')"); await p.waitForSelector("button:has-text('Cut page…')");
+  check("a document of text is not offered to be cleaned up", (await p.locator("button:has-text('Clean up scan…')").count()) === 0);
+  await p.goto(`${base}/documents`); await p.waitForSelector("table.docs tbody tr a"); await p.check(".listhead input[type=checkbox]"); await p.waitForSelector(".bulk"); was = await modified(did);
+  await p.screenshot({ path: `${shots}/clean-up-bulk.png` });
+  await p.selectOption(".bulk select[aria-label='Clean up scans']", { label: "Grey" }); await p.waitForSelector(".toast:has-text('being changed')"); await reread(did, was);
+  check("several documents are cleaned up at once", (await lookState(did)) === "1:gray,2:gray");
+
   // ---- theme
   await p.click("button.themebtn"); await p.click("button.themebtn");
   check("dark theme applied and persisted", (await p.evaluate(() => document.documentElement.dataset.theme)) === "dark");

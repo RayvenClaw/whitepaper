@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { imageUrl, listed, movePoint, usable, WHOLE } from "./quad";
+import { imageUrl, listed, lookName, movePoint, usable, WHOLE } from "./quad";
 
 it("moves one corner, at most a little beyond the page", () => {
   expect(movePoint(WHOLE, 2, 0.8, 0.9)).toEqual([
@@ -21,6 +21,8 @@ it("knows corners that make no page", () => {
 it("addresses the picture of a page", () => {
   expect(imageUrl(7, 2)).toBe("/api/documents/7/crops/2/image/?side=1400");
   expect(imageUrl(7, 2, WHOLE, 300)).toBe("/api/documents/7/crops/2/image/?side=300&corners=0,0,1,0,1,1,0,1");
+  expect(imageUrl(7, 2, undefined, 300, "bw")).toBe("/api/documents/7/crops/2/image/?side=300&look=bw");
+  expect(lookName("bw")).toBe("black and white");
 });
 
 it("lists pages in words", () => {

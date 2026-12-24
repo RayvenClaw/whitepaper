@@ -258,6 +258,7 @@ pub async fn run(
                 }
                 delete_pages_doc(&f.orig, &pages)?;
                 crate::crops::pages_deleted(&st.pool, *id, &pages).await?;
+                crate::looks::pages_deleted(&st.pool, *id, &pages).await?;
                 if let Some(a) = &f.archive {
                     let _ = std::fs::remove_file(a);
                     crate::sql::query("UPDATE documents SET archive_filename = NULL, archive_checksum = NULL WHERE id = ?").bind(id).execute(&st.pool).await?;
@@ -417,8 +418,9 @@ pub async fn run(
                     .map_err(|e| anyhow::anyhow!("{e}"))??;
                 if update {
                     crate::files::replace(f.orig.clone(), bytes).await?;
-                    // made from the archive version, which is cut already
+                    // made from the archive version, which is cut and cleaned up already
                     crate::crops::forget(&st.pool, id).await?;
+                    crate::looks::forget(&st.pool, id).await?;
                     if let Some(a) = &f.archive {
                         let _ = std::fs::remove_file(a);
                         crate::sql::query("UPDATE documents SET archive_filename = NULL, archive_checksum = NULL WHERE id = ?").bind(id).execute(&st.pool).await?;

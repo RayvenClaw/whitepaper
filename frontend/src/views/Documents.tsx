@@ -2,11 +2,13 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, api, type Doc, download, type Entity, type Page, qs } from "../api";
 import { CfInput, showCf } from "../cf";
+import { cleanAll } from "../clean";
 import { tagColors } from "../colors";
 import { ActiveFilters, addId, MoreFilters } from "../filters";
 import { Icon } from "../icons";
 import { recount } from "../menu";
 import { COLUMNS, type Column, columnsOf, prefs, setPrefs, sorted } from "../prefs";
+import { LOOKS, type Look } from "../quad";
 import { navigate, params } from "../router";
 import { type Filters, toApi, toRules, viewHref } from "../rules";
 import {
@@ -381,6 +383,22 @@ export default function Documents({ path }: { path: string }) {
               )}
               {customFields.value.length > 0 && <button onClick={() => setDialog("field")}>Custom field…</button>}
               {sel.size > 1 && can("add_document") && <button onClick={() => setDialog("merge")}>Merge…</button>}
+              <select
+                aria-label="Clean up scans"
+                title="White paper and dark writing, without shadows. The original files are kept."
+                onChange={(e) => {
+                  const look = e.currentTarget.value as Look;
+                  e.currentTarget.value = "";
+                  if (look) void attempt(() => cleanAll([...sel], look, load));
+                }}
+              >
+                <option value="">Clean up scans…</option>
+                {LOOKS.map(([k, name]) => (
+                  <option key={k} value={k}>
+                    {name}
+                  </option>
+                ))}
+              </select>
               <button onClick={() => setDialog("permissions")}>Permissions…</button>
               <button
                 onClick={() =>

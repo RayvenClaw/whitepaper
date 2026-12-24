@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { TagChips, TagField } from "../about";
 import { api, blobUrl, type Doc, download, type Entity, fileChanged, fileUrl, type Page } from "../api";
 import { CfInput } from "../cf";
+import { CleanTool } from "../clean";
 import { CropProposals, CropTool, recutting } from "../crops";
 import { recount } from "../menu";
 import { parsePages } from "../pages";
@@ -801,7 +802,10 @@ function FileTools({
         </>
       )}
       {(pdf || doc.mime_type.startsWith("image/")) && (
-        <CropTool id={doc.id} pages={pages ?? 1} off={off} onChanged={onChanged} />
+        <>
+          <CleanTool id={doc.id} off={off} onChanged={onChanged} />
+          <CropTool id={doc.id} pages={pages ?? 1} off={off} onChanged={onChanged} />
+        </>
       )}
     </details>
   );

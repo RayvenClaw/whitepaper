@@ -17,6 +17,10 @@ docker compose logs whitepaper | grep password   # the password made up on the f
 * **Cut to fit**: uploaded pictures and scanned PDF pages that show more than the paper (a photo of a letter on a table, black scanner
   margins) or lie crooked are noticed, and a cut that straightens them is proposed after the upload and on the document's page. One
   click accepts it; corners can be moved by hand, for any scanned page. The original file is never changed, so a cut can be undone.
+* **Clean up scans**: a photo or a bad scan can be made to look like a printed page: white paper, no shadows, folds or yellow light, dark and
+  sharp writing, in colour, grey or black and white. Only when you ask for it, on the document's page (*File tools → Clean up scan…*, with a
+  preview of each) or for many documents at once (*Clean up scans…* in the list). The text is read again from the cleaned page. The original
+  file is never changed, so it can be undone.
 * **Accounts**: HttpOnly cookie sessions with CSRF protection, TOTP two-factor authentication with recovery codes, session management, login throttling, light/dark/system theme.
 * **Backup**: consistent database snapshot + media, to local `tar.zst` archives (optionally passphrase-encrypted, verified after writing, retention) and/or to a **Proxmox Backup Server** (certificate fingerprint pinned manually, optional Proxmox client-side encryption with key management). Scheduler, run history and admin page included; restore is an offline `whitepaper restore`.
 * **Web UI**: filters (dates, several tags, "without", custom field conditions) that save as views, a review mode for the inbox with suggestions, bulk editing, PDF tools (turn, delete pages, split, merge, read again), scanning with the phone camera (several photos, turned and cropped, become one PDF), custom fields, share links with an end date, per-document permissions, users and groups, system status; works on phones.

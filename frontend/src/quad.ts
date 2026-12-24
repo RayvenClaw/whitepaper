@@ -1,4 +1,4 @@
-// The part of a page to keep, as the server's crops API describes it.
+// The part of a page to keep and how it is to look, as the server's crops and looks APIs describe it.
 
 /** Fractions of the page's picture. */
 export type Point = [number, number];
@@ -31,8 +31,17 @@ export const usable = (q: Quad) =>
     return (b[0] - p[0]) * (a[1] - p[1]) - (b[1] - p[1]) * (a[0] - p[0]) > 0.0005;
   });
 
-export const imageUrl = (id: number, page: number, cut?: Quad, side = 1400) =>
-  `/api/documents/${id}/crops/${page}/image/?side=${side}${cut ? `&corners=${cut.flat().join(",")}` : ""}`;
+export type Look = "original" | "color" | "gray" | "bw";
+export const LOOKS: readonly (readonly [Look, string])[] = [
+  ["original", "As it was sent"],
+  ["color", "Colour, white paper"],
+  ["gray", "Grey"],
+  ["bw", "Black and white"],
+];
+export const lookName = (l: Look) => (LOOKS.find(([k]) => k === l)?.[1] ?? l).toLowerCase();
+
+export const imageUrl = (id: number, page: number, cut?: Quad, side = 1400, look: Look = "original") =>
+  `/api/documents/${id}/crops/${page}/image/?side=${side}${cut ? `&corners=${cut.flat().join(",")}` : ""}${look === "original" ? "" : `&look=${look}`}`;
 
 /** "1", "1 and 2", "1, 2 and 5" */
 export const listed = (n: number[]) => (n.length < 2 ? n.join("") : `${n.slice(0, -1).join(", ")} and ${n.at(-1)}`);

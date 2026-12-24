@@ -507,6 +507,10 @@ pub fn router(st: AppState) -> Router {
             "/api/documents/{id}/crops/{page}/image/",
             get(crate::crops::image),
         )
+        .route(
+            "/api/documents/{id}/looks/",
+            get(crate::looks::get).post(crate::looks::post),
+        )
         .route("/api/documents/{id}/history/", get(documents::history))
         .route("/api/documents/{id}/root/", get(doc_root))
         .route(
@@ -2801,6 +2805,183 @@ mod tests {
         .await;
         let uri = format!("/api/documents/{id}/crops/");
         let (s, _, _) = call(&app, "POST", &uri, g["token"].as_str(), Some(undo), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+
+    /// The first page of the archive version: how its picture is stored, and the document's text.
+    async fn stored(st: &AppState, id: i64) -> (String, String) {
+        let r = crate::sql::query("SELECT archive_filename, content FROM documents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        let Some(a) = r.get::<Option<String>, _>("archive_filename") else {
+            return (String::new(), r.get("content"));
+        };
+        let d = lopdf::Document::load(st.cfg.archive_dir().join(a)).unwrap();
+        let page = d.get_pages()[&1];
+        let imgs = d.get_page_images(page).unwrap();
+        let how = format!(
+            "{} {}",
+            imgs[0].filters.clone().unwrap_or_default().join(","),
+            imgs[0].color_space.clone().unwrap_or_default()
+        );
+        (how, r.get("content"))
+    }
+
+    #[tokio::test]
+    async fn scans_are_cleaned_up_on_request_only() {
+        use crate::sheet::tests::{TILTED, page, photo};
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let send = async |uri: String, body: Value| {
+            call(&app, "POST", &uri, Some(&t), Some(body), None).await
+        };
+        let get = async |uri: String| call(&app, "GET", &uri, Some(&t), None, None).await;
+        let sent = jpeg(photo(TILTED, 80, true));
+        let id = ingest(&st, "photo.jpg", &sent).await;
+        let looks = format!("/api/documents/{id}/looks/");
+        let (_, _, j) = get(looks.clone()).await;
+        assert_eq!(j, json!({"page_count": 1, "pictures": [1], "pages": []}));
+        let before = stored(&st, id).await.0;
+        assert_eq!(before, "DCTDecode DeviceRGB", "nothing is changed unasked");
+
+        // looking at it changes nothing
+        for (q, ok) in [("bw", true), ("original", true), ("sepia", false)] {
+            let uri = format!("/api/documents/{id}/crops/1/image/?side=200&look={q}");
+            let (s, h, _) = get(uri).await;
+            assert_eq!(s == StatusCode::OK, ok, "{q}");
+            assert_eq!(h["content-type"] == "image/jpeg", ok);
+        }
+        for bad in [
+            json!({}),
+            json!({"look": "sepia"}),
+            json!({"look": "bw", "pages": []}),
+            json!({"look": "bw", "pages": [2]}),
+            json!({"look": "bw", "pages": ["1"]}),
+        ] {
+            let (s, _, _) = send(looks.clone(), bad.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+        }
+
+        // together with a cut, which stays when the look changes and the other way round
+        let (_, _, j) = get(format!("/api/documents/{id}/crops/")).await;
+        let cut = json!({"pages": [{"page": 1, "corners": j["pages"][0]["corners"]}]});
+        send(format!("/api/documents/{id}/crops/"), cut).await;
+        for (look, how) in [
+            ("color", "DCTDecode DeviceRGB"),
+            ("gray", "DCTDecode DeviceGray"),
+            ("bw", "CCITTFaxDecode DeviceGray"),
+        ] {
+            let (s, _, j) = send(looks.clone(), json!({"look": look})).await;
+            assert!(s == StatusCode::OK && j["task_id"].is_string(), "{j}");
+            work(&st).await;
+            assert_eq!(stored(&st, id).await.0, how);
+            let w = shapes(&st, id).await[0];
+            assert!((w - 0.74).abs() < 0.05, "still cut: {w}");
+        }
+        let (_, _, j) = send(looks.clone(), json!({"look": "bw"})).await;
+        assert_eq!(j["task_id"], Value::Null, "it looks like that already");
+        // the thumbnail shows it, and the original is as it was sent
+        let thumb = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
+        let thumb = image::open(thumb).unwrap().to_luma8();
+        let white = thumb.iter().filter(|v| **v > 250).count();
+        assert!(white * 2 > thumb.len(), "{white} of {}", thumb.len());
+        let f: String = crate::sql::scalar("SELECT filename FROM documents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(st.cfg.originals_dir().join(f)).unwrap(), sent);
+        // undone
+        send(looks.clone(), json!({"look": "original"})).await;
+        work(&st).await;
+        assert_eq!(stored(&st, id).await.0, "DCTDecode DeviceRGB");
+        assert_eq!(get(looks.clone()).await.2["pages"], json!([]));
+
+        // a PDF: text, a scan that brought its text, and a scan
+        let scan = |img| crate::pdfgen::PdfPage {
+            size_pt: Some((595.0, 842.0)),
+            img: image::DynamicImage::ImageRgb8(img),
+            jpeg: None,
+            words: vec![crate::ocr::Word {
+                text: "Schichtwort-das-lang-genug-ist".into(),
+                x: 300.0,
+                y: 300.0,
+                w: 400.0,
+                h: 20.0,
+                conf: 0.9,
+            }],
+            dpi: 72.0,
+        };
+        let pages = [scan(page(0.0)), scan(page(0.0)), scan(page(0.0))];
+        let mut pdf =
+            lopdf::Document::load_mem(&crate::pdfgen::build(&pages, "t").unwrap()).unwrap();
+        let text = "BT /F1 12 Tf 50 700 Td (Diese Seite besteht aus echtem Text und bleibt.) Tj ET";
+        let c = pdf.add_object(lopdf::Stream::new(lopdf::dictionary! {}, text.into()));
+        let first = pdf.get_pages()[&1];
+        pdf.get_dictionary_mut(first).unwrap().set("Contents", c);
+        let mut b = vec![];
+        pdf.save_to(&mut b).unwrap();
+        let pid = ingest(&st, "mixed.pdf", &b).await;
+        let looks = format!("/api/documents/{pid}/looks/");
+        assert_eq!(get(looks.clone()).await.2["pictures"], json!([2, 3]));
+        assert!(shapes(&st, pid).await.is_empty(), "no archive version yet");
+        let (s, _, e) = send(looks.clone(), json!({"look": "gray", "pages": [1]})).await;
+        assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("not a picture"));
+        send(looks.clone(), json!({"look": "gray"})).await;
+        work(&st).await;
+        assert_eq!(
+            get(looks.clone()).await.2["pages"],
+            json!([{"page": 2, "look": "gray"}, {"page": 3, "look": "gray"}])
+        );
+        let a: String = crate::sql::scalar("SELECT archive_filename FROM documents WHERE id = ?")
+            .bind(pid)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        let a = st.cfg.archive_dir().join(a);
+        let d = lopdf::Document::load(&a).unwrap();
+        assert!(d.extract_text(&[1]).unwrap().contains("echtem Text"));
+        let color = |d: &lopdf::Document, n: u32| {
+            let i = d.get_page_images(d.get_pages()[&n]).unwrap();
+            i[0].color_space.clone().unwrap()
+        };
+        assert_eq!(
+            (color(&d, 2), color(&d, 3)),
+            ("DeviceGray".into(), "DeviceGray".into())
+        );
+        // a look goes with its page when one before it is deleted
+        send(looks.clone(), json!({"look": "original", "pages": [2]})).await;
+        let edit =
+            json!({"documents": [pid], "method": "delete_pages", "parameters": {"pages": [1]}});
+        send("/api/documents/bulk_edit/".into(), edit).await;
+        work(&st).await;
+        assert_eq!(
+            get(looks.clone()).await.2["pages"],
+            json!([{"page": 2, "look": "gray"}])
+        );
+
+        // several at once: what has no scans is left out, and what looks like that already
+        document(&st, 90, None, "text/plain", "x").await;
+        let bulk = |docs: Value, look: &str| json!({"documents": docs, "method": "clean_up", "parameters": {"look": look}});
+        let uri = || "/api/documents/bulk_edit/".to_string();
+        let (s, _, j) = send(uri(), bulk(json!([id, pid, 90]), "color")).await;
+        assert!(s == StatusCode::OK, "{j}");
+        assert_eq!(j["affected_documents"], json!([id, pid]));
+        let (_, _, j) = send(uri(), bulk(json!([id, pid]), "color")).await;
+        assert_eq!(j["affected_documents"], json!([]));
+        let (s, _, _) = send(uri(), bulk(json!([90]), "color")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        // somebody who may only look
+        crate::auth::create_user(&st.pool, "guest", "pw", false)
+            .await
+            .unwrap();
+        let who = json!({"username": "guest", "password": "pw"});
+        let (_, _, g) = call(&app, "POST", "/api/token/", None, Some(who), None).await;
+        let b = Some(json!({"look": "bw"}));
+        let (s, _, _) = call(&app, "POST", &looks, g["token"].as_str(), b, None).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
     }
 

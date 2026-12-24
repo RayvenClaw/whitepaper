@@ -124,6 +124,10 @@ pub async fn export(st: &AppState, dir: &Path) -> Result<()> {
         if crops != json!([]) {
             rec["__whitepaper_crops__"] = crops;
         }
+        let looks = crate::looks::export(&st.pool, id).await?;
+        if looks != json!([]) {
+            rec["__whitepaper_looks__"] = looks;
+        }
         let tp = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
         if tp.exists() {
             let tn = format!("files/{id:07}_thumbnail.webp");

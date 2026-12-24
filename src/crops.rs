@@ -5,8 +5,10 @@
 use crate::{
     api::{documents, util::*},
     auth::AuthUser,
+    clean,
     error::{ApiError, ApiResult},
     ingest::{self, Src},
+    looks::Looks,
     sheet::{self, Corners, WHOLE},
     sql::Pool,
     state::AppState,
@@ -27,6 +29,29 @@ use std::collections::HashMap;
 
 /// Pages somebody has decided on, or was asked about: `Some` is cut that way, `None` stays as it is.
 pub type Known = HashMap<u32, Option<Corners>>;
+
+/// What somebody chose for the pages of a document.
+#[derive(Default)]
+pub struct Chosen {
+    pub cuts: Known,
+    pub looks: Looks,
+}
+
+impl Chosen {
+    pub async fn of(pool: &Pool, id: i64) -> Result<Chosen> {
+        Ok(Chosen {
+            cuts: known(pool, id).await?,
+            looks: crate::looks::known(pool, id).await?,
+        })
+    }
+    pub fn cut(&self, page: u32) -> Option<&Corners> {
+        self.cuts.get(&page)?.as_ref()
+    }
+    /// Whether the page is to be another one than in the original.
+    pub fn changes(&self, page: u32) -> bool {
+        self.cut(page).is_some() || self.looks.contains_key(&page)
+    }
+}
 
 pub async fn known(pool: &Pool, id: i64) -> Result<Known> {
     Ok(rows(pool, id)
@@ -412,6 +437,9 @@ fn text_len(o: &Object) -> usize {
     }
 }
 
+/// So many bytes of text make a page one of text.
+const TEXT: usize = 20;
+
 /// Is the page one big picture, so that looking for the paper in it makes sense? Reads no pixels.
 pub fn is_scan(doc: &Document, page: ObjectId) -> bool {
     // a page that places nothing needs no closer look
@@ -426,7 +454,7 @@ pub fn is_scan(doc: &Document, page: ObjectId) -> bool {
 /// would lose their text.
 pub fn page_picture(doc: &Document, bytes: &[u8], idx: usize, page: ObjectId) -> Result<Src> {
     let d = Drawn::of(doc, page)?;
-    if d.text >= 20 {
+    if d.text >= TEXT {
         bail!("the page is text, not a picture");
     }
     let shown = shown_size(doc, page).ok_or_else(|| anyhow!("page has no size"))?;
@@ -464,7 +492,7 @@ pub fn cut(s: &Src, c: &Corners) -> Result<Src> {
     Ok(Src { img, jpeg, size_pt })
 }
 
-fn jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
+pub fn jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
     let mut out = vec![];
     img.write_with_encoder(JpegEncoder::new_with_quality(&mut out, quality))?;
     Ok(out)
@@ -505,13 +533,13 @@ pub fn replace_page(doc: &mut Document, page: ObjectId, with: &[u8]) -> Result<(
 
 // ---- API -------------------------------------------------------------------------------------------------
 
-struct File {
+pub struct File {
     mime: String,
     path: std::path::PathBuf,
-    pages: i64,
+    pub pages: i64,
 }
 
-async fn file(st: &AppState, u: &AuthUser, id: i64) -> ApiResult<File> {
+pub async fn file(st: &AppState, u: &AuthUser, id: i64) -> ApiResult<File> {
     u.require("view_document")?;
     let r = documents::load_row(st, u, id, false).await?;
     Ok(File {
@@ -519,6 +547,23 @@ async fn file(st: &AppState, u: &AuthUser, id: i64) -> ApiResult<File> {
         path: st.cfg.originals_dir().join(r.get::<String, _>("filename")),
         pages: r.get::<Option<i64>, _>("page_count").unwrap_or(0),
     })
+}
+
+/// The pages of the original that are pictures, not text. Reads no pixels.
+pub fn pictures(f: &File) -> Result<Vec<u32>> {
+    if f.mime.starts_with("image/") {
+        return Ok((1..=f.pages.max(1) as u32).collect());
+    }
+    if f.mime != "application/pdf" {
+        return Ok(vec![]);
+    }
+    let doc = Document::load(&f.path).context("reading PDF")?;
+    Ok(doc
+        .get_pages()
+        .into_iter()
+        .filter(|(_, id)| Drawn::of(&doc, *id).is_ok_and(|d| d.images > 0 && d.text < TEXT))
+        .map(|(n, _)| n)
+        .collect())
 }
 
 /// One page of the original as a picture.
@@ -551,7 +596,8 @@ pub async fn get(
     ))
 }
 
-/// A page before cutting, or with `corners` (eight numbers) what cutting it that way gives.
+/// A page before cutting, or with `corners` (eight numbers) what cutting it that way gives, and with `look` what
+/// cleaning it up gives.
 pub async fn image(
     State(st): State<AppState>,
     u: AuthUser,
@@ -569,6 +615,10 @@ pub async fn image(
         }
         None => None,
     };
+    let look = match p.get1("look") {
+        Some(l) => crate::looks::wanted(&json!(l))?,
+        None => None,
+    };
     let side = p
         .get1("side")
         .and_then(|s| s.parse().ok())
@@ -576,19 +626,21 @@ pub async fn image(
         .clamp(100, 2000);
     let data = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         // small first: a preview need not straighten all pixels of the page
-        let small = DynamicImage::ImageRgb8(sheet::shrink(
-            &picture(&f, page)?.img,
-            if corners.is_some() {
-                side * 3 / 2
-            } else {
-                side
-            },
-        ));
-        let out = match &corners {
-            Some(c) => DynamicImage::ImageRgb8(sheet::shrink(&sheet::cut(&small, c), side)),
-            None => small,
+        let enough = match (look, corners) {
+            // but dirt and thin lines must not be lost before it is cleaned up
+            (Some(_), _) => side.max(2400),
+            (None, Some(_)) => side * 3 / 2,
+            (None, None) => side,
         };
-        jpeg(&out, 82)
+        let shrink = |img: &DynamicImage, side| DynamicImage::ImageRgb8(sheet::shrink(img, side));
+        let mut out = shrink(&picture(&f, page)?.img, enough);
+        if let Some(c) = &corners {
+            out = sheet::cut(&out, c);
+        }
+        if let Some(l) = look {
+            out = clean::at_most(&out, l, enough);
+        }
+        jpeg(&shrink(&out, side), 82)
     })
     .await?
     .map_err(|e| ApiError::bad(format!("Page {page}: {e:#}")))?;
