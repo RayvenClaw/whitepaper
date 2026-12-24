@@ -14,8 +14,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY migrations ./migrations
 COPY src ./src
-# shared with the app, see src/main.rs
-COPY mobile/core/src/compose.rs mobile/core/src/names.rs ./mobile/core/src/
+# What is shared with the app, see src/main.rs. All of the folder: a list of files was once forgotten here.
+COPY mobile/core/src ./mobile/core/src
 COPY --from=web /web/dist ./frontend/dist
 # What this build is, shown by `--version`, the log and the X-Whitepaper-Version header (src/version.rs).
 ARG VERSION=
