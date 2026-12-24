@@ -43,8 +43,10 @@ pub enum Event {
     Folder(String),
     /// Chosen notes to file as memos.
     Notes(Vec<Incoming>),
-    /// A place for an exported ZIP was chosen.
+    /// A place for a file to be saved was chosen.
     SaveTo(String),
+    /// An archive of paperless-ngx was chosen: how to open it, and its name.
+    ImportFrom(String, String),
     /// The app is no longer in front.
     Paused,
     /// The user showed finger, face or PIN, or did not.
@@ -83,6 +85,10 @@ pub trait Phone: Send + Sync {
     fn refresh_every(&self, _hours: u32) {}
     fn pick_notes(&self) -> Result<()>;
     fn pick_save(&self, name: &str) -> Result<()>;
+    /// One large file, read where it is; the answer is `ImportFrom`.
+    fn pick_import(&self) -> Result<()>;
+    /// Give a text to another app, or copy it.
+    fn send_text(&self, text: &str) -> Result<()>;
     /// Whether the phone has a PIN or the like that `unlock` can ask for.
     fn can_unlock(&self) -> bool {
         true

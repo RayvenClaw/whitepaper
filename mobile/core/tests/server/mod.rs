@@ -46,6 +46,10 @@ pub struct State {
     pub upgrade: u16,
     /// The thumbnail of every document, as PNG.
     pub thumb: Option<Vec<u8>>,
+    /// Answers for "GET /api/status/" and the like, before anything else is looked for.
+    pub answers: HashMap<String, Value>,
+    /// What was sent, as "POST /api/tags/" with its query, and the body.
+    pub sent: Vec<(String, Value)>,
 }
 
 #[derive(Clone)]
@@ -93,6 +97,14 @@ impl Server {
         let mut s = self.state();
         s.docs.insert(id, doc(id, title, &file));
         s.files.insert(id, file);
+    }
+
+    /// The body of the last request to this address.
+    #[allow(dead_code)]
+    pub fn last(&self, what: &str) -> Option<Value> {
+        let st = self.state();
+        let l = st.sent.iter().rev().find(|(w, _)| w == what);
+        l.map(|(_, b)| b.clone())
     }
 
     pub fn hits(&self, what: &str) -> usize {
@@ -173,6 +185,24 @@ impl Server {
                 &json!({"detail": "Authentication credentials were not provided."}),
             );
         }
+        if method != "GET" {
+            let b = serde_json::from_slice(&body).unwrap_or(json!(body.len()));
+            st.sent.push((format!("{method} {target}"), b));
+        }
+        if path.ends_with("/image/")
+            && let Some(p) = st.thumb.clone()
+        {
+            let mut b = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                p.len()
+            )
+            .into_bytes();
+            b.extend(p);
+            return c.shutdown_after(&b);
+        }
+        if let Some(v) = st.answers.get(&format!("{method} {path}")).cloned() {
+            return answer(c, 200, &v);
+        }
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
         match (method.as_str(), parts.as_slice()) {
             ("GET", ["api", "tags"]) => {
@@ -240,6 +270,10 @@ impl Server {
                             .is_none_or(|s| d["versions"][0]["checksum"] == **s)
                     })
                     .filter(|d| d["id"].as_i64() != skip)
+                    // stands for every condition only the server can apply
+                    .filter(|d| {
+                        !q.contains_key("custom_fields__icontains") || d["id"].as_i64() <= Some(2)
+                    })
                     .cloned()
                     .collect();
                 if let Some(f) = q.get("fields") {
@@ -304,6 +338,13 @@ impl Server {
             }
             ("POST", ["api", "documents", "bulk_edit"]) => {
                 let b: Value = serde_json::from_slice(&body).unwrap();
+                if b["method"] != "modify_tags" {
+                    return answer(
+                        c,
+                        200,
+                        &json!({"result": "OK", "affected_documents": b["documents"]}),
+                    );
+                }
                 let id = b["documents"][0].as_i64().unwrap();
                 let list = |v: &Value| v.as_array().unwrap().clone();
                 let d = st.docs.get_mut(&id).unwrap();

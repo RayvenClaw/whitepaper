@@ -213,7 +213,7 @@ impl Store {
             .db
             .prepare(
                 "SELECT d.id, d.title, json_extract(f.value, '$.value') AS day
-                 FROM docs d, json_each(d.server, '$.custom_fields') f
+                 FROM docs d, json_each(coalesce(d.now, d.server), '$.custom_fields') f
                  WHERE d.hidden = 0 AND json_extract(f.value, '$.field') = ?1 AND day >= ?2 ORDER BY day, d.id",
             )?
             .query_map(params![field, from], |r| {

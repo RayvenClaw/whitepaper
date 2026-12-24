@@ -83,6 +83,8 @@ pub struct FakePhone {
     /// Whether the finger is the right one.
     pub finger: Mutex<bool>,
     pub told: Mutex<Vec<String>>,
+    /// Texts given to other apps.
+    pub sent: Mutex<Vec<String>>,
 }
 struct Dir(PathBuf);
 impl Folder for Dir {
@@ -181,6 +183,18 @@ impl Phone for FakePhone {
         ctl::event(Event::SaveTo(to.display().to_string()));
         Ok(())
     }
+    fn pick_import(&self) -> anyhow::Result<()> {
+        let to = self.dir.parent().unwrap().join("export.zip");
+        ctl::event(Event::ImportFrom(
+            to.display().to_string(),
+            "export.zip".into(),
+        ));
+        Ok(())
+    }
+    fn send_text(&self, text: &str) -> anyhow::Result<()> {
+        self.sent.lock().unwrap().push(text.into());
+        Ok(())
+    }
     fn unlock(&self) -> anyhow::Result<()> {
         ctl::event(Event::Unlocked(*self.finger.lock().unwrap()));
         Ok(())
@@ -246,6 +260,7 @@ impl Screen {
             left: Default::default(),
             finger: Mutex::new(true),
             told: Default::default(),
+            sent: Default::default(),
         });
         let engine = whitepaper_app::engine(dir, key);
         let ctl = Ctl::start(engine.clone(), phone.clone()).unwrap();
@@ -417,7 +432,10 @@ impl Screen {
     }
     pub fn tap(&self, label: &str) {
         self.until(label, |s| s.find(label).is_some());
-        let e = self.find(label).unwrap();
+        let Some(e) = self.find(label) else {
+            // drawn anew just now
+            return self.tap(label);
+        };
         let (p, s) = (e.absolute_position(), e.size());
         self.tap_at(p.x + s.width / 2.0, p.y + s.height / 2.0);
     }
@@ -475,9 +493,14 @@ impl Screen {
             // elements of the page behind and list rows not in use have no size or a place far away
             // rows of chips scroll sideways on purpose
             let sideways = ["Sort", "Date", "Filter", "Filters"];
-            let days = |l: &str| l.starts_with("Last ") || l.starts_with("This ");
+            let days = |l: &str| {
+                ["Last ", "This ", "Search for "]
+                    .iter()
+                    .any(|s| l.starts_with(s))
+            };
             if let Some(l) = e.accessible_label()
                 && !sideways.contains(&l.as_str())
+                && l != self.ctl.app.global::<whitepaper_app::Ui>().get_order_name()
                 && !days(&l)
                 && w > 0.0
                 && (x < -0.5 || x + w > width + 0.5)
@@ -491,6 +514,19 @@ impl Screen {
     }
     /// Scroll until the control is on the screen, then tap it.
     pub fn scroll_tap(&self, label: &str) {
+        // a message may lie on it; tapping that only puts it away
+        if self
+            .ctl
+            .app
+            .global::<whitepaper_app::Ui>()
+            .get_toast_action()
+            .is_empty()
+        {
+            self.ctl
+                .app
+                .global::<whitepaper_app::Ui>()
+                .set_toast("".into());
+        }
         for _ in 0..12 {
             if self
                 .find(label)
@@ -505,8 +541,10 @@ impl Screen {
         panic!("{label} is nowhere: {:#?}", self.labels());
     }
     pub fn write(&self, field: &str, text: &str) {
-        self.until(field, |s| s.find(field).is_some());
-        self.find(field).unwrap().set_accessible_value(text);
-        self.pump(20);
+        // a page that is drawn anew just now has other fields a moment later
+        self.until(field, |s| {
+            let e = s.find(field);
+            e.inspect(|e| e.set_accessible_value(text)).is_some()
+        });
     }
 }

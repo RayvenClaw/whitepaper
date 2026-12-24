@@ -470,6 +470,50 @@ fn saved_views_match_the_server() {
         ],
     ));
 
+    // conditions on custom fields, which the phone applies itself, and others that only the server can
+    let field = c
+        .post(
+            "/api/custom_fields/",
+            &json!({"name": format!("Sum {}", util::unique()), "data_type": "integer"}),
+        )
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let some = c
+        .get("/api/documents/", &[("page_size", "3".into())])
+        .unwrap();
+    let some: Vec<i64> = some["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_i64().unwrap())
+        .collect();
+    for (id, v) in some.iter().zip([json!(3), json!(12), json!(null)]) {
+        c.patch(
+            &format!("/api/documents/{id}/"),
+            &json!({"custom_fields": [{"field": field, "value": v}]}),
+        )
+        .unwrap();
+    }
+    for q in [
+        format!("[{field},\"gte\",10]"),
+        format!("[{field},\"lt\",10]"),
+        format!("[{field},\"exact\",3]"),
+        format!("[{field},\"exists\",true]"),
+        format!("[{field},\"exists\",false]"),
+        format!("[\"OR\",[[{field},\"exact\",3],[{field},\"gt\",11]]]"),
+        format!("[\"NOT\",[{field},\"exact\",3]]"),
+    ] {
+        cases.push((vec![(42, Some(q.clone()))], vec![("custom_field_query", q)]));
+    }
+    for (rule, param, v) in [
+        (36, "custom_fields__icontains", "12".to_string()),
+        (20, "query", "title:a* OR title:b*".to_string()),
+        (21, "more_like_id", some[0].to_string()),
+    ] {
+        cases.push((vec![(rule, Some(v.clone()))], vec![(param, v)]));
+    }
+
     let mut views = vec![];
     for (k, (rules, _)) in cases.iter().enumerate() {
         let r: Vec<_> = rules
@@ -487,9 +531,6 @@ fn saved_views_match_the_server() {
                 .unwrap()["id"].as_i64().unwrap(),
         );
     }
-    let unsupported = c
-        .post("/api/saved_views/", &json!({"name": "X", "show_on_dashboard": false, "show_in_sidebar": false, "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 42, "value": "[1,\"exists\",true]"}]}))
-        .unwrap()["id"].as_i64().unwrap();
     assert_eq!(e.sync(WIFI), Some(Outcome::Done));
     let mut wrong = vec![];
     let mut empty = 0;
@@ -538,6 +579,7 @@ fn saved_views_match_the_server() {
             .unwrap()
             .usable
     };
-    assert!(views.iter().all(|v| usable(*v)) && !usable(unsupported));
+    // there is none that only the web page could show
+    assert!(views.iter().all(|v| usable(*v)));
     std::fs::remove_dir_all(&dir).unwrap();
 }

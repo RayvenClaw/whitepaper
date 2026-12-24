@@ -86,6 +86,26 @@ impl DocModel {
         }
     }
 
+    /// The documents in the list, from the top.
+    pub fn ids(&self) -> Vec<i64> {
+        self.rows.borrow().iter().map(|r| r.id as i64).collect()
+    }
+
+    /// These are ticked, the others are not.
+    pub fn tick(&self, ids: &[i64]) {
+        let mut changed = vec![];
+        for (i, r) in self.rows.borrow_mut().iter_mut().enumerate() {
+            let on = ids.contains(&(r.id as i64));
+            if r.ticked != on {
+                r.ticked = on;
+                changed.push(i);
+            }
+        }
+        for i in changed {
+            self.notify.row_changed(i);
+        }
+    }
+
     /// The file of a document changed.
     pub fn forget_thumbs(&self) {
         *self.thumbs.borrow_mut() = Thumbs::default();

@@ -36,6 +36,19 @@ shipped as one small Docker image.
 
 Rule: every dependency is pinned to the latest stable release when added.
 
+## Rule: the app can do what the web UI can
+Everything that works in the web UI SHALL work in the mobile app and be possible to do from there. A change that adds
+something to the web UI brings it to the app in the same change; it is not done before.
+
+- **Checked by itself**: `cd frontend && npm test` (`src/parity.test.ts`) compares both sources: every request the web UI
+  makes, every page, setting, column, filter and bulk action. It fails until the app has it. CI runs it before an image is published.
+- **How**: most things need a `Board` in `mobile/app/src/ctl/` (see `panel.rs`), its name in `mobile/parity.json`, and a step in
+  `mobile/app/tests/manage.rs` that uses it.
+- **The only exceptions** are what is about a browser's window itself, such as the width of the page. They stand in
+  `mobile/parity.json` with their reason. "Later", "too much work" and "rarely used" are none.
+- **Paired phones**: the port for paired phones (`src/phone.rs`, `allowed`) stays as narrow as it is. What it does not serve, the app
+  asks for at the server's ordinary address (`Engine::ask_home`), at home or over the VPN. Never widen the port to satisfy this rule.
+
 ## Conventions
 - Spec-driven: behavior changes go through `openspec/changes/<id>/` (proposal → design → tasks → spec deltas), then are archived into `openspec/specs/`.
 - Requirements use RFC 2119 keywords (SHALL/SHOULD/MAY) and every requirement has ≥1 `#### Scenario:`.

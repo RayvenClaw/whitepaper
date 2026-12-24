@@ -172,6 +172,12 @@ impl Phone for Android {
     fn pick_save(&self, name: &str) -> Result<()> {
         call("save-to", [name, "", ""]).map(|_| ())
     }
+    fn pick_import(&self) -> Result<()> {
+        call("import-from", [""; 3]).map(|_| ())
+    }
+    fn send_text(&self, text: &str) -> Result<()> {
+        call("send-text", [text, "", ""]).map(|_| ())
+    }
     fn can_unlock(&self) -> bool {
         // in doubt it stays locked
         !call("can-unlock", [""; 3]).is_ok_and(|v| v.is_empty())
@@ -268,6 +274,11 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_event<'a>(
             "folder" => Event::Folder(data),
             "notes" => Event::Notes(incoming(&data)),
             "save-to" => Event::SaveTo(data),
+            "import-from" => {
+                let v: Value = serde_json::from_str(&data).unwrap_or_default();
+                let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+                Event::ImportFrom(s("uri"), s("name"))
+            }
             "paused" => Event::Paused,
             "unlocked" => Event::Unlocked(data == "1"),
             "network" => Event::Network,

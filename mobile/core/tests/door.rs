@@ -473,6 +473,40 @@ fn pairing_with_a_real_server() {
 
     everything(&e, &mut s);
 
+    // What the public port does not serve is still possible from the phone, at the server's own address: with the
+    // same key and token, and never by way of the public port.
+    for path in [
+        "/api/users/",
+        "/api/config/1/",
+        "/api/backup/",
+        "/api/profile/",
+    ] {
+        let out = e.ask(|c| c.get(path, &[]));
+        assert!(
+            matches!(out, Err(NetError::Refused(404, _))),
+            "{path}: {out:?}"
+        );
+        assert!(e.ask_home(|c| c.get(path, &[])).is_ok(), "{path}");
+    }
+    let tag = serde_json::json!({"name": format!("home {}", util::unique())});
+    let tag = e
+        .ask_home(|c| c.call("POST", "/api/tags/", Some(&tag)))
+        .unwrap()["id"]
+        .clone();
+    let gone = format!("/api/tags/{tag}/");
+    assert!(e.ask(|c| c.call("DELETE", &gone, None)).is_err());
+    e.ask_home(|c| c.call("DELETE", &gone, None)).unwrap();
+    // away from home: said so, and everything else goes on
+    s.set("server", "http://localhost:9").unwrap();
+    let r = e.ask_home(|c| c.get("/api/users/", &[]));
+    assert!(
+        r.unwrap_err()
+            .to_string()
+            .contains("at home or over the VPN")
+    );
+    assert_eq!(sync(), Outcome::Done);
+    s.set("server", &url).unwrap();
+
     // the token is worth nothing at the other port or with another key
     let c = Client::new(&url, Some(token.clone()), None, &dir).unwrap();
     assert!(matches!(

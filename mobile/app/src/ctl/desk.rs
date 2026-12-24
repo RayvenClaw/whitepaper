@@ -12,7 +12,13 @@ use whitepaper_mobile_core::{
 /// For the page "What's new".
 const NEWS: [(&str, &str); 1] = [(
     "This version",
-    "• The app has a scanner of its own: it marks the edges of the page while you point the camera at it and takes \
+    "• Everything the web page can do, the app can do now: labels with their rules, custom fields, saved views, share links, \
+       permissions, several documents at once, turning, splitting, merging, cutting and cleaning up pages.\n\
+     • Administration: users and groups, the server's backup and settings, its state, and moving in from paperless-ngx.\n\
+     • Your account: password, two-factor authentication, browsers and phones that are signed in.\n\
+     • Search with phrases, fields and AND, OR, NOT; more filters and orders; views saved from here.\n\
+     • Accent colour, date format, first page, and more facts in lists.\n\
+     • The app has a scanner of its own: it marks the edges of the page while you point the camera at it and takes \
        the photo by itself once it is sure. Several pages follow each other without pressing anything.\n\
      • Write memos and letters; they are filed as PDF. Letters fit window envelopes and have an address book.\n\
      • Get receipts from the QR code on the till.\n\
@@ -69,9 +75,11 @@ impl Pending {
 /// How files that wait for an answer are remembered: path, name and kind of each, title, labels.
 type Kept = (Vec<[String; 3]>, String, About);
 
-enum SaveJob {
+pub(super) enum SaveJob {
     Emergency(i64, String),
     Everything,
+    /// What the server answers to this, with a body if it is to be posted.
+    Server(String, Option<Value>),
 }
 
 #[derive(Default)]
@@ -236,11 +244,20 @@ impl Ctl {
         });
         let w = Rc::downgrade(self);
         ui.on_open(move |p| {
-            if let Some(c) = w.upgrade()
-                && p == "contacts"
-            {
-                c.desk.from.set(Some(c.ui().get_page()));
-                c.go(Page::Contacts);
+            let Some(c) = w.upgrade() else { return };
+            match p.as_str() {
+                "contacts" => {
+                    c.desk.from.set(Some(c.ui().get_page()));
+                    c.go(Page::Contacts);
+                }
+                "manage" => c.open_manage(),
+                "labels" => c.open_kind(c.ui().get_labels_tab().clamp(0, 2) as usize),
+                "administration" => c.open_administration(),
+                "account" => c.open_account(),
+                "taste" => c.open_taste(),
+                "facts" => c.open_facts(),
+                "home" => c.open_home(),
+                _ => {}
             }
         });
         let w = Rc::downgrade(self);
@@ -375,10 +392,21 @@ impl Ctl {
         match p {
             Page::Memo | Page::Letter => self.load_draft(p),
             Page::Contacts => self.fill_contacts(),
-            Page::Tasks => self.fetch(|c| {
-                let v = c.get("/api/tasks/", &[("page_size", "100".to_string())])?;
-                Ok(list_of(&v).iter().take(100).map(task_line).collect())
-            }),
+            Page::Tasks => {
+                let mut q = vec![
+                    ("page_size", "100".to_string()),
+                    ("acknowledged", "false".into()),
+                ];
+                match ui.get_task_show() {
+                    1 => q.push(("is_complete", "false".into())),
+                    2 => q.extend([("status", "failure".into()), ("status", "revoked".into())]),
+                    _ => {}
+                }
+                self.fetch(move |c| {
+                    let v = c.get("/api/tasks/", &q)?;
+                    Ok(list_of(&v).iter().take(100).map(task_line).collect())
+                })
+            }
             Page::Trash => self.fetch(|c| {
                 let v = c.get("/api/trash/", &[("page_size", "200".to_string())])?;
                 Ok(list_of(&v)
@@ -409,6 +437,7 @@ impl Ctl {
             Page::Headers => self.fill_headers(),
             Page::Notify => self.fill_notify(),
             Page::Filing => self.show_defaults(),
+            Page::Settings => self.learn_account(),
             Page::News => {
                 let l = NEWS.iter().map(|(t, m)| line(0, t, m));
                 ui.set_lines(model(l.collect()));
@@ -436,7 +465,11 @@ impl Ctl {
                 let ui = c.desk_ui();
                 ui.set_loading(false);
                 match r {
-                    Ok(l) => ui.set_lines(model(l)),
+                    Ok(l) => {
+                        let done = l.iter().any(|l| l.on || l.bad);
+                        ui.set_tasks_finished(done && c.can("change_paperlesstask"));
+                        ui.set_lines(model(l));
+                    }
                     Err(e) => ui.set_problem(e.to_string().into()),
                 }
             },
@@ -449,10 +482,16 @@ impl Ctl {
         let e = self.engine.clone();
         std::thread::spawn(wrap(
             move || {
-                e.ask(|c| {
+                let f = |c: &api::Client| {
                     c.post("/api/trash/", &json!({"documents": ids, "action": action}))
                         .map(|_| ())
-                })
+                };
+                // the port for paired phones deletes nothing for good
+                if action == "restore" {
+                    e.ask(f)
+                } else {
+                    e.ask_home(f)
+                }
             },
             move |c, r| {
                 c.desk_ui().set_loading(false);
@@ -478,6 +517,11 @@ impl Ctl {
         let id: i64 = v.parse().unwrap_or(0);
         match what {
             "reload" => self.opened(page),
+            "task-show" => {
+                ui.set_task_show(id as i32);
+                self.opened(page);
+            }
+            "dismiss-tasks" => self.dismiss_tasks(),
             "open-doc" => {
                 let known = (self.engine.store()).is_ok_and(|s| matches!(s.detail(id), Ok(Some(_))));
                 if known {
@@ -1392,7 +1436,27 @@ impl Ctl {
         }
     }
 
-    fn start_save(self: &Rc<Self>, job: SaveJob, name: &str) {
+    /// A paired phone learns what its account may do only where the server's own address can be reached.
+    fn learn_account(self: &Rc<Self>) {
+        let e = self.engine.clone();
+        if !self.desk_ui().get_paired() || self.phone.network().is_none() {
+            return;
+        }
+        std::thread::spawn(wrap(
+            move || -> Result<()> {
+                let v = e.ask_home(|c| c.get("/api/ui_settings/", &[]))?;
+                e.store()?.set("account", &v.to_string())
+            },
+            // without it everything is offered, and the server has the last word
+            |c, r| {
+                if r.is_ok() {
+                    c.refresh();
+                }
+            },
+        ));
+    }
+
+    pub(super) fn start_save(self: &Rc<Self>, job: SaveJob, name: &str) {
         if self.desk_ui().get_exporting() {
             return;
         }
@@ -1410,8 +1474,12 @@ impl Ctl {
             return self.toast("The app was closed in the meantime. Please try again.");
         };
         self.desk_ui().set_exporting(true);
-        self.toast("Saving the ZIP file…");
+        self.toast("Saving the file…");
         let (e, phone) = (self.engine.clone(), self.phone.clone());
+        let job = match job {
+            SaveJob::Server(path, body) => return self.save_answer(handle, path, body),
+            j => j,
+        };
         std::thread::spawn(wrap(
             move || {
                 let run = || {
@@ -1425,7 +1493,7 @@ impl Ctl {
                             },
                             Some(n.as_str()),
                         ),
-                        SaveJob::Everything => (Filter::default(), None),
+                        _ => (Filter::default(), None),
                     };
                     let ids: Vec<i64> = s
                         .list(&filter, 1_000_000, 0)?
@@ -1453,6 +1521,35 @@ impl Ctl {
                         x.missing.len()
                     )),
                     Err(e) => c.toast(&format!("The ZIP file was not saved: {}", util::say(&e))),
+                }
+            },
+        ));
+    }
+
+    /// Write what the server answers to the place that was chosen.
+    fn save_answer(self: &Rc<Self>, handle: String, path: String, body: Option<Value>) {
+        let (e, phone) = (self.engine.clone(), self.phone.clone());
+        std::thread::spawn(wrap(
+            move || {
+                let r = phone
+                    .open_chosen(&handle, true)
+                    .map_err(NetError::from)
+                    .and_then(|mut out| {
+                        let stop = AtomicBool::new(false);
+                        let n = e.ask_home(|c| c.save(&path, body.as_ref(), &mut out, &stop))?;
+                        let _ = out.sync_all();
+                        Ok(n)
+                    });
+                if r.is_err() {
+                    phone.delete_chosen(&handle);
+                }
+                r
+            },
+            |c, r| {
+                c.desk_ui().set_exporting(false);
+                match r {
+                    Ok(n) => c.toast(&format!("Saved, {}.", util::human_size(n))),
+                    Err(e) => c.toast(&format!("The file was not saved: {e}")),
                 }
             },
         ));

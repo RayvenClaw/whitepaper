@@ -47,7 +47,7 @@ final class Bridge {
     }
 
     static final int PHOTO = 1, FILES = 2, PICTURES = 3, BACKUP_TO = 4, RESTORE_FROM = 5, FOLDER = 6, NOTES = 7, SAVE_TO = 8,
-            UNLOCK = 9, ALLOW = 10;
+            UNLOCK = 9, ALLOW = 10, IMPORT_FROM = 11;
     /** Sending what waits; keeping the library fresh; scheduled backups. */
     static final int JOB_SEND = 1, JOB_REFRESH = 2, JOB_BACKUP = 3;
 
@@ -143,8 +143,13 @@ final class Bridge {
             case "save-to":
                 return ask(new Intent(Intent.ACTION_CREATE_DOCUMENT)
                         .addCategory(Intent.CATEGORY_OPENABLE)
-                        .setType("application/zip")
+                        .setType(a.endsWith(".zip") ? "application/zip" : a.endsWith(".pdf") ? "application/pdf" : "application/octet-stream")
                         .putExtra(Intent.EXTRA_TITLE, a), SAVE_TO, null);
+            case "import-from":
+                return ask(open("*/*"), IMPORT_FROM, null);
+            case "send-text":
+                return ask(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, a), null),
+                        0, "No app on this phone can take this text.");
             case "link":
                 return ask(new Intent(Intent.ACTION_VIEW, Uri.parse(a)).addCategory(Intent.CATEGORY_BROWSABLE), 0,
                         "No app on this phone can open this address.");

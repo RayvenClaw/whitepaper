@@ -249,12 +249,11 @@ pub async fn totp_delete(
     body: Option<Json<Value>>,
 ) -> ApiResult<Response> {
     let b = body.map(|j| j.0);
-    // browser sessions must re-confirm the password before 2FA is switched off
-    if u.via_session {
-        let pw = b
-            .as_ref()
-            .and_then(|b| b["password"].as_str())
-            .unwrap_or("");
+    // The browser and our own app re-confirm the password before 2FA is switched off. Other API clients do not send
+    // one, as with paperless-ngx, but one that is sent must be right.
+    let sent = b.as_ref().and_then(|b| b["password"].as_str());
+    if u.via_session || sent.is_some() {
+        let pw = sent.unwrap_or("");
         let wrong = ApiError::field("password", "Password is incorrect.");
         confirm_password(&st, u.id, pw, wrong).await?;
     }

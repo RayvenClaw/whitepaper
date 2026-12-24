@@ -4,6 +4,13 @@ export enum ThemeChoice { system, light, dark }
 // Material 3 surfaces and roles, derived from whitepaper's teal (frontend/src/style.css).
 export global Theme {
     in property <bool> dark;
+    // the colour chosen in the settings: those of the web page, in its order
+    in property <int> hue;
+    // each as: strong and light on a light ground, strong and dark on a dark one
+    property <[color]> strong-light: [#0b5f5b, #2c6e31, #1d5fb4, #4a4fc4, #7a3fb0, #ad2f5d, #9c401d, #755900, #4a463f];
+    property <[color]> strong-dark: [#84d5ce, #9ad79f, #a4c9fa, #bfc2ff, #dabaff, #ffb1c8, #ffb596, #e8c661, #cbc6bd];
+    property <[color]> soft-light: [#cbe8e4, #cdebce, #d5e3ff, #e1e0ff, #f0dbff, #ffd9e2, #ffdbcd, #ffdf94, #e7e2d9];
+    property <[color]> soft-dark: [#1f4e4b, #1d5126, #104784, #33389a, #5f2a8f, #7f2545, #78310f, #584400, #494640];
     out property <color> bg: dark ? #0f1414 : #f7faf9;
     out property <color> bar: dark ? #171d1c : #eaf0ee;
     out property <color> surface: dark ? #1a2120 : #eff4f2;
@@ -13,12 +20,12 @@ export global Theme {
     out property <color> border-control: dark ? #899390 : #6f7976;
     out property <color> text: dark ? #dee4e2 : #171d1c;
     out property <color> muted: dark ? #bec9c6 : #4a5452;
-    out property <color> accent: dark ? #84d5ce : #0b5f5b;
-    out property <color> accent-contrast: dark ? #003735 : #ffffff;
-    out property <color> accent-soft: dark ? #1f4e4b : #cbe8e4;
-    out property <color> accent-text: dark ? #a1f2ea : #00504c;
+    out property <color> accent: dark ? strong-dark[hue] : strong-light[hue];
+    out property <color> accent-contrast: dark ? strong-dark[hue].darker(300%) : #ffffff;
+    out property <color> accent-soft: dark ? soft-dark[hue] : soft-light[hue];
+    out property <color> accent-text: dark ? soft-light[hue] : strong-light[hue].darker(20%);
     // the header of a sheet
-    out property <color> header: dark ? #1f4e4b : #0b5f5b;
+    out property <color> header: dark ? soft-dark[hue] : strong-light[hue];
     out property <color> on-header: #ffffff;
     out property <color> ok: dark ? #6fcf8f : #1f6b3a;
     out property <color> warn: dark ? #e0b35a : #7a4f08;
@@ -77,6 +84,7 @@ export global Icons {
     out property <image> aid: @image-url("icons/aid.svg");
     out property <image> palette: @image-url("icons/palette.svg");
     out property <image> task: @image-url("icons/task.svg");
+    out property <image> backup: @image-url("icons/backup.svg");
 }
 
 // Keyboards put words together before they hand them over. When the focus moves to a field of another

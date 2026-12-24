@@ -54,7 +54,7 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
 * **Writing**: memos and letters, also without a connection; receipts from the QR code on the till (fetched from the shop, or read from an Austrian register code).
 * **Your phone**: app lock with finger, face or PIN, no screenshots, documents in the system's file picker, a widget, notifications about new documents and
   deadlines (the phone asks your server itself every few hours; no push service), several servers, own HTTP headers.
-* **Your server**: its tasks and its trash, in the app.
+* **Your server**: its tasks, its trash and all of its administration, in the app.
 * **Backup**: one file with everything on the phone, optionally encrypted, by hand or daily/weekly into a folder. Restore it in the
   app, without any server, or on a new server with `whitepaper import`.
 * **Safety**: if the server suddenly lacks most documents (e.g. it was set up anew), the phone keeps its copy and asks.
@@ -64,8 +64,14 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
   reverse proxy. There is nothing to set up ([below](#mutual-tls-between-app-and-server)).
 * **Without a VPN**: if you like, phones use a port of their own that lets in nobody else ([below](#phones-without-a-vpn)).
 
+* **Everything the web page can do**: labels with their matching rules, custom fields, saved views, share links, permissions; several documents at once;
+  turning, deleting, splitting, merging, cutting and cleaning up pages; users and groups, the server's backup, its settings and state, the import from
+  paperless-ngx; your password, two-factor code, browsers and phones. These need a connection; editing and labelling do not.
+
+That the app keeps up with the web page is a rule of this project, and `npm test` in `frontend` checks it ([`openspec/project.md`](openspec/project.md)).
+
 Known limits: the app has no screen reader (TalkBack) support, because its UI toolkit has none on Android yet; background work runs
-when Android allows it, which some manufacturers delay; custom field editing, PDF tools and administration are in the web UI, as are saved views with custom field conditions or search operators.
+when Android allows it, which some manufacturers delay. Settings that are about the browser's window itself, such as the width of the page, are in the web page only.
 
 **Releasing.** The `android` workflow builds the APK for every `v*` tag. It needs the signing key once:
 `sh mobile/new-signing-key.sh ~/whitepaper-key` makes it and prints the two repository secrets to set
@@ -178,7 +184,8 @@ is. whitepaper knows nothing of the proxy's certificate. Taking over one of the 
 4. In a terminal on the server: `docker compose exec whitepaper whitepaper phone approve <code>`. Type the number it answers into the app.
    **If the server does not accept the code, do not go on**: something between phone and server exchanged the keys.
 
-From then on the app uses the public name only, and the VPN is no longer needed.
+From then on the app uses the public name for everything you do every day, and the VPN is no longer needed for that. What the phone port does not
+serve (administration, sharing, changing files, your account) works from the phone, too, but only where it reaches the *internal* address: at home or over the VPN.
 
 **How it is protected**
 
@@ -208,6 +215,8 @@ scripts/e2e_compare.py REF OURS USER PASS FX  # same scenario against real paper
 node scripts/e2e_ui.cjs URL USER PASS FX      # browser end-to-end test of the web UI (Playwright)
 node scripts/e2e_import_ui.cjs URL USER PASS ZIP   # import page with a real paperless-ngx export (fresh whitepaper)
 scripts/e2e_backup.py URL PASS REPO FINGERPRINT PBSPASS   # backups against a real Proxmox Backup Server + local archives + restores
+(cd frontend && npm test)                     # the web UI, and that the app can do everything it can (src/parity.test.ts)
+WHITEPAPER_E2E_URL=http://… WHITEPAPER_E2E_PASSWORD=… cargo test -p whitepaper-mobile --test e2e   # in mobile/: the app's screens against a real, disposable server
 ```
 
 ## Development

@@ -67,11 +67,18 @@ CREATE TABLE scan_pages (
 ";
 
 /// Changes to the database since the first release, applied in order; `SCHEMA` is version 1.
-const UPGRADES: [&str; 1] = ["
+const UPGRADES: [&str; 2] = [
+    "
 ALTER TABLE uploads ADD COLUMN correspondent INTEGER;
 ALTER TABLE uploads ADD COLUMN document_type INTEGER;
 ALTER TABLE uploads ADD COLUMN created TEXT;
-"];
+",
+    // `server` with the waiting edits on top; empty while there are none
+    "ALTER TABLE docs ADD COLUMN now TEXT;",
+];
+
+/// A document as it is shown, as JSON, in a query over `docs d`.
+pub const NOW: &str = "coalesce(d.now, d.server)";
 
 pub const KINDS: [&str; 6] = [
     "tags",
@@ -106,6 +113,8 @@ pub struct Doc {
     pub thumb: Option<String>,
     /// Where the search words occur in the text.
     pub snippet: String,
+    /// More facts for the list, as chosen in the settings.
+    pub more: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -119,10 +128,14 @@ pub struct DocDetail {
     pub notes: Vec<Note>,
     pub custom_fields: Vec<(String, String)>,
     pub size: Option<u64>,
+    /// Everything the server says about it, with the waiting edits on top.
+    pub raw: Value,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Note {
+    /// 0: not on the server yet.
+    pub id: i64,
     pub text: String,
     pub created: String,
     pub user: String,
@@ -155,6 +168,44 @@ pub enum Order {
     Created,
     Added,
     Title,
+    Modified,
+    Correspondent,
+    Type,
+    Storage,
+    Asn,
+    Pages,
+    /// The best matches of a search first.
+    Relevance,
+}
+impl Order {
+    /// In the order they are offered.
+    pub const ALL: [Order; 10] = [
+        Order::Created,
+        Order::Added,
+        Order::Title,
+        Order::Modified,
+        Order::Correspondent,
+        Order::Type,
+        Order::Storage,
+        Order::Asn,
+        Order::Pages,
+        Order::Relevance,
+    ];
+    /// What the server calls it, and whether that is from the highest down.
+    pub fn field(self) -> (&'static str, bool) {
+        match self {
+            Order::Created => ("created", true),
+            Order::Added => ("added", true),
+            Order::Title => ("title", false),
+            Order::Modified => ("modified", true),
+            Order::Correspondent => ("correspondent__name", false),
+            Order::Type => ("document_type__name", false),
+            Order::Storage => ("storage_path__name", false),
+            Order::Asn => ("archive_serial_number", true),
+            Order::Pages => ("page_count", true),
+            Order::Relevance => ("score", true),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -163,9 +214,17 @@ pub struct Filter {
     pub text: String,
     /// Every one of these.
     pub tags: Vec<i64>,
+    /// None of these.
+    pub without: Vec<i64>,
+    pub untagged: bool,
+    /// 0: documents that have none.
     pub correspondent: Option<i64>,
     pub document_type: Option<i64>,
     pub storage_path: Option<i64>,
+    /// A condition on a custom field: its number, the operator as the server calls it, and the value.
+    pub field: Option<(i64, String, Value)>,
+    /// What the server found for something only it can look for: the words asked for, and the documents.
+    pub found: Option<(String, Vec<i64>)>,
     /// First and last day of the document's date, `2026-12-31`; empty: open.
     pub from: String,
     pub to: String,
@@ -180,6 +239,9 @@ pub struct Filter {
 impl Filter {
     pub fn active(&self) -> usize {
         self.tags.len()
+            + self.without.len()
+            + self.untagged as usize
+            + self.field.is_some() as usize
             + self.correspondent.is_some() as usize
             + self.document_type.is_some() as usize
             + self.storage_path.is_some() as usize
@@ -248,6 +310,31 @@ fn ints(v: &Value) -> Vec<i64> {
     v.as_array()
         .map(|a| a.iter().filter_map(Value::as_i64).collect())
         .unwrap_or_default()
+}
+
+impl Filter {
+    /// What the server found, if that was for the words that are asked for now.
+    pub fn found(&self) -> Option<&(String, Vec<i64>)> {
+        self.found.as_ref().filter(|(q, _)| *q == self.text)
+    }
+}
+
+/// The parts of an ORDER BY; commas inside of brackets are none between them.
+fn parts(order: &str) -> Vec<&str> {
+    let (mut out, mut from, mut deep) = (vec![], 0, 0);
+    for (i, c) in order.char_indices() {
+        match c {
+            '(' => deep += 1,
+            ')' => deep -= 1,
+            ',' if deep == 0 => {
+                out.push(order[from..i].trim());
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(order[from..].trim());
+    out
 }
 
 fn text(v: &Value) -> &str {
@@ -532,17 +619,30 @@ impl Store {
             w.push("EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id AND x.tag = ?)".into());
             binds.push(Box::new(*t));
         }
-        if let Some(c) = f.correspondent {
-            w.push("d.correspondent = ?".into());
-            binds.push(Box::new(c));
+        for t in &f.without {
+            w.push("NOT EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id AND x.tag = ?)".into());
+            binds.push(Box::new(*t));
         }
-        if let Some(c) = f.document_type {
-            w.push("d.document_type = ?".into());
-            binds.push(Box::new(c));
+        if f.untagged {
+            w.push("NOT EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id)".into());
         }
-        if let Some(c) = f.storage_path {
-            w.push("json_extract(d.server, '$.storage_path') = ?".into());
-            binds.push(Box::new(c));
+        let storage = format!("json_extract({NOW}, '$.storage_path')");
+        for (col, v) in [
+            ("d.correspondent", f.correspondent),
+            ("d.document_type", f.document_type),
+            (&storage, f.storage_path),
+        ] {
+            match v {
+                None => {}
+                Some(0) => w.push(format!("{col} IS NULL")),
+                Some(id) => {
+                    w.push(format!("{col} = ?"));
+                    binds.push(Box::new(id));
+                }
+            }
+        }
+        if let Some((id, op, v)) = &f.field {
+            w.push(views::field_sql(*id, op, v, binds).unwrap_or_else(|| "0".into()));
         }
         for (day, op) in [(&f.from, ">="), (&f.to, "<=")] {
             if !day.is_empty() {
@@ -557,15 +657,22 @@ impl Store {
             w.push("EXISTS (SELECT 1 FROM files x WHERE x.doc = d.id AND x.kind = 'view')".into());
         }
         if let Some(v) = f.view {
-            // removed, or changed to something only the server can do: nothing rather than everything
             let sql = self
                 .view(v)
                 .ok()
                 .flatten()
                 .and_then(|v| views::sql(&v, binds));
-            w.push(sql.unwrap_or_else(|| "0".into()));
+            // only the server can apply it: what it said last. Removed: nothing rather than everything
+            w.push(sql.unwrap_or_else(|| {
+                let ids = self.view_ids().remove(&v).unwrap_or_default();
+                binds.push(Box::new(json!(ids).to_string()));
+                "d.id IN (SELECT value FROM json_each(?))".into()
+            }));
         }
-        if let Some(q) = fts_query(&f.text) {
+        if let Some((_, ids)) = f.found() {
+            binds.push(Box::new(json!(ids).to_string()));
+            w.push("d.id IN (SELECT value FROM json_each(?))".into());
+        } else if let Some(q) = fts_query(&f.text) {
             w.push("d.id IN (SELECT rowid FROM docs_fts WHERE docs_fts MATCH ?)".into());
             binds.push(Box::new(q));
         } else if !f.text.trim().is_empty() {
@@ -587,20 +694,92 @@ impl Store {
         Ok(raw.and_then(|r| serde_json::from_str(&r).ok()))
     }
 
+    /// The documents of the views only the server can apply, as of the last sync.
+    fn view_ids(&self) -> HashMap<i64, Vec<i64>> {
+        self.json("view_ids")
+    }
+
+    /// The views whose conditions the phone cannot apply itself, as questions for the server.
+    pub fn views_for_the_server(&self) -> Result<Vec<(i64, views::Query)>> {
+        let mut out = vec![];
+        for (id, v) in self.raw_entities("saved_views")? {
+            if views::sql(&v, &mut vec![]).is_none() {
+                out.push((id, views::query(&v)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Tags, custom fields, … as the server describes them, by name.
+    pub fn raw_entities(&self, kind: &str) -> Result<Vec<(i64, Value)>> {
+        self.db
+            .prepare("SELECT id, raw FROM entities WHERE kind = ? ORDER BY name COLLATE names")?
+            .query_map([kind], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?
+            .map(|r| {
+                let (id, raw) = r?;
+                Ok((id, serde_json::from_str(&raw)?))
+            })
+            .collect()
+    }
+
+    /// The server made or changed this tag, view, …: known at once, not only after the next sync.
+    pub fn learn(&mut self, kind: &str, v: &Value) -> Result<()> {
+        let id = v["id"].as_i64().context("without id")?;
+        let mut all: Vec<Value> = self
+            .raw_entities(kind)?
+            .into_iter()
+            .filter(|(i, _)| *i != id)
+            .map(|(_, v)| v)
+            .collect();
+        all.push(v.clone());
+        let tx = self.tx()?;
+        put_entities(&tx, kind, &all)?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// It is gone. What documents have of it goes with the next sync.
+    pub fn unlearn(&mut self, kind: &str, id: i64) -> Result<()> {
+        let all: Vec<Value> = self
+            .raw_entities(kind)?
+            .into_iter()
+            .filter(|(i, _)| *i != id)
+            .map(|(_, v)| v)
+            .collect();
+        let tx = self.tx()?;
+        put_entities(&tx, kind, &all)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What the server says about the account: `user`, `permissions` and `settings`; `Null` if it did not.
+    pub fn account(&self) -> Value {
+        self.get("account")
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default()
+    }
+
     pub fn views(&self) -> Result<Vec<SavedView>> {
         let raw: Vec<(i64, String, String)> = self
             .db
             .prepare("SELECT id, name, raw FROM entities WHERE kind = 'saved_views' ORDER BY name COLLATE names")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
+        let asked = self.view_ids();
+        // whitepaper keeps this with the account, others with the view
+        let front = self.account()["settings"]["saved_views"]["dashboard_views_visible_ids"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_i64).collect::<Vec<_>>());
         raw.into_iter()
             .map(|(id, name, raw)| {
                 let v: Value = serde_json::from_str(&raw)?;
                 Ok(SavedView {
                     id,
                     name,
-                    usable: views::sql(&v, &mut vec![]).is_some(),
-                    front: v["show_on_dashboard"] == true,
+                    usable: views::sql(&v, &mut vec![]).is_some() || asked.contains_key(&id),
+                    front: match &front {
+                        Some(l) => l.contains(&id),
+                        None => v["show_on_dashboard"] == true,
+                    },
                 })
             })
             .collect()
@@ -620,17 +799,31 @@ impl Store {
         let mut binds = vec![];
         let w = self.where_sql(f, &mut binds);
         let view = f.view.and_then(|v| self.view(v).ok().flatten());
-        let order = match (f.order, &view) {
-            (Order::Created, Some(v)) => views::order(v),
-            (Order::Created, _) => "d.created DESC, d.id DESC",
-            (Order::Added, _) => "d.added DESC, d.id DESC",
-            (Order::Title, _) => "d.title COLLATE names, d.id DESC",
+        let by_name = |kind: &str, id: &str| {
+            format!(
+                "(SELECT name FROM entities WHERE kind = '{kind}' AND id = {id}) COLLATE names, d.id DESC"
+            )
+        };
+        let storage = format!("json_extract({NOW}, '$.storage_path')");
+        let order: &str = &match (f.order, &view) {
+            (Order::Created | Order::Relevance, Some(v)) => views::order(v).to_string(),
+            (Order::Created | Order::Relevance, _) => "d.created DESC, d.id DESC".into(),
+            (Order::Added, _) => "d.added DESC, d.id DESC".into(),
+            (Order::Title, _) => "d.title COLLATE names, d.id DESC".into(),
+            (Order::Modified, _) => "d.modified DESC, d.id DESC".into(),
+            (Order::Correspondent, _) => by_name("correspondents", "d.correspondent"),
+            (Order::Type, _) => by_name("document_types", "d.document_type"),
+            (Order::Storage, _) => by_name("storage_paths", &storage),
+            (Order::Asn, _) => "d.asn DESC, d.id DESC".into(),
+            (Order::Pages, _) => {
+                format!("json_extract({NOW}, '$.page_count') DESC, d.id DESC")
+            }
         };
         // turned round as a whole, whatever a view sorts by
         let turned;
         let order = if f.reverse {
-            turned = order
-                .split(", ")
+            turned = parts(order)
+                .iter()
                 .map(|o| match o.strip_suffix(" DESC") {
                     Some(o) => o.to_string(),
                     None => format!("{} DESC", o.trim_end_matches(" ASC")),
@@ -648,6 +841,14 @@ impl Store {
         let mut out = q
             .query_map(rusqlite::params_from_iter(binds.iter()), doc_row)?
             .collect::<Result<Vec<_>, _>>()?;
+        if f.order == Order::Relevance
+            && let Some(rank) = self.ranked(f)?
+        {
+            out.sort_by_key(|d| rank.get(&d.id).copied().unwrap_or(usize::MAX));
+            if f.reverse {
+                out.reverse();
+            }
+        }
         if searching {
             // nobody scrolls through thousands of hits, but a common word can have that many
             for d in out.iter_mut().take(200) {
@@ -660,6 +861,120 @@ impl Store {
         }
         for d in &mut out {
             d.tags = self.doc_tags(d.id)?;
+        }
+        self.add_facts(&mut out)?;
+        Ok(out)
+    }
+
+    /// What the lists show besides, if the user wants that.
+    fn add_facts(&self, docs: &mut [Doc]) -> Result<()> {
+        let [storage, asn, pages, added, modified] = [
+            "row-storage",
+            "row-asn",
+            "row-pages",
+            "row-added",
+            "row-modified",
+        ]
+        .map(|k| self.flag(k, false));
+        let fields: Vec<i64> = self.json("row-fields");
+        if !(storage || asn || pages || added || modified) && fields.is_empty() {
+            return Ok(());
+        }
+        let defs: HashMap<i64, Value> = self.raw_entities("custom_fields")?.into_iter().collect();
+        let mut q = self
+            .db
+            .prepare(&format!("SELECT {NOW} FROM docs d WHERE d.id = ?"))?;
+        for d in docs {
+            let raw: String = q.query_row([d.id], |r| r.get(0))?;
+            let v: Value = serde_json::from_str(&raw)?;
+            let mut l = vec![];
+            if storage {
+                l.push(name_of(
+                    &self.db,
+                    "storage_paths",
+                    v["storage_path"].as_i64(),
+                )?);
+            }
+            if let Some(n) = d.asn.filter(|_| asn) {
+                l.push(format!("No. {n}"));
+            }
+            if let Some(n) = v["page_count"].as_i64().filter(|_| pages) {
+                l.push(if n == 1 {
+                    "1 page".into()
+                } else {
+                    format!("{n} pages")
+                });
+            }
+            if added {
+                l.push(format!("Added {}", util::nice_date(&d.added)));
+            }
+            if modified {
+                l.push(format!("Changed {}", util::nice_date(text(&v["modified"]))));
+            }
+            for id in &fields {
+                let c = v["custom_fields"]
+                    .as_array()
+                    .and_then(|a| a.iter().find(|c| c["field"] == *id));
+                if let (Some(c), Some(f)) = (c, defs.get(id)) {
+                    l.push(format!(
+                        "{}: {}",
+                        text(&f["name"]),
+                        field_text(f, &c["value"])
+                    ));
+                }
+            }
+            l.retain(|x| !x.is_empty());
+            d.more = l.join(" · ");
+        }
+        Ok(())
+    }
+
+    /// How well each document matches the search, the best one 0; `None` without a search.
+    fn ranked(&self, f: &Filter) -> Result<Option<HashMap<i64, usize>>> {
+        let ids: Vec<i64> = match (f.found(), fts_query(&f.text)) {
+            (Some((_, ids)), _) => ids.clone(),
+            (None, Some(q)) => self
+                .db
+                .prepare("SELECT rowid FROM docs_fts WHERE docs_fts MATCH ? ORDER BY rank")?
+                .query_map([q], |r| r.get(0))?
+                .collect::<Result<_, _>>()?,
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(
+            ids.into_iter().enumerate().map(|(i, d)| (d, i)).collect(),
+        ))
+    }
+
+    /// How the word being typed may go on: words of the documents, the most frequent first.
+    pub fn complete(&self, start: &str) -> Result<Vec<String>> {
+        let start: String = crate::names::fold(start);
+        if start.chars().count() < 2 {
+            return Ok(vec![]);
+        }
+        self.db.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.words USING fts5vocab(main, docs_fts, row)",
+        )?;
+        let terms: Vec<String> = self
+            .db
+            .prepare("SELECT term FROM temp.words WHERE term >= ?1 AND term < ?1 || char(1114111) ORDER BY doc DESC, term LIMIT 6")?
+            .query_map([&start], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        // the index has the words without accents: as they are written stands in the text
+        let mut text = self.db.prepare("SELECT title || ' ' || content FROM docs WHERE id = (SELECT rowid FROM docs_fts WHERE docs_fts MATCH ? LIMIT 1)")?;
+        let mut out = vec![];
+        for t in terms {
+            let c: Option<String> = text
+                .query_row([format!("\"{t}\"")], |r| r.get(0))
+                .optional()?;
+            let word = c
+                .as_deref()
+                .into_iter()
+                .flat_map(|c| c.split(|c: char| !c.is_alphanumeric()))
+                .find(|w| crate::names::fold(w) == t)
+                .map_or(t.clone(), str::to_lowercase);
+            if !out.contains(&word) {
+                out.push(word);
+            }
         }
         Ok(out)
     }
@@ -676,7 +991,7 @@ impl Store {
         let row = self
             .db
             .query_row(
-                &format!("SELECT {DOC_COLS}, d.content, d.server FROM docs d WHERE d.id = ? AND d.hidden = 0"),
+                &format!("SELECT {DOC_COLS}, d.content, {NOW} FROM docs d WHERE d.id = ? AND d.hidden = 0"),
                 [id],
                 |r| {
                     Ok((
@@ -697,6 +1012,7 @@ impl Store {
             .into_iter()
             .flatten()
             .map(|n| Note {
+                id: n["id"].as_i64().unwrap_or(0),
                 text: text(&n["note"]).into(),
                 created: text(&n["created"]).into(),
                 user: text(&n["user"]["username"]).into(),
@@ -707,6 +1023,7 @@ impl Store {
             notes.insert(
                 0,
                 Note {
+                    id: 0,
                     text: text(&e.body["note"]).into(),
                     created: e.created.clone(),
                     user: String::new(),
@@ -749,6 +1066,7 @@ impl Store {
             custom_fields,
             size,
             doc,
+            raw: s,
         }))
     }
 
@@ -782,7 +1100,10 @@ impl Store {
                 "(SELECT count(*) FROM docs d WHERE d.document_type = e.id AND d.hidden = 0)"
             }
             "storage_paths" => {
-                "(SELECT count(*) FROM docs d WHERE json_extract(d.server, '$.storage_path') = e.id AND d.hidden = 0)"
+                "(SELECT count(*) FROM docs d WHERE json_extract(coalesce(d.now, d.server), '$.storage_path') = e.id AND d.hidden = 0)"
+            }
+            "custom_fields" => {
+                "(SELECT count(*) FROM docs d WHERE d.hidden = 0 AND EXISTS (SELECT 1 FROM json_each(coalesce(d.now, d.server), '$.custom_fields') f WHERE json_extract(f.value, '$.field') = e.id))"
             }
             _ => "0",
         };
@@ -1243,7 +1564,7 @@ fn doc_row(r: &rusqlite::Row) -> rusqlite::Result<Doc> {
     })
 }
 
-fn field_text(field: &Value, v: &Value) -> String {
+pub fn field_text(field: &Value, v: &Value) -> String {
     if field["data_type"] == "select" {
         let opts = field["extra_data"]["select_options"].as_array();
         if let Some(o) = opts.and_then(|o| {
@@ -1256,6 +1577,7 @@ fn field_text(field: &Value, v: &Value) -> String {
     }
     match v {
         Value::Null => "–".into(),
+        Value::String(s) if field["data_type"] == "date" => util::nice_date(s),
         Value::String(s) => s.clone(),
         Value::Bool(b) => if *b { "Yes" } else { "No" }.into(),
         Value::Array(a) => a
@@ -1351,6 +1673,7 @@ pub fn refresh(tx: &Connection, id: i64) -> Result<()> {
     let mut d: Value = serde_json::from_str(&server)?;
     let mut tags: BTreeSet<i64> = ints(&d["tags"]).into_iter().collect();
     let mut hidden = false;
+    let mut patched = false;
     let mut notes: Vec<String> = d["notes"]
         .as_array()
         .into_iter()
@@ -1362,6 +1685,7 @@ pub fn refresh(tx: &Connection, id: i64) -> Result<()> {
             "patch" => {
                 if let (Some(d), Some(p)) = (d.as_object_mut(), e.body.as_object()) {
                     d.extend(p.clone());
+                    patched = true;
                 }
             }
             "tags" => {
@@ -1378,7 +1702,7 @@ pub fn refresh(tx: &Connection, id: i64) -> Result<()> {
     let created: String = text(&d["created"]).chars().take(10).collect();
     let (corr, dtype) = (d["correspondent"].as_i64(), d["document_type"].as_i64());
     tx.prepare_cached(
-        "UPDATE docs SET title = ?, created = ?, added = ?, modified = ?, correspondent = ?, document_type = ?, asn = ?, checksum = ?, hidden = ? WHERE id = ?",
+        "UPDATE docs SET title = ?, created = ?, added = ?, modified = ?, correspondent = ?, document_type = ?, asn = ?, checksum = ?, hidden = ?, now = ? WHERE id = ?",
     )?
     .execute(params![
         text(&d["title"]),
@@ -1390,6 +1714,7 @@ pub fn refresh(tx: &Connection, id: i64) -> Result<()> {
         d["archive_serial_number"].as_i64(),
         d["versions"][0]["checksum"].as_str(),
         hidden,
+        patched.then(|| d.to_string()),
         id
     ])?;
     tx.prepare_cached("DELETE FROM doc_tags WHERE doc = ?")?

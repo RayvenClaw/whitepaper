@@ -1,10 +1,11 @@
 import { ListView, AboutSlint, Palette } from "std-widgets.slint";
 import { Typing, Theme, ThemeChoice, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, Banner, TopBar, Scroll, NavRow } from "widgets.slint";
 import { Desk, Line, MemoPage, LetterPage, FilePage, ContactsPage, ContactPage, TasksPage, TrashPage, LogPage, EmergencyPage, InstancesPage, HeadersPage, LookPage, FilingPage, WritingPage, LockPage, NotifyPage, NewsPage, LockScreen } from "more.slint";
-export { Typing, Theme, ThemeChoice, Palette, Desk, Line }
+import { Panel, PanelPage, CellView, Cell, Block, CellKind } from "panel.slint";
+export { Typing, Theme, ThemeChoice, Palette, Desk, Line, Panel, Cell, Block, CellKind, Icons }
 
 export enum Page { connect, home, documents, labels, inbox, document, edit, scan, corners, uploads, settings, backup, about,
-    memo, letter, file, contacts, contact, tasks, trash, log, emergency, instances, headers, look, filing, writing, security, notify, news, storage }
+    memo, letter, file, contacts, contact, tasks, trash, log, emergency, instances, headers, look, filing, writing, security, notify, news, storage, panel }
 // what slides in from below, over the page
 export enum Sheet { none, add, filter, sort, views }
 export struct Day { number: int, iso: string, inside: bool, today: bool, selected: bool }
@@ -14,12 +15,14 @@ export struct Tag { id: int, name: string, bg: color, fg: color }
 export struct DocRow {
     id: int, title: string, who: string, date: string, kind: string, snippet: string, tags: [Tag],
     thumb: image, has-thumb: bool, on-phone: bool, keep: bool, pending: bool,
+    // further facts chosen in the settings; and whether it is ticked
+    more: string, ticked: bool,
 }
 export struct UploadRow { id: int, name: string, detail: string, state: UploadState, progress: float }
 export struct PickItem { id: int, name: string, count: int, color: color, has-color: bool, selected: bool }
 export struct ScanPage { id: int, picture: image, ready: bool }
 export struct ViewPage { picture: image, ready: bool, ratio: float, top: float }
-export struct Pair { name: string, value: string }
+export struct Pair { name: string, value: string, id: int }
 export struct ViewChip { id: int, name: string, active: bool, usable: bool, count: int }
 export struct Corner { x: float, y: float }
 
@@ -113,6 +116,16 @@ export global Ui {
     callback toggle-view(int);
     callback query-changed(string);
     callback open-doc(int);
+    // ticking several documents
+    in property <bool> ticking;
+    in property <int> ticked;
+    callback tick-start;
+    callback tick-end;
+    callback tick-all;
+    callback tick-actions;
+    // how the word being typed may go on
+    in property <[string]> words;
+    callback complete(string);
     callback sync;
     callback banner-clicked;
     callback banner-second-clicked;
@@ -122,6 +135,12 @@ export global Ui {
     in property <string> filter-correspondent;
     in property <string> filter-type;
     in property <string> filter-storage;
+    in property <string> filter-without;
+    in property <string> filter-field;
+    in property <bool> filter-untagged;
+    callback set-filter-untagged(bool);
+    callback open-filter-field;
+    callback save-view;
     in-out property <string> filter-from;
     in-out property <string> filter-to;
     in property <string> filter-quick;
@@ -186,6 +205,21 @@ export global Ui {
     callback edit-doc;
     callback delete-doc;
     callback add-note(string);
+    callback remove-note(int);
+    // everything else that can be done with it
+    callback doc-more;
+    // "3 of 25" in the list it was opened from; empty if there is none
+    in property <string> doc-place;
+    in property <bool> doc-has-previous;
+    in property <bool> doc-has-next;
+    callback doc-step(int);
+    // values read from its text that it does not have yet
+    in property <[string]> doc-suggestions;
+    callback doc-suggestion(int);
+    // pages that do not seem to be cut to the paper
+    in property <string> doc-proposal;
+    callback open-proposal;
+    in property <bool> doc-processing;
 
     // edit
     in-out property <string> edit-title;
@@ -195,7 +229,10 @@ export global Ui {
     in property <string> edit-tags;
     in property <string> edit-error;
     callback clear-edit(string);
+    // the next one can be opened after saving
+    in property <bool> edit-has-next;
     callback save-edit;
+    callback save-edit-next;
 
     // scan
     in property <[ScanPage]> scan-pages;
@@ -215,6 +252,8 @@ export global Ui {
     // one page of the scan
     // which page of how many
     in property <int> corner-number;
+    // it is a page of a document on the server, not of a scan on this phone
+    in property <bool> corner-server;
     in property <int> corner-count;
     callback corner-turn;
     callback corner-move(int);
@@ -316,14 +355,16 @@ component Tabs inherits Rectangle {
 component DocItem inherits Rectangle {
     in property <DocRow> doc;
     in property <bool> with-check;
+    in property <bool> ticking;
     property <bool> with-tags: root.doc.pending || (Desk.show-tags && root.doc.tags.length > 0);
     property <bool> lines-more: Desk.show-who && root.doc.who != "";
     callback clicked;
     callback checked;
     // grows with the font size of the system
-    height: (Desk.compact ? 28px + 2.5rem + (root.lines-more ? 1.125rem : 0px) + (root.with-tags ? 28px : 0px) : max(124px, 72px + 3.25rem)) + (root.doc.snippet != "" ? 2.25rem : 0px);
+    height: (Desk.compact ? 28px + 2.5rem + (root.lines-more ? 1.125rem : 0px) + (root.with-tags ? 28px : 0px) : max(124px, 72px + 3.25rem)) + (root.doc.snippet != "" ? 2.25rem : 0px) + (root.doc.more != "" ? 1.25rem : 0px);
     accessible-role: list-item;
     accessible-label: root.doc.title;
+    accessible-item-selected: root.doc.ticked;
     accessible-action-default => { ta.clicked(); }
     Rectangle {
         x: Theme.pad;
@@ -331,7 +372,7 @@ component DocItem inherits Rectangle {
         width: parent.width - 2 * self.x;
         height: parent.height - 10px;
         border-radius: 16px;
-        background: ta.pressed ? Theme.pressed : Theme.surface;
+        background: ta.pressed ? Theme.pressed : root.doc.ticked ? Theme.accent-soft : Theme.surface;
         clip: true;
         ta := TouchArea { clicked => { root.clicked(); } }
         if !Desk.compact: Rectangle {
@@ -347,7 +388,7 @@ component DocItem inherits Rectangle {
         }
         VerticalLayout {
             x: Desk.compact ? 16px : 94px;
-            width: parent.width - self.x - (root.with-check ? 60px : 16px);
+            width: parent.width - self.x - (root.with-check || root.ticking ? 60px : 16px);
             padding-top: 12px;
             spacing: 3px;
             alignment: start;
@@ -359,6 +400,7 @@ component DocItem inherits Rectangle {
             }
             if root.lines-more: Text { text: root.doc.who; color: Theme.text; font-size: 0.875rem; overflow: elide; }
             Text { text: root.doc.date + (Desk.show-kind && root.doc.kind != "" ? "  ·  " + root.doc.kind : ""); color: Theme.muted; font-size: 0.8125rem; overflow: elide; }
+            if root.doc.more != "": Text { text: root.doc.more; color: Theme.muted; font-size: 0.8125rem; overflow: elide; accessible-role: text; accessible-label: self.text; }
             if root.doc.snippet != "": Text { max-height: 2.25rem; text: root.doc.snippet; color: Theme.muted; font-size: 0.8125rem; wrap: word-wrap; overflow: elide; }
             if root.with-tags: Rectangle {
                 height: 28px;
@@ -379,6 +421,16 @@ component DocItem inherits Rectangle {
                     background: @linear-gradient(90deg, Theme.surface.transparentize(100%) 0%, Theme.surface 100%);
                 }
             }
+        }
+        if root.ticking: Rectangle {
+            x: parent.width - self.width - 20px;
+            width: 26px;
+            height: 26px;
+            border-radius: 13px;
+            border-width: root.doc.ticked ? 0px : 2px;
+            border-color: Theme.border-control;
+            background: root.doc.ticked ? Theme.accent : transparent;
+            if root.doc.ticked: Icon { width: 18px; height: 18px; source: Icons.check; tint: Theme.accent-contrast; }
         }
         if root.with-check: Rectangle {
             x: parent.width - self.width - 12px;
@@ -434,6 +486,8 @@ component MainBar inherits Rectangle {
     in property <string> title: "whitepaper";
     in property <string> note;
     in property <bool> with-search: true;
+    // of a list whose entries can be ticked
+    in property <bool> with-ticks;
     height: 60px;
     vertical-stretch: 0;
     background: Theme.bg;
@@ -444,6 +498,7 @@ component MainBar inherits Rectangle {
         Text { text: root.note == "" ? "" : "  " + root.note; color: Theme.muted; font-size: min(1.125rem, 22px); vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
         if Ui.uploads-open > 0: IconButton { icon: Icons.upload; label: "Uploads"; badge: Ui.uploads-open; clicked => { Ui.go(Page.uploads); } }
         if root.with-search: IconButton { icon: Icons.search; label: "Search"; clicked => { Ui.search(); } }
+        if root.with-ticks: IconButton { icon: Icons.check; label: "Select documents"; tint: Ui.ticking ? Theme.accent : Theme.text; clicked => { if (Ui.ticking) { Ui.tick-end(); } else { Ui.tick-start(); } } }
         IconButton { icon: Icons.plus; label: "Add"; clicked => { Ui.sheet = Sheet.add; } }
         IconButton { icon: Icons.gear; label: "Settings"; clicked => { Ui.go(Page.settings); } }
     }
@@ -614,38 +669,41 @@ component HomePage inherits VerticalLayout {
                     Muted { text: "Photograph a letter or add a file. It is kept here and filed on your server."; }
                     Button { text: "Scan document"; icon: Icons.camera; primary: true; clicked => { Ui.go(Page.scan); } }
                 }
-                if Desk.home-deadlines && Desk.deadlines.length > 0: Card {
-                    spacing: 2px;
-                    Heading { text: "Deadlines"; }
-                    for l in Desk.deadlines: NavRow { icon: Icons.clock; tint: l.bad ? Theme.warn : Theme.accent; text: l.text; hint: l.hint; clicked => { Desk.act("open-doc", l.id); } }
-                }
-                if Desk.home-views && Ui.views.length > 0: Card {
-                    spacing: 2px;
-                    HorizontalLayout {
-                        Heading { text: "Saved views"; vertical-alignment: center; horizontal-stretch: 1; }
-                        if Ui.views.length > Ui.front-views.length: Rectangle {
-                            width: all.preferred-width + 24px;
-                            height: 40px;
-                            border-radius: 20px;
-                            background: av.pressed ? Theme.pressed : transparent;
-                            accessible-role: button;
-                            accessible-label: "All views";
-                            accessible-action-default => { av.clicked(); }
-                            all := Text { text: "Show all"; color: Theme.accent-text; font-size: 0.875rem; font-weight: 600; }
-                            av := TouchArea { clicked => { Ui.go(Page.documents); Ui.sheet = Sheet.views; } }
-                        }
+                // only those that are wanted and have something to show, in the order chosen
+                for part in Desk.home-parts: VerticalLayout {
+                    if part == 0: Card {
+                        spacing: 2px;
+                        Heading { text: "Deadlines"; }
+                        for l in Desk.deadlines: NavRow { icon: Icons.clock; tint: l.bad ? Theme.warn : Theme.accent; text: l.text; hint: l.hint; clicked => { Desk.act("open-doc", l.id); } }
                     }
-                    for v in Ui.front-views: CountRow { text: v.name; label: "Open view " + v.name; icon: Icons.filter; count: v.count; enabled: v.usable; clicked => { Ui.view-open(v.id); } }
-                }
-                if Desk.home-types && Ui.types.length > 0: Card {
-                    spacing: 2px;
-                    Heading { text: "Document types"; }
-                    for t in Ui.types: CountRow { text: t.name; icon: Icons.doc; count: t.count; clicked => { Ui.type-open(t.id); } }
-                }
-                if Desk.home-recent && Desk.recent.length > 0: Card {
-                    spacing: 2px;
-                    Heading { text: "Recently added"; }
-                    for l in Desk.recent: NavRow { icon: Icons.doc; text: l.text; hint: l.hint; clicked => { Desk.act("open-doc", l.id); } }
+                    if part == 1: Card {
+                        spacing: 2px;
+                        HorizontalLayout {
+                            Heading { text: "Saved views"; vertical-alignment: center; horizontal-stretch: 1; }
+                            if Ui.views.length > Ui.front-views.length: Rectangle {
+                                width: all.preferred-width + 24px;
+                                height: 40px;
+                                border-radius: 20px;
+                                background: av.pressed ? Theme.pressed : transparent;
+                                accessible-role: button;
+                                accessible-label: "All views";
+                                accessible-action-default => { av.clicked(); }
+                                all := Text { text: "Show all"; color: Theme.accent-text; font-size: 0.875rem; font-weight: 600; }
+                                av := TouchArea { clicked => { Ui.go(Page.documents); Ui.sheet = Sheet.views; } }
+                            }
+                        }
+                        for v in Ui.front-views: CountRow { text: v.name; label: "Open view " + v.name; icon: Icons.filter; count: v.count; enabled: v.usable; clicked => { Ui.view-open(v.id); } }
+                    }
+                    if part == 2: Card {
+                        spacing: 2px;
+                        Heading { text: "Document types"; }
+                        for t in Ui.types: CountRow { text: t.name; icon: Icons.doc; count: t.count; clicked => { Ui.type-open(t.id); } }
+                    }
+                    if part == 3: Card {
+                        spacing: 2px;
+                        Heading { text: "Recently added"; }
+                        for l in Desk.recent: NavRow { icon: Icons.doc; text: l.text; hint: l.hint; clicked => { Desk.act("open-doc", l.id); } }
+                    }
                 }
                 HorizontalLayout {
                     VerticalLayout { alignment: center; horizontal-stretch: 1; Muted { text: Ui.sync-line; } }
@@ -660,7 +718,8 @@ component LabelsPage inherits VerticalLayout {
     MainBar { title: "Labels"; }
     SyncLine { }
     Tabs { options: ["Tags", "Correspondents", "Types"]; current: Ui.labels-tab; selected(i) => { Ui.labels-show(i); } }
-    if Ui.labels.length == 0: VerticalLayout { vertical-stretch: 1; padding: 32px; alignment: start; Muted { text: "Nothing here yet."; horizontal-alignment: center; } }
+    if Ui.labels.length == 0: VerticalLayout { vertical-stretch: 1; padding: 32px; spacing: 12px; alignment: start; Muted { text: "Nothing here yet."; horizontal-alignment: center; } Button { text: "Add or change"; clicked => { Desk.open("labels"); } } }
+    if Ui.labels.length > 0: HorizontalLayout { padding-left: 16px; padding-right: 12px; NavRow { icon: Icons.edit; text: "Add or change"; clicked => { Desk.open("labels"); } } }
     if Ui.labels.length > 0: host := Rectangle {
         vertical-stretch: 1;
         clip: true;
@@ -759,7 +818,7 @@ component ConnectPage inherits VerticalLayout {
 
 
 component DocumentsPage inherits VerticalLayout {
-    MainBar { title: "Documents"; note: Ui.doc-count; with-search: false; }
+    MainBar { title: "Documents"; note: Ui.doc-count; with-search: false; with-ticks: Ui.doc-count > 0; }
     head := Rectangle {
         property <bool> wide: self.width > 640px;
         height: self.wide ? 56px : 108px;
@@ -807,6 +866,20 @@ component DocumentsPage inherits VerticalLayout {
             }
         }
     }
+    if Ui.words.length > 0: Flickable {
+        height: 44px;
+        vertical-stretch: 0;
+        content-width: max(self.width, words.preferred-width);
+        content-height: self.height;
+        words := HorizontalLayout {
+            padding: 4px;
+            padding-left: Theme.pad;
+            padding-right: Theme.pad;
+            spacing: 8px;
+            alignment: start;
+            for w in Ui.words: Chip { text: w; label: "Search for " + w; clicked => { Ui.complete(w); } }
+        }
+    }
     SyncLine { }
     if Ui.banner != "" && Ui.banner-danger: TopBanner { }
     // for screen readers and tests: what the number beside the title means
@@ -836,7 +909,22 @@ component DocumentsPage inherits VerticalLayout {
                 height: parent.height + 12px;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                for d in Ui.docs: DocItem { doc: d; width: host.width; clicked => { Ui.open-doc(d.id); } }
+                for d in Ui.docs: DocItem { doc: d; width: host.width; ticking: Ui.ticking; clicked => { Ui.open-doc(d.id); } }
+            }
+        }
+    }
+    if Ui.ticking: Rectangle {
+        vertical-stretch: 0;
+        background: Theme.bar;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+            Text { text: Ui.ticked == 1 ? "1 selected" : Ui.ticked + " selected"; color: Theme.text; font-size: 0.875rem; font-weight: 600; horizontal-alignment: center; accessible-role: text; accessible-label: self.text; }
+            HorizontalLayout {
+                spacing: 8px;
+                Button { preferred-width: 60px; text: "All"; clicked => { Ui.tick-all(); } }
+                Button { preferred-width: 60px; text: "Cancel"; clicked => { Ui.tick-end(); } }
+                Button { preferred-width: 60px; text: "Actions"; primary: true; enabled: Ui.ticked > 0; clicked => { Ui.tick-actions(); } }
             }
         }
     }
@@ -943,13 +1031,22 @@ component AddSheet inherits BottomSheet {
 component SortSheet inherits BottomSheet {
     title: "Sort by";
     close => { Ui.sheet = Sheet.none; }
-    for o[i] in ["Date", "Added", "Title"]: SheetRow {
-        icon: i == 0 ? Icons.calendar : i == 1 ? Icons.plus : Icons.sort;
-        text: o;
-        label: "Sort by " + o;
-        hint: i == 0 ? "Date on the document, newest first" : i == 1 ? "Newest in the archive first" : "A to Z";
-        selected: Ui.filter-order == i;
-        clicked => { Ui.set-order(i); Ui.sheet = Sheet.none; }
+    property <[string]> names: ["Date", "Added", "Title", "Changed", "Correspondent", "Type", "Storage path", "Serial number", "Pages", "Best match"];
+    property <[string]> hints: ["Date on the document, newest first", "Newest in the archive first", "A to Z", "Last changed first", "A to Z", "A to Z", "A to Z", "Highest archive serial number first", "Most pages first", "Of a search; without one, the newest first"];
+    Flickable {
+        height: min(root.height - 200px, root.names.length * 60px);
+        content-height: root.names.length * 60px;
+        VerticalLayout {
+            alignment: start;
+            for o[i] in root.names: SheetRow {
+                icon: i == 0 ? Icons.calendar : i == 1 ? Icons.plus : i == 3 ? Icons.edit : i == 4 ? Icons.person : i == 5 ? Icons.doc : i == 6 ? Icons.folder : i == 9 ? Icons.search : Icons.sort;
+                text: o;
+                label: "Sort by " + o;
+                hint: root.hints[i];
+                selected: Ui.filter-order == i;
+                clicked => { Ui.set-order(i); Ui.sheet = Sheet.none; }
+            }
+        }
     }
     HorizontalLayout { padding-left: 20px; padding-right: 20px; Toggle { text: "The other way round"; checked: Ui.filter-reverse; toggled(v) => { Ui.set-reverse(v); } } }
     Rectangle { height: 16px; }
@@ -964,7 +1061,7 @@ component ViewsSheet inherits BottomSheet {
         VerticalLayout {
             alignment: start;
             SheetRow { icon: Icons.doc; text: "All documents"; label: "View all documents"; selected: Ui.view-name == "All documents"; clicked => { Ui.toggle-view(0); Ui.sheet = Sheet.none; } }
-            for v in Ui.views: SheetRow { icon: Icons.filter; text: v.name; label: "View " + v.name; hint: v.usable ? "" : "Only in the web interface"; faint: !v.usable; selected: v.active; clicked => { Ui.toggle-view(v.id); Ui.sheet = Sheet.none; } }
+            for v in Ui.views: SheetRow { icon: Icons.filter; text: v.name; label: "View " + v.name; hint: v.usable ? "" : "Comes with the next sync"; faint: !v.usable; selected: v.active; clicked => { Ui.toggle-view(v.id); Ui.sheet = Sheet.none; } }
         }
     }
 }
@@ -982,6 +1079,8 @@ component FilterSheet inherits BottomSheet {
         PickField { icon: Icons.person; label: "Correspondent"; value: Ui.filter-correspondent; clearable: Ui.filter-correspondent != "Any"; clicked => { Ui.pick("filter-correspondent"); } clear => { Ui.clear-filter("correspondent"); } }
         PickField { icon: Icons.doc; label: "Document type"; value: Ui.filter-type; clearable: Ui.filter-type != "Any"; clicked => { Ui.pick("filter-type"); } clear => { Ui.clear-filter("type"); } }
         PickField { icon: Icons.folder; label: "Storage path"; value: Ui.filter-storage; clearable: Ui.filter-storage != "Any"; clicked => { Ui.pick("filter-storage"); } clear => { Ui.clear-filter("storage"); } }
+        PickField { icon: Icons.label; label: "Without these tags"; value: Ui.filter-without; clearable: Ui.filter-without != "Any"; clicked => { Ui.pick("filter-without"); } clear => { Ui.clear-filter("without"); } }
+        PickField { icon: Icons.edit; label: "Custom field"; value: Ui.filter-field; clearable: Ui.filter-field != "Any"; clicked => { Ui.open-filter-field(); } clear => { Ui.clear-filter("field"); } }
         Heading { text: "Date"; }
         Flickable {
             height: 40px;
@@ -1003,10 +1102,12 @@ component FilterSheet inherits BottomSheet {
         Card {
             spacing: 0px;
             Toggle { text: "Only in the inbox"; checked: Ui.filter-inbox; toggled(v) => { Ui.set-filter-inbox(v); } }
+            Toggle { text: "Only without any tag"; checked: Ui.filter-untagged; toggled(v) => { Ui.set-filter-untagged(v); } }
             Toggle { text: "Only files on this phone"; checked: Ui.filter-on-phone; toggled(v) => { Ui.set-filter-on-phone(v); } }
             Toggle { text: "Remember filters"; checked: Ui.filter-remember; toggled(v) => { Ui.set-remember(v); } }
         }
         Button { text: Ui.doc-count == 1 ? "Show 1 document" : "Show " + Ui.doc-count + " documents"; primary: true; clicked => { Ui.sheet = Sheet.none; } }
+        Button { text: "Save as a view…"; clicked => { Ui.save-view(); } }
     }
 }
 
@@ -1109,8 +1210,15 @@ component DocumentPage inherits VerticalLayout {
         if !Ui.doc-is-upload && Ui.doc-can-change: IconButton { icon: Icons.edit; label: "Edit"; clicked => { Ui.edit-doc(); } }
         if !Ui.doc-is-upload: IconButton { icon: Icons.pin; label: Ui.doc-keep ? "No longer keep on this phone" : "Keep on this phone"; tint: Ui.doc-keep ? Theme.accent : Theme.muted; clicked => { Ui.toggle-keep(); } }
         IconButton { icon: Icons.share; label: "Share"; enabled: Ui.doc-on-phone; clicked => { Ui.share-doc(); } }
+        if !Ui.doc-is-upload: IconButton { icon: Icons.settings; label: "More"; clicked => { Ui.doc-more(); } }
     }
     if !Ui.doc-is-upload: Tabs { options: ["Preview", "Details", "Content", "Notes"]; current: Ui.doc-tab; selected(i) => { Ui.doc-tab = i; } }
+    if !Ui.doc-is-upload && Ui.doc-processing: Rectangle {
+        vertical-stretch: 0;
+        background: Theme.warn-bg;
+        VerticalLayout { padding: 10px; padding-left: Theme.pad; Text { text: "The server is working on this document…"; color: Theme.warn; font-size: 0.875rem; wrap: word-wrap; accessible-role: text; accessible-label: self.text; } }
+    }
+    if !Ui.doc-is-upload && !Ui.doc-processing && Ui.doc-proposal != "" && Ui.doc-tab < 2: Banner { text: Ui.doc-proposal; action: "Look at it"; clicked => { Ui.open-proposal(); } }
     if Ui.doc-tab == 0: Rectangle {
         vertical-stretch: 1;
         if Ui.view-problem != "": VerticalLayout {
@@ -1144,6 +1252,17 @@ component DocumentPage inherits VerticalLayout {
         }
     }
     if Ui.doc-tab == 1: Scroll {
+        if Ui.doc-place != "": HorizontalLayout {
+            alignment: space-between;
+            IconButton { icon: Icons.prev; label: "Previous document"; enabled: Ui.doc-has-previous; clicked => { Ui.doc-step(-1); } }
+            Text { text: Ui.doc-place; color: Theme.muted; font-size: 0.875rem; vertical-alignment: center; accessible-role: text; accessible-label: self.text; }
+            IconButton { icon: Icons.next; label: "Next document"; enabled: Ui.doc-has-next; clicked => { Ui.doc-step(1); } }
+        }
+        if Ui.doc-suggestions.length > 0: Card {
+            spacing: 8px;
+            Heading { text: "Suggestions"; }
+            for t[i] in Ui.doc-suggestions: HorizontalLayout { alignment: start; Chip { text: t; label: "Take over " + t; icon: Icons.plus; clicked => { Ui.doc-suggestion(i); } } }
+        }
         if Ui.doc-in-inbox: Button { text: "Done, remove from inbox"; icon: Icons.check; primary: true; clicked => { Ui.reviewed(); } }
         if Ui.doc-tags.length > 0: Card {
             Heading { text: "Tags"; }
@@ -1165,7 +1284,10 @@ component DocumentPage inherits VerticalLayout {
         for n in Ui.doc-notes: Card {
             spacing: 4px;
             Label { text: n.name; accessible-role: text; accessible-label: n.name; }
-            Muted { text: n.value; }
+            HorizontalLayout {
+                Muted { text: n.value; horizontal-stretch: 1; vertical-alignment: center; }
+                if Ui.doc-can-change && n.id > 0: IconButton { icon: Icons.trash; label: "Delete note"; tint: Theme.muted; clicked => { Ui.remove-note(n.id); } }
+            }
         }
         if Ui.doc-can-change: Field { label: "New note"; text <=> root.draft; }
         if Ui.doc-can-change: Button { text: "Add note"; primary: true; enabled: root.draft != ""; clicked => { Ui.add-note(root.draft); root.draft = ""; } }
@@ -1182,9 +1304,13 @@ component EditPage inherits VerticalLayout {
         PickField { icon: Icons.person; label: "Correspondent"; value: Ui.edit-correspondent; clearable: Ui.edit-correspondent != "None"; clicked => { Ui.pick("edit-correspondent"); } clear => { Ui.clear-edit("correspondent"); } }
         PickField { icon: Icons.doc; label: "Document type"; value: Ui.edit-type; clearable: Ui.edit-type != "None"; clicked => { Ui.pick("edit-type"); } clear => { Ui.clear-edit("type"); } }
         PickField { icon: Icons.label; label: "Tags"; value: Ui.edit-tags; clearable: Ui.edit-tags != "None"; clicked => { Ui.pick("edit-tags"); } clear => { Ui.clear-edit("tags"); } }
+        for c in Panel.edit: CellView { c: c; ground: Theme.bg; }
         Muted { text: "Changes made without a connection are sent later."; }
     }
-    BottomAction { Button { text: "Save"; primary: true; clicked => { Ui.save-edit(); } } }
+    BottomAction {
+        if Ui.edit-has-next: Button { text: "Save, next"; clicked => { Ui.save-edit-next(); } }
+        Button { text: "Save"; primary: true; clicked => { Ui.save-edit(); } }
+    }
 }
 
 
@@ -1258,10 +1384,10 @@ component CornersPage inherits VerticalLayout {
     TopBar {
         title: "Page " + Ui.corner-number;
         back => { Ui.back(); }
-        if Ui.corner-count > 1: IconButton { icon: Icons.forward; label: "Move page to the front"; enabled: Ui.corner-number > 1; clicked => { Ui.corner-move(-1); } }
-        if Ui.corner-count > 1: IconButton { icon: Icons.backward; label: "Move page to the back"; enabled: Ui.corner-number < Ui.corner-count; clicked => { Ui.corner-move(1); } }
-        IconButton { icon: Icons.turn; label: "Turn page"; clicked => { Ui.corner-turn(); } }
-        IconButton { icon: Icons.trash; label: "Remove page"; clicked => { Ui.corner-remove(); } }
+        if !Ui.corner-server && Ui.corner-count > 1: IconButton { icon: Icons.forward; label: "Move page to the front"; enabled: Ui.corner-number > 1; clicked => { Ui.corner-move(-1); } }
+        if !Ui.corner-server && Ui.corner-count > 1: IconButton { icon: Icons.backward; label: "Move page to the back"; enabled: Ui.corner-number < Ui.corner-count; clicked => { Ui.corner-move(1); } }
+        if !Ui.corner-server: IconButton { icon: Icons.turn; label: "Turn page"; clicked => { Ui.corner-turn(); } }
+        if !Ui.corner-server: IconButton { icon: Icons.trash; label: "Remove page"; clicked => { Ui.corner-remove(); } }
     }
     body := Rectangle {
         property <bool> wide: self.width > self.height * 1.2;
@@ -1337,14 +1463,14 @@ component CornersPage inherits VerticalLayout {
             spacing: 8px;
             if Ui.corner-tab == 0: HorizontalLayout {
                 spacing: 8px;
-                Button { text: "Find sheet"; clicked => { Ui.corner-find(); } }
-                Button { text: "Whole photo"; clicked => { Ui.corner-whole(); } }
+                if !Ui.corner-server: Button { text: "Find sheet"; clicked => { Ui.corner-find(); } }
+                Button { text: Ui.corner-server ? "Whole page" : "Whole photo"; clicked => { Ui.corner-whole(); } }
             }
-            if Ui.corner-tab == 1: Segments { options: ["Colour", "Grey", "B/W", "Photo"]; current: Ui.corner-look; selected(i) => { Ui.corner-look = i; Ui.corner-show(1); } }
+            if Ui.corner-tab == 1 && !Ui.corner-server: Segments { options: ["Colour", "Grey", "B/W", "Photo"]; current: Ui.corner-look; selected(i) => { Ui.corner-look = i; Ui.corner-show(1); } }
             HorizontalLayout {
                 spacing: 8px;
-                Button { text: "Retake"; icon: Icons.camera; clicked => { Ui.corner-retake(); } }
-                Button { text: "Done"; primary: true; clicked => { Ui.corner-save(); } }
+                if !Ui.corner-server: Button { text: "Retake"; icon: Icons.camera; clicked => { Ui.corner-retake(); } }
+                Button { text: Ui.corner-server ? "Cut" : "Done"; primary: true; clicked => { Ui.corner-save(); } }
             }
         }
     }
@@ -1413,6 +1539,8 @@ component SettingsPage inherits VerticalLayout {
             Button { text: Ui.syncing ? "Syncing…" : "Sync now"; icon: Icons.sync; enabled: !Ui.syncing; clicked => { Ui.sync(); } }
             VerticalLayout {
                 NavRow { icon: Icons.task; text: "Tasks"; hint: "Processing on the server, failed uploads"; clicked => { Ui.go(Page.tasks); } }
+                NavRow { icon: Icons.settings; text: "Administration"; hint: "Users, server backup, settings, state, import"; clicked => { Desk.open("administration"); } }
+                NavRow { icon: Icons.person; text: "Account"; hint: "Profile, password, two-factor code, sign-ins"; clicked => { Desk.open("account"); } }
                 NavRow { icon: Icons.cloud; text: "Servers"; hint: "Sign in to another one, or change to it"; clicked => { Ui.go(Page.instances); } }
                 NavRow { icon: Icons.label; text: "Own HTTP headers"; hint: "For a gate in front of your server"; clicked => { Ui.go(Page.headers); } }
             }
@@ -1420,6 +1548,7 @@ component SettingsPage inherits VerticalLayout {
         Card {
             spacing: 0px;
             Heading { text: "Documents"; }
+            NavRow { icon: Icons.label; text: "Manage"; hint: "Labels, custom fields, saved views, share links"; clicked => { Desk.open("manage"); } }
             NavRow { icon: Icons.sync; text: "Sync and storage"; hint: Ui.keep-all ? "Every document is kept on this phone" : "Only opened and marked files are kept"; clicked => { Ui.go(Page.storage); } }
             NavRow { icon: Icons.scan; text: "Scanning and uploads"; hint: "Labels for new documents, quality, receipts"; clicked => { Ui.go(Page.filing); } }
             NavRow { icon: Icons.note; text: "Memos and letters"; hint: "Font, paper, address book, import"; clicked => { Ui.go(Page.writing); } }
@@ -1432,6 +1561,7 @@ component SettingsPage inherits VerticalLayout {
             NavRow { icon: Icons.bell; text: "Notifications"; hint: "New documents and deadlines"; clicked => { Ui.go(Page.notify); } }
             NavRow { icon: Icons.lock; text: "Security"; hint: "App lock, screenshots, file picker"; clicked => { Ui.go(Page.security); } }
             NavRow { icon: Icons.view; text: "Lists and start page"; hint: "What they show, and how labels are sorted"; clicked => { Ui.go(Page.look); } }
+            NavRow { icon: Icons.palette; text: "Colour, dates and habits"; hint: "Accent colour, date format, first page"; clicked => { Desk.open("taste"); } }
             Rectangle { height: 8px; }
             Segments {
                 options: ["System", "Light", "Dark"];
@@ -1723,6 +1853,7 @@ export component App inherits Window {
             if Ui.page == Page.writing: WritingPage { width: 100%; height: 100%; }
             if Ui.page == Page.security: LockPage { width: 100%; height: 100%; }
             if Ui.page == Page.notify: NotifyPage { width: 100%; height: 100%; }
+            if Ui.page == Page.panel: PanelPage { width: 100%; height: 100%; }
             if Ui.page == Page.news: NewsPage { width: 100%; height: 100%; }
         }
         if root.tabs && !root.keyboard: Rectangle {

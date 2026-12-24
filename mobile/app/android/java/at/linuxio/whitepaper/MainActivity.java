@@ -198,6 +198,18 @@ public final class MainActivity extends NativeActivity {
             case Bridge.SAVE_TO:
                 if (data.getData() != null) Bridge.event("save-to", data.getData().toString());
                 break;
+            case Bridge.IMPORT_FROM:
+                if (data.getData() != null) {
+                    try {
+                        Bridge.event("import-from", new JSONObject()
+                                .put("uri", data.getData().toString())
+                                .put("name", name(data.getData(), OpenableColumns.DISPLAY_NAME, "export.zip"))
+                                .toString());
+                    } catch (JSONException e) {
+                        Bridge.event("problem", "This file cannot be used.");
+                    }
+                }
+                break;
             case Bridge.RESTORE_FROM:
                 if (data.getData() != null) Bridge.event("restore-from", data.getData().toString());
                 break;

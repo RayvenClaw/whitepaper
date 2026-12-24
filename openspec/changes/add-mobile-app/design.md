@@ -14,8 +14,10 @@ See proposal.md for the motivation. What shapes the approach:
 
 **Goals:** one code base in Rust that can be tested on a build machine including its screens; no data loss in any interruption.
 
-**Non-Goals:** administration (users, backup of the server, settings), PDF page tools, managing saved views, custom field editing, share
-links: these need the server anyway and stay in the web UI, which works on phones. iOS. Text recognition on the phone. Play Store.
+**Non-Goals:** iOS. Text recognition on the phone. Play Store.
+
+Administration, PDF page tools, managing saved views, custom field editing and share links were left to the web UI here at first.
+`add-app-parity` brought them to the app and made that a rule of the project.
 
 ## Decisions
 

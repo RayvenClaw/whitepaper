@@ -138,6 +138,11 @@ pub fn thumbnail(path: &Path, width: u32) -> Result<RgbaImage> {
     Ok(i.into_rgba8())
 }
 
+/// A picture the server sent.
+pub fn picture(b: &[u8]) -> Result<RgbaImage> {
+    Ok(image::load_from_memory(b)?.into_rgba8())
+}
+
 /// The media type of a file, from its first bytes, else its name.
 pub fn sniff(head: &[u8], name: &str) -> Option<&'static str> {
     if head.starts_with(b"%PDF") {

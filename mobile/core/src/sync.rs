@@ -28,6 +28,33 @@ const PAGE: usize = 1000;
 pub const MIN_FREE: u64 = 500_000_000;
 /// A sync removes at most this many documents without asking, unless they are less than a fifth of all.
 const REMOVE_WITHOUT_ASKING: usize = 10;
+/// How often `follow` looks, every two seconds.
+const FOLLOW: usize = 300;
+const AT_HOME: &str = "This is possible only where the server's own address can be reached, at home or over the VPN. The public port for phones does not serve it, so that nobody can do it with a stolen phone from elsewhere.";
+
+fn find(c: &Client, query: &[(String, String)]) -> Net<Vec<i64>> {
+    let mut out = vec![];
+    for page in 1.. {
+        let mut q: Vec<(&str, String)> =
+            query.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+        q.extend([
+            ("fields", "id".into()),
+            ("page", page.to_string()),
+            ("page_size", PAGE.to_string()),
+        ]);
+        let v = match c.get("/api/documents/", &q) {
+            Ok(v) => v,
+            Err(NetError::Refused(404, _)) if page > 1 => break,
+            Err(e) => return Err(e),
+        };
+        let list = v["results"].as_array().cloned().unwrap_or_default();
+        out.extend(list.iter().filter_map(|d| d["id"].as_i64()));
+        if v["next"].is_null() || list.is_empty() {
+            break;
+        }
+    }
+    Ok(out)
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
@@ -364,6 +391,95 @@ impl Engine {
         f(&self.connect()?)
     }
 
+    /// The server at its ordinary address, for what the port for paired phones does not serve: accounts, settings,
+    /// backups, sharing. A paired phone reaches that address at home or over the VPN only, with the same
+    /// key and token as elsewhere. Nothing of it is ever asked for through the public port.
+    pub fn home(&self) -> Net<Client> {
+        let s = self.store()?;
+        if s.get("door").is_none() {
+            return self.connect();
+        }
+        let (Some(base), Some(server), Some(token), None) = (
+            s.get("server"),
+            s.get("door_key"),
+            s.get("token"),
+            s.get("door_code"),
+        ) else {
+            return Err(NetError::SignIn("Finish pairing this phone first.".into()));
+        };
+        let key = (self.key.clone())
+            .ok_or_else(|| NetError::SignIn("This phone's key is gone. Sign in again.".into()))?;
+        let headers = s.json::<Vec<(String, String)>>("headers");
+        Client::inside(
+            &base,
+            Some(server),
+            Some(token),
+            key,
+            s.get("pin"),
+            &headers,
+            &self.dir,
+        )
+    }
+
+    /// Ask the server something at its ordinary address.
+    pub fn ask_home<T>(&self, f: impl FnOnce(&Client) -> Net<T>) -> Net<T> {
+        let paired = self.store()?.get("door").is_some();
+        self.home().and_then(|c| f(&c)).map_err(|e| match e {
+            NetError::Offline(_) | NetError::Gate(_) if paired => NetError::Offline(AT_HOME.into()),
+            e => e,
+        })
+    }
+
+    // ---- what the server does to a document ----
+
+    /// Take over one document from the server now, with its text, and its files if they were here.
+    pub fn pull_doc(&self, c: &Client, id: i64) -> Net<()> {
+        let v = c.get(&format!("/api/documents/{id}/"), &[])?;
+        let mut s = self.store()?;
+        let tx = s.tx()?;
+        store::put_doc(&tx, &v)?;
+        tx.commit()?;
+        for kind in ["thumb", "view", "original"] {
+            if s.file(id, kind).is_some() {
+                match self.fetch(&s, c, id, kind, &AtomicBool::new(false)) {
+                    // comes with the next sync
+                    Ok(()) | Err(NetError::Refused(..)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The server changes a file and reads its text again in the background: wait until it has, and take the
+    /// document over. `before`: when it was last changed, as the phone knows it. False if nothing happened in time.
+    pub fn follow(&self, id: i64, before: &str, stop: &AtomicBool) -> Net<bool> {
+        let c = self.connect()?;
+        for _ in 0..FOLLOW {
+            for _ in 0..10 {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(NetError::Cancelled);
+                }
+                std::thread::sleep(self.task_wait.min(Duration::from_millis(200)));
+            }
+            let v = match c.get(&format!("/api/documents/{id}/"), &[]) {
+                Ok(v) => v,
+                Err(e) if e.temporary() => continue,
+                Err(e) => return Err(e),
+            };
+            if v["modified"].as_str().unwrap_or("") != before {
+                self.pull_doc(&c, id)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The numbers of the documents the server finds, in its order.
+    pub fn find(&self, query: &[(String, String)]) -> Net<Vec<i64>> {
+        find(&self.connect()?, query)
+    }
+
     /// Run `f` while no sync is running.
     pub fn exclusive<T>(&self, f: impl FnOnce() -> T) -> T {
         self.stop();
@@ -529,7 +645,7 @@ impl Engine {
                 )?;
             }
             "note" => {
-                let notes = format!("{path}notes/");
+                let notes = format!("/api/documents/{}/notes/", e.doc);
                 // the answer to an earlier attempt may have been lost
                 let there = tried_before
                     && c.get(&notes, &[])?
@@ -809,6 +925,7 @@ impl Engine {
                 Err(e) => return Err(e),
             }
         }
+        self.pull_account(s, c)?;
         let listed = self.list_all(c)?;
         let local: HashMap<i64, (String, String)> =
             s.db.prepare("SELECT id, server, added FROM docs")?
@@ -857,6 +974,30 @@ impl Engine {
             tx.commit()?;
         }
         self.pull_texts(s, c)
+    }
+
+    /// What the account may do and has chosen on the web page, and the documents of the saved views whose
+    /// conditions only the server can apply. Without them everything else still works.
+    fn pull_account(&self, s: &Store, c: &Client) -> Net<()> {
+        match c.get("/api/ui_settings/", &[]) {
+            Ok(v) => s.set("account", &v.to_string())?,
+            // the port for paired phones does not tell, and some accounts may not know
+            Err(NetError::Refused(..)) => {}
+            Err(e) => return Err(e),
+        }
+        let mut found = HashMap::new();
+        for (id, query) in s.views_for_the_server()? {
+            self.check_cancel()?;
+            match find(c, &query) {
+                Ok(ids) => {
+                    found.insert(id, ids);
+                }
+                Err(NetError::Refused(..)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        s.set_json("view_ids", &found)?;
+        Ok(())
     }
 
     fn list_all(&self, c: &Client) -> Net<HashMap<i64, Value>> {

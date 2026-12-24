@@ -27,6 +27,8 @@ const ACCEPT: &str = "application/json; version=9";
 pub(crate) const AGENT: &str = concat!("whitepaper-android/", env!("CARGO_PKG_VERSION"));
 /// How long nothing may happen before the connection counts as dead.
 const QUIET: Duration = Duration::from_secs(60);
+/// The same for a server that has to work for its answer.
+const PATIENT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum NetError {
@@ -536,6 +538,88 @@ impl Client {
     pub fn delete(&self, path: &str) -> Net<()> {
         let r = self.send(self.http.delete(format!("{}{path}", self.base)))?;
         self.check(r).map(|_| ())
+    }
+
+    /// Any other request; `Null` if the server has nothing to say. `method`: GET, POST, PATCH or DELETE.
+    pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Net<Value> {
+        let m = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| NetError::Local(e.to_string()))?;
+        let mut r = self
+            .http
+            .request(m, format!("{}{path}", self.base))
+            // some answers need the server to work for them, e.g. checking a backup
+            .timeout(PATIENT);
+        if let Some(b) = body {
+            r = r.json(b);
+        }
+        let r = self.check(self.send(r)?)?;
+        let b = r.bytes().map_err(|e| self.broken(e))?;
+        if b.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&b)
+            .map_err(|_| NetError::Refused(502, "The server's answer is not readable.".into()))
+    }
+
+    /// One part of a large file, as the import of an archive takes it.
+    pub fn put_part(&self, path: &str, query: &[(&str, String)], part: Vec<u8>) -> Net<Value> {
+        let r = self
+            .http
+            .put(format!("{}{path}", self.base))
+            .query(query)
+            .timeout(QUIET + Duration::from_secs(part.len() as u64 / 16_000))
+            .body(part);
+        let r = self.send(r)?;
+        self.json(r)
+    }
+
+    /// What the server sends for `path`, small enough to be held in memory, e.g. the picture of a page.
+    pub fn bytes(&self, path: &str) -> Net<Vec<u8>> {
+        let r = self
+            .http
+            .get(format!("{}{path}", self.base))
+            .timeout(PATIENT);
+        let r = self.check(self.send(r)?)?;
+        Ok(r.bytes().map_err(|e| self.broken(e))?.to_vec())
+    }
+
+    /// Write what the server sends to `out`: a ZIP file, a backup, an original. With a body it is a POST.
+    pub fn save(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        out: &mut dyn std::io::Write,
+        cancel: &AtomicBool,
+    ) -> Net<u64> {
+        let url = format!("{}{path}", self.base);
+        let r = match body {
+            Some(b) => self.http.post(url).json(b),
+            None => self.http.get(url),
+        };
+        // a backup can be large: the limit is for the silence at its start, a lost connection shows by itself
+        let r = r
+            .header(header::ACCEPT_ENCODING, "identity")
+            .timeout(Duration::from_secs(12 * 3600));
+        let mut r = self.check(self.send(r)?)?;
+        let expected = r.content_length();
+        let lost = || NetError::Offline("The connection was lost while downloading.".into());
+        let (mut buf, mut n) = (vec![0u8; 128 * 1024], 0u64);
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(NetError::Cancelled);
+            }
+            let k = r.read(&mut buf).map_err(|_| lost())?;
+            if k == 0 {
+                break;
+            }
+            out.write_all(&buf[..k])?;
+            n += k as u64;
+        }
+        out.flush()?;
+        if expected.is_some_and(|e| e != n) {
+            return Err(lost());
+        }
+        Ok(n)
     }
 
     /// Find the API behind the address, following redirects such as http → https, which would turn

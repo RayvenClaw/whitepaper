@@ -119,7 +119,7 @@ fn a_day_with_the_app() {
     srv.state().views = vec![
         serde_json::json!({"id": 1, "name": "Inbox", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 5, "value": "true"}]}),
         serde_json::json!({"id": 2, "name": "Bicycle", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 0, "value": "bicycle"}]}),
-        serde_json::json!({"id": 3, "name": "Amount over 100", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 42, "value": "[1,\"gt\",100]"}]}),
+        serde_json::json!({"id": 3, "name": "Amount over 100", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 36, "value": "over 100"}]}),
     ];
 
     // ---- a library that cannot be opened, until it can ----
@@ -321,9 +321,10 @@ fn a_day_with_the_app() {
     s.tap("View Bicycle");
     s.wait("1 document");
     s.tap("View");
+    // only the server can tell what is in this one, and it did so with the sync
     s.tap("View Amount over 100");
-    s.wait("only the web interface");
-    s.wait("1 document");
+    s.wait("2 documents");
+    assert!(srv.hits("custom_fields__icontains=over") > 0);
     s.tap("View");
     s.tap("View all documents");
     s.wait("10 documents");

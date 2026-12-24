@@ -684,6 +684,9 @@ fn both_sides_agree_on_the_code() {
 
 /// Sign in on the general port over mutual TLS: the header with the token.
 async fn sign_in_inside(s: &Server, p: &Phone) -> (Conn, String, Value) {
+    sign_in_with(s, p, "pw").await
+}
+async fn sign_in_with(s: &Server, p: &Phone, password: &str) -> (Conn, String, Value) {
     let (c, seen) = Try {
         name: "whitepaper",
         ..Try::with(p)
@@ -692,7 +695,8 @@ async fn sign_in_inside(s: &Server, p: &Phone) -> (Conn, String, Value) {
     .await;
     assert_eq!(seen, server_fingerprint(&s.st.cfg).ok());
     let mut c = c.unwrap();
-    let b = json!({"username": "admin", "password": "pw", "phone": {"name": "Pixel"}}).to_string();
+    let b = json!({"username": "admin", "password": password, "phone": {"name": "Pixel"}});
+    let b = b.to_string();
     let (st, j) = talk(&mut c, "POST", "/api/token/", "X-Nothing: 1", &b).await;
     assert_eq!(st, 200, "{j}");
     assert_eq!(j["phone"]["key"], server_fingerprint(&s.st.cfg).unwrap());
@@ -800,6 +804,55 @@ async fn with_a_phone_port_the_console_still_decides() {
     let mut out = Try::with(&p).connect(&s).await.0.unwrap();
     assert_eq!(ask(&mut out, "GET", "/api/tasks/", &token).await, 200);
     assert_eq!(ask(&mut out, "GET", "/api/users/", &token).await, 404);
+}
+
+/// The app does everything the web page can do. What the phone port does not serve it asks for at the server's
+/// ordinary address, with the same key and token (`Engine::home` in mobile/core/src/sync.rs).
+#[tokio::test]
+async fn a_paired_phone_does_the_rest_at_home() {
+    let s = server().await;
+    let p = phone();
+    let (mut home, token, _) = sign_in_inside(&s, &p).await;
+    let code = code_of(&s, &p, &token);
+    approve(&s.st.pool, &s.st.cfg, &code).await.unwrap();
+    let mut out = Try::with(&p).connect(&s).await.0.unwrap();
+    for path in [
+        "/api/users/",
+        "/api/groups/",
+        "/api/config/1/",
+        "/api/backup/",
+        "/api/status/",
+        "/api/statistics/",
+        "/api/import/",
+        "/api/profile/",
+        "/api/profile/sessions/",
+        "/api/share_links/",
+        "/api/ui_settings/",
+    ] {
+        assert_eq!(ask(&mut home, "GET", path, &token).await, 200, "{path}");
+        assert_eq!(ask(&mut out, "GET", path, &token).await, 404, "{path}");
+    }
+    // a password that is sent along must be right, although a token need not send one
+    let path = "/api/profile/";
+    let change =
+        |now: &str| json!({"password": "a new one 1", "current_password": now}).to_string();
+    let wrong = ask_with(&mut home, "PATCH", path, &token, &change("nonsense")).await;
+    assert_eq!(wrong, 400);
+    assert_eq!(
+        ask_with(&mut home, "PATCH", path, &token, &change("pw")).await,
+        200
+    );
+    // new token, and the other phones and scripts are out; the one that asked is not
+    let q = phone();
+    let (mut other, others, _) = sign_in_with(&s, &q, "a new one 1").await;
+    approve(&s.st.pool, &s.st.cfg, &code_of(&s, &q, &others))
+        .await
+        .unwrap();
+    assert_eq!(ask(&mut other, "GET", path, &others).await, 200);
+    let new = "/api/profile/generate_auth_token/";
+    assert_eq!(ask(&mut home, "POST", new, &token).await, 200);
+    assert_eq!(ask(&mut home, "GET", path, &token).await, 200);
+    assert_eq!(ask(&mut other, "GET", path, &others).await, 401);
 }
 
 #[tokio::test]

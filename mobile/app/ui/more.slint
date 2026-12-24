@@ -44,6 +44,8 @@ export global Desk {
     in property <[Line]> lines;
     in property <bool> loading;
     in property <string> problem;
+    in property <int> task-show;
+    in property <bool> tasks-finished;
 
     // editing an address
     in-out property <string> address;
@@ -90,6 +92,8 @@ export global Desk {
     in property <bool> home-views: true;
     in property <bool> home-types: true;
     in property <bool> home-recent: true;
+    // deadlines, views, types, recent
+    in property <[int]> home-parts;
     in property <[Line]> deadlines;
     in property <[Line]> recent;
     in property <string> version;
@@ -278,6 +282,8 @@ export component TasksPage inherits ListPage {
     title: "Tasks";
     about: "What your server has been doing with new documents.";
     empty: "The server has nothing to report.";
+    Segments { options: ["All", "Running", "Failed"]; current: Desk.task-show; selected(i) => { Desk.act("task-show", i); } }
+    if Desk.tasks-finished: Button { text: "Dismiss finished"; enabled: !Desk.loading; clicked => { Desk.act("dismiss-tasks", ""); } }
     for l in Desk.lines: Card {
         spacing: 4px;
         HorizontalLayout {
@@ -305,11 +311,11 @@ export component TrashPage inherits ListPage {
         HorizontalLayout {
             spacing: 8px;
             Button { text: "Bring back"; enabled: !Desk.loading; clicked => { Desk.act("restore", l.id); } }
-            if !Desk.paired: Button { text: "Delete for good"; danger: true; enabled: !Desk.loading; clicked => { Desk.act("delete", l.id); } }
+            Button { text: "Delete for good"; danger: true; enabled: !Desk.loading; clicked => { Desk.act("delete", l.id); } }
         }
     }
-    if Desk.paired && Desk.lines.length > 0: Muted { text: "Deleting for good is possible on the web page only, so that nobody can do it with a lost phone."; }
-    if !Desk.paired && Desk.lines.length > 1: Button { text: "Empty the trash"; danger: true; icon: Icons.trash; enabled: !Desk.loading; clicked => { Desk.act("empty", ""); } }
+    if Desk.paired && Desk.lines.length > 0: Muted { text: "Deleting for good works at home or over the VPN only, so that nobody can do it with a stolen phone from elsewhere."; }
+    if Desk.lines.length > 1: Button { text: "Empty the trash"; danger: true; icon: Icons.trash; enabled: !Desk.loading; clicked => { Desk.act("empty", ""); } }
 }
 
 export component LogPage inherits ListPage {
@@ -407,6 +413,7 @@ export component LookPage inherits VerticalLayout {
             Toggle { text: "Show correspondent"; checked: Desk.show-who; toggled(v) => { Desk.set("row-who", v ? "1" : "0"); } }
             Toggle { text: "Show document type"; checked: Desk.show-kind; toggled(v) => { Desk.set("row-kind", v ? "1" : "0"); } }
             Toggle { text: "Show tags"; checked: Desk.show-tags; toggled(v) => { Desk.set("row-tags", v ? "1" : "0"); } }
+            NavRow { icon: Icons.view; text: "More facts"; hint: "Storage path, serial number, pages, custom fields"; clicked => { Desk.open("facts"); } }
         }
         Card {
             Heading { text: "Sort labels by"; }
@@ -419,6 +426,7 @@ export component LookPage inherits VerticalLayout {
             Toggle { text: "Saved views"; checked: Desk.home-views; toggled(v) => { Desk.set("home-views", v ? "1" : "0"); } }
             Toggle { text: "Document types"; checked: Desk.home-types; toggled(v) => { Desk.set("home-types", v ? "1" : "0"); } }
             Toggle { text: "Recently added"; checked: Desk.home-recent; toggled(v) => { Desk.set("home-recent", v ? "1" : "0"); } }
+            NavRow { icon: Icons.sort; text: "Order and length"; hint: "What comes first, and how much of it"; clicked => { Desk.open("home"); } }
         }
     }
 }
@@ -505,7 +513,7 @@ export component NotifyPage inherits VerticalLayout {
         }
         Card {
             Heading { text: "Deadlines"; }
-            Muted { text: Desk.lines.length == 0 ? "Create a custom field of the type date in the web interface, e.g. “Due”, and choose it here." : "The custom field that says until when something has to be done."; }
+            Muted { text: Desk.lines.length == 0 ? "Create a custom field of the type date, e.g. “Due”, under Manage, and choose it here." : "The custom field that says until when something has to be done."; }
             for l in Desk.lines: Choice { text: l.text; checked: l.on; clicked => { Desk.set("deadline_field", l.key); } }
             if Desk.deadline-field != "": HorizontalLayout {
                 spacing: 8px;

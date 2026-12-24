@@ -127,6 +127,23 @@ fn everything_beside_the_library() {
     s.tap("Settings");
     s.scroll_tap("Scanning and uploads");
     page(&s, "d05-filing");
+    // a label for new documents that does not exist yet
+    *s.phone.net.lock().unwrap() = WIFI;
+    s.tap("Tags");
+    s.until("open", |_| ui().get_pick_open());
+    ui().set_pick_query("Household".into());
+    ui().invoke_pick_query_changed("Household".into());
+    s.tap("Create Household");
+    s.until("made", |_| {
+        srv.state().tags.iter().any(|t| t["name"] == "Household")
+    });
+    s.until("chosen", |_| {
+        ui().get_pick_items().iter().any(|i| i.selected)
+    });
+    s.tap("Apply");
+    s.until("kept", |_| desk().get_up_tags() == "Household");
+    desk().invoke_act("clear-default".into(), "tags".into());
+    *s.phone.net.lock().unwrap() = None;
     s.scroll_tap("Ask before uploading");
     s.scroll_tap("Fine");
     assert!(desk().get_details() && desk().get_scan_quality() == 2);

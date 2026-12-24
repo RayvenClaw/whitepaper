@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 pub fn hex(b: impl AsRef<[u8]>) -> String {
@@ -41,10 +41,38 @@ pub fn long_date(day: &str) -> String {
     }
 }
 
-/// `28 Nov 2026`; what is not a date is returned as it is.
+/// How dates can be written; the examples are all the 31st of December.
+pub const DATES: [&str; 6] = [
+    "31 Dec 2026",
+    "2026-12-31",
+    "31.12.2026",
+    "31/12/2026",
+    "12/31/2026",
+    "December 31, 2026",
+];
+const DATE_FORMATS: [&str; 6] = [
+    "%-d %b %Y",
+    "%Y-%m-%d",
+    "%d.%m.%Y",
+    "%d/%m/%Y",
+    "%m/%d/%Y",
+    "%B %-d, %Y",
+];
+static DATE: AtomicUsize = AtomicUsize::new(0);
+static TWELVE: AtomicBool = AtomicBool::new(false);
+
+/// How to write dates (a place in `DATES`) and times from now on.
+pub fn write_dates(how: usize, twelve_hours: bool) {
+    DATE.store(how.min(DATES.len() - 1), Ordering::Relaxed);
+    TWELVE.store(twelve_hours, Ordering::Relaxed);
+}
+
+/// `28 Nov 2026`, or as the user wants it; what is not a date is returned as it is.
 pub fn nice_date(day: &str) -> String {
     match day.get(..10).unwrap_or(day).parse::<jiff::civil::Date>() {
-        Ok(d) => d.strftime("%-d %b %Y").to_string(),
+        Ok(d) => d
+            .strftime(DATE_FORMATS[DATE.load(Ordering::Relaxed)])
+            .to_string(),
         Err(_) => day.to_string(),
     }
 }
@@ -61,14 +89,34 @@ pub fn nice_time(ts: &str) -> String {
 }
 
 fn nice_between(t: &jiff::civil::DateTime, now: &jiff::civil::DateTime) -> String {
-    let clock = t.strftime("%-H:%M");
+    let clock = t.strftime(if TWELVE.load(Ordering::Relaxed) {
+        "%-I:%M %P"
+    } else {
+        "%-H:%M"
+    });
+    let how = DATE.load(Ordering::Relaxed);
     let days = (now.date() - t.date()).get_days();
     match days {
         0 => format!("today, {clock}"),
         1 => format!("yesterday, {clock}"),
-        _ if t.year() == now.year() => format!("{}, {clock}", t.strftime("%-d %b")),
-        _ => t.strftime("%-d %b %Y").to_string(),
+        _ if t.year() == now.year() && how == 0 => format!("{}, {clock}", t.strftime("%-d %b")),
+        _ if t.year() == now.year() => format!("{}, {clock}", t.strftime(DATE_FORMATS[how])),
+        _ => t.strftime(DATE_FORMATS[how]).to_string(),
     }
+}
+
+/// Whether this moment is over; what is no moment never is.
+pub fn is_past(ts: &str) -> bool {
+    ts.parse::<jiff::Timestamp>()
+        .is_ok_and(|t| t < jiff::Timestamp::now())
+}
+
+/// The moment so many days from now.
+pub fn in_days(n: i64) -> Option<String> {
+    jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_hours(24 * n))
+        .ok()
+        .map(|t| t.to_string())
 }
 
 /// The six weeks a calendar shows for a month, from a Monday, as (day, whether it is in the month).

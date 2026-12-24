@@ -125,8 +125,9 @@ pub async fn profile_patch(
             .fetch_one(&st.pool)
             .await?;
         super::account::validate_new_password(pw, &name)?;
-        // from the browser the current password must be confirmed (API clients keep paperless-ngx behaviour)
-        if u.via_session {
+        // The browser and our own app confirm the current password. Other API clients keep paperless-ngx behaviour:
+        // they do not send one, but one that is sent must be right.
+        if u.via_session || !b["current_password"].is_null() {
             let pw = b["current_password"].as_str().unwrap_or("");
             let wrong = ApiError::field("current_password", "Current password is incorrect.");
             super::account::confirm_password(&st, u.id, pw, wrong).await?;
@@ -145,9 +146,15 @@ pub async fn profile_patch(
     }
     profile(State(st), u).await
 }
-pub async fn generate_token(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
-    crate::sql::query("DELETE FROM tokens WHERE user_id = ?")
+pub async fn generate_token(
+    State(st): State<AppState>,
+    u: AuthUser,
+    phone: Option<Extension<crate::phone::PhoneKey>>,
+) -> ApiResult<Json<Value>> {
+    // a phone that asks for this from its own settings stays signed in: its token works with its key only
+    crate::sql::query("DELETE FROM tokens WHERE user_id = ? AND phone_key IS NOT ?")
         .bind(u.id)
+        .bind(phone.map(|p| p.key.clone()).unwrap_or_default())
         .execute(&st.pool)
         .await?;
     Ok(Json(json!(issue_token(&st, u.id).await?)))

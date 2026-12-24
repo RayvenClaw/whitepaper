@@ -34,7 +34,12 @@ use whitepaper_mobile_core::{
     tls, util,
 };
 
+mod account;
 mod desk;
+mod manage;
+mod panel;
+mod papers;
+mod server;
 
 thread_local! {
     static CTL: RefCell<Option<Rc<Ctl>>> = const { RefCell::new(None) };
@@ -164,6 +169,9 @@ enum PickFor {
     UpType,
     ReceiptTags,
     Emergency,
+    FilterWithout,
+    /// Asked for by a page of panel.rs.
+    Panel,
 }
 struct Pick {
     what: PickFor,
@@ -179,7 +187,14 @@ struct Edit {
     correspondent: Option<i64>,
     document_type: Option<i64>,
     tags: Vec<i64>,
+    storage_path: Option<i64>,
+    /// As typed; empty: none.
+    asn: String,
+    /// Custom fields in the order they are shown, as typed.
+    fields: Vec<(i64, String)>,
 }
+
+type DayFor = (String, Box<dyn FnOnce(&Rc<Ctl>, String)>);
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
@@ -230,6 +245,24 @@ pub struct Ctl {
     /// Failed syncs in a row, and when to try again on our own.
     pause: Cell<(u32, i64)>,
     desk: desk::State,
+    boards: panel::Boards,
+    /// What a date is chosen for on a page of panel.rs: the day now, and what to do with the new one.
+    day_for: RefCell<Option<DayFor>>,
+    /// Documents ticked in the list, in that order.
+    ticked: RefCell<Vec<i64>>,
+    /// Documents the server is working on because of this phone.
+    working: RefCell<Vec<i64>>,
+    /// What the server reads from the text of the open document.
+    suggested: RefCell<Option<Value>>,
+    /// Pages of the open document that do not seem to be cut to the paper.
+    proposal: RefCell<Vec<i64>>,
+    /// The page of a document whose corners are being set, and when that was last changed.
+    cutting: RefCell<Option<(i64, i64, String)>>,
+    /// An archive is being sent: how much of how much.
+    sending: Cell<Option<(u64, u64)>>,
+    stop_sending: Arc<AtomicBool>,
+    /// Until when the server's own address is not tried without being asked to, because it did not answer.
+    away: Cell<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -270,6 +303,13 @@ fn tag(e: &Entity) -> Tag {
 
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
+}
+
+/// The list there is if nothing in it changed: a new one would be drawn anew, and a finger that is just
+/// touching an entry would touch nothing.
+fn fresh<T: Clone + PartialEq + 'static>(old: ModelRc<T>, new: Vec<T>) -> ModelRc<T> {
+    let same = old.row_count() == new.len() && old.iter().zip(&new).all(|(a, b)| a == *b);
+    if same { old } else { model(new) }
 }
 
 /// Text in pieces of whole lines, about a screenful each.
@@ -403,10 +443,21 @@ impl Ctl {
             pause: Default::default(),
             open: Default::default(),
             desk: Default::default(),
+            boards: Default::default(),
+            day_for: Default::default(),
+            ticked: Default::default(),
+            working: Default::default(),
+            suggested: Default::default(),
+            proposal: Default::default(),
+            cutting: Default::default(),
+            sending: Default::default(),
+            stop_sending: Default::default(),
+            away: Default::default(),
         });
         CTL.set(Some(c.clone()));
         c.connect_callbacks();
         c.connect_desk();
+        c.connect_panel();
         c.app
             .global::<Typing>()
             .on_stray(|a, b, l| stray(&a, &b, &l));
@@ -466,6 +517,9 @@ impl Ctl {
         c.refresh_now()?;
         ui.set_trouble("".into());
         c.open.set(true);
+        if known && tab == Page::Home {
+            c.start_page();
+        }
         let weak = Rc::downgrade(c);
         c.tick
             .start(TimerMode::Repeated, Duration::from_secs(30), move || {
@@ -516,11 +570,36 @@ impl Ctl {
                     if let Some(c) = w.upgrade() {
                         c.filter.borrow_mut().text = c.ui().get_query().trim().to_string();
                         c.refresh();
+                        c.show_words();
+                        c.search_server();
                     }
                 },
             );
         });
-        on!(on_open_doc, |c, id| c.open_doc(id as i64));
+        on!(on_open_doc, |c, id| if c.ui().get_ticking() {
+            c.tick(id as i64)
+        } else {
+            c.open_doc(id as i64)
+        });
+        on!(on_tick_start, |c| {
+            // it would lie on the buttons for what is ticked
+            c.ui().set_toast("".into());
+            c.ui().set_ticking(true);
+        });
+        on!(on_tick_end, |c| c.stop_ticking());
+        on!(on_tick_all, |c| c.tick_all());
+        on!(on_tick_actions, |c| c.open_bulk());
+        on!(on_complete, |c, w| c.complete(&w));
+        on!(on_set_filter_untagged, |c, v| c
+            .change_filter(|f| f.untagged = v));
+        on!(on_open_filter_field, |c| c.open_filter_field());
+        on!(on_save_view, |c| c.save_view());
+        on!(on_remove_note, |c, id| c.remove_note(id as i64));
+        on!(on_doc_more, |c| c.open_doc_more());
+        on!(on_doc_step, |c, by| c.step_doc(by));
+        on!(on_doc_suggestion, |c, i| c.take_suggestion(i as usize));
+        on!(on_open_proposal, |c| c.open_proposal());
+        on!(on_save_edit_next, |c| c.save_edit(true));
         on!(on_sync, |c| c.sync(true));
         on!(on_banner_clicked, |c| c.banner_action(true));
         on!(on_banner_second_clicked, |c| c.banner_action(false));
@@ -609,9 +688,7 @@ impl Ctl {
             c.reviewed(id)
         });
         on!(on_set_order, |c, i| {
-            c.change_filter(|f| {
-                f.order = [Order::Created, Order::Added, Order::Title][i.clamp(0, 2) as usize]
-            })
+            c.change_filter(|f| f.order = (Order::ALL.get(i as usize).copied()).unwrap_or_default())
         });
         on!(on_set_reverse, |c, v| c.change_filter(|f| f.reverse = v));
         on!(on_scan_receipt, |c| c.photograph_receipt());
@@ -621,6 +698,8 @@ impl Ctl {
                 "correspondent" => f.correspondent = None,
                 "type" => f.document_type = None,
                 "storage" => f.storage_path = None,
+                "without" => f.without.clear(),
+                "field" => f.field = None,
                 _ => {
                     *f = Filter {
                         text: f.text.clone(),
@@ -643,7 +722,7 @@ impl Ctl {
         on!(on_edit_doc, |c| c.start_edit());
         on!(on_delete_doc, |c| c.delete_doc());
         on!(on_add_note, |c, t| c.add_note(t.to_string()));
-        on!(on_save_edit, |c| c.save_edit());
+        on!(on_save_edit, |c| c.save_edit(false));
         on!(on_scan_photo, |c| c.photograph(None));
         on!(on_scan_pictures, |c| c.ask_phone(|p| p.pick_files(true)));
         on!(on_scan_edit, |c, id| c.open_corners(id as i64));
@@ -690,7 +769,11 @@ impl Ctl {
                 });
             }
         });
-        on!(on_corner_save, |c| c.save_corners());
+        on!(on_corner_save, |c| if c.ui().get_corner_server() {
+            c.save_cut()
+        } else {
+            c.save_corners()
+        });
         on!(on_corner_show, |c, tab| c.show_corner_tab(tab));
         on!(on_add_files, |c| c.ask_phone(|p| p.pick_files(false)));
         on!(on_upload_open, |c, id| c.open_upload(id as i64));
@@ -861,6 +944,12 @@ impl Ctl {
         if matches!(p, Page::Home | Page::Documents | Page::Labels | Page::Inbox) {
             self.tab.set(p);
         }
+        if p != Page::Documents && self.ui().get_ticking() {
+            self.stop_ticking();
+        }
+        if p != Page::Panel {
+            self.close_boards();
+        }
         self.ui().set_sheet(Sheet::None);
         // it was about the page before
         self.ui().set_toast("".into());
@@ -896,6 +985,8 @@ impl Ctl {
         }
         match ui.get_page() {
             Page::Home => self.phone.leave(),
+            Page::Panel => self.leave_board(),
+            Page::Documents if ui.get_ticking() => self.stop_ticking(),
             Page::Documents if !ui.get_query().is_empty() => {
                 ui.set_query("".into());
                 self.change_filter(|f| f.text.clear());
@@ -923,6 +1014,7 @@ impl Ctl {
                     ui.set_page(Page::Document);
                 }
             }
+            Page::Corners if ui.get_corner_server() => self.leave_cut(),
             Page::Corners => ui.set_page(Page::Scan),
             Page::File => self.leave_file(),
             Page::Contact => self.go(Page::Contacts),
@@ -940,9 +1032,11 @@ impl Ctl {
             Event::Unlocked(yes) => self.unlocked(yes),
             Event::Notes(l) => self.import_notes(l),
             Event::SaveTo(h) => self.save_to(h),
+            Event::ImportFrom(h, name) => self.send_import(h, name),
             Event::Back => self.back(),
             Event::Problem(m) => self.toast(&m),
             Event::Network => {
+                self.away.set(0);
                 self.pause.set((0, 0));
                 self.sync_if_wanted();
             }
@@ -1082,12 +1176,17 @@ impl Ctl {
             .collect();
         types.sort_by_key(|e| std::cmp::Reverse(e.count));
         ui.set_types(model(
-            types.iter().take(6).map(|e| pick_item(e, false)).collect(),
+            types
+                .iter()
+                .take(self.home_length())
+                .map(|e| pick_item(e, false))
+                .collect(),
         ));
         let rows = v.docs.iter().map(|d| self.doc_row(d)).collect::<Vec<_>>();
         ui.set_doc_count(rows.len() as i32);
         let revs = v.docs.iter().map(|d| (d.id, d.thumb.clone())).collect();
         self.docs.set(rows, revs, &v.root);
+        self.show_ticked();
         let chips: Vec<ViewChip> = v
             .views
             .iter()
@@ -1106,9 +1205,21 @@ impl Ctl {
             .zip(&v.views)
             .filter(|(c, w)| c.usable && (w.0.front || !marked))
             .map(|(c, _)| c.clone());
-        ui.set_front_views(model(front.take(6).collect()));
+        ui.set_front_views(model(front.take(self.home_length()).collect()));
         ui.set_views(model(chips));
         self.show_desk(&v.deadlines, &v.recent);
+        let desk = self.desk_ui();
+        let has = [
+            desk.get_home_deadlines() && !v.deadlines.is_empty(),
+            desk.get_home_views() && !v.views.is_empty(),
+            desk.get_home_types() && ui.get_types().row_count() > 0,
+            desk.get_home_recent() && !v.recent.is_empty(),
+        ];
+        desk.set_home_parts(model(
+            (self.home_order().into_iter())
+                .filter(|p| has[*p as usize])
+                .collect(),
+        ));
         ui.set_library_empty(v.counts.docs == 0);
         self.show_filter();
 
@@ -1247,12 +1358,16 @@ impl Ctl {
             on_phone: d.on_phone,
             keep: d.keep,
             pending: d.pending,
+            more: d.more.as_str().into(),
+            ticked: false,
         }
     }
 
     fn name(&self, kind: &'static str, id: Option<i64>, none: &str) -> String {
         match id {
             None => none.into(),
+            // a filter for documents without one
+            Some(0) => "None".into(),
             Some(i) => self
                 .names
                 .borrow()
@@ -1288,6 +1403,7 @@ impl Ctl {
         }
         let f = Filter {
             text: String::new(),
+            found: None,
             ..self.filter.borrow().clone()
         };
         if let Ok(f) = serde_json::to_string(&f) {
@@ -1319,7 +1435,9 @@ impl Ctl {
                 .iter()
                 .any(|v| v.id as i64 == id && v.usable);
         if !usable {
-            self.toast("This view has a condition that only the web interface can apply.");
+            self.toast(
+                "Only the server can tell what is in this view. It comes with the next sync.",
+            );
             return false;
         }
         self.show_only(|f| f.view = (id != 0).then_some(id));
@@ -1338,7 +1456,23 @@ impl Ctl {
             (None, Some(_)) => "View".into(),
             _ => "All documents".into(),
         });
-        ui.set_order_name(["Date", "Added", "Title"][f.order as usize].into());
+        ui.set_order_name(
+            [
+                "Date",
+                "Added",
+                "Title",
+                "Changed",
+                "Correspondent",
+                "Type",
+                "Storage path",
+                "Number",
+                "Pages",
+                "Best match",
+            ][f.order as usize]
+                .into(),
+        );
+        ui.set_filter_without(self.tag_names(&f.without, "Any"));
+        ui.set_filter_untagged(f.untagged);
         ui.set_filter_tags(self.tag_names(&f.tags, "Any"));
         ui.set_filter_correspondent(self.name("correspondents", f.correspondent, "Any").into());
         ui.set_filter_type(self.name("document_types", f.document_type, "Any").into());
@@ -1351,6 +1485,8 @@ impl Ctl {
             util::span(q, &today).is_some_and(|(a, b)| (a, b) == (f.from.clone(), f.to.clone()))
         });
         ui.set_filter_quick(quick.copied().unwrap_or("").into());
+        drop(f);
+        ui.set_filter_field(self.filter_field_name().into());
     }
 
     /// Write the filter's dates into their fields; not while they are being typed.
@@ -1382,6 +1518,7 @@ impl Ctl {
             "to" => ui.get_filter_to(),
             "edit" => ui.get_edit_date(),
             "file" => self.app.global::<crate::Desk>().get_file_date(),
+            "panel" => (self.day_for.borrow().as_ref()).map_or("".into(), |d| d.0.as_str().into()),
             _ => ui.get_scan_date(),
         }
         .to_string()
@@ -1426,6 +1563,11 @@ impl Ctl {
             "from" => self.change_filter(|f| f.from = day),
             "to" => self.change_filter(|f| f.to = day),
             "edit" => ui.set_edit_date(day.into()),
+            "panel" => {
+                if let Some((_, done)) = self.day_for.take() {
+                    done(self, day);
+                }
+            }
             "file" => {
                 self.desk.about.borrow_mut().created = Some(day).filter(|d| !d.is_empty());
                 self.show_file_about();
@@ -1497,6 +1639,12 @@ impl Ctl {
                 ),
                 "file-tags" => (PickFor::FileTags, "Tags", "tags", n.tags.clone()),
                 "up-tags" => (PickFor::UpTags, "Tags", "tags", up.tags),
+                "filter-without" => (
+                    PickFor::FilterWithout,
+                    "Without these tags",
+                    "tags",
+                    f.without.clone(),
+                ),
                 "receipt-tags" => (PickFor::ReceiptTags, "Tags", "tags", self.receipt_tags()),
                 "emergency" => (PickFor::Emergency, "Tag", "tags", vec![]),
                 "file-correspondent" | "up-correspondent" => {
@@ -1545,6 +1693,11 @@ impl Ctl {
         let ui = self.ui();
         ui.set_pick_title(title.into());
         let many = kind == "tags" && what != PickFor::Emergency;
+        // here "None" is a condition of its own, and no condition is chosen by clearing the field
+        let filter = matches!(
+            what,
+            PickFor::FilterCorrespondent | PickFor::FilterType | PickFor::FilterStorage
+        );
         ui.set_pick_many(many);
         ui.set_pick_query("".into());
         self.with_store(
@@ -1557,7 +1710,7 @@ impl Ctl {
                         0,
                         Entity {
                             id: 0,
-                            name: "None".into(),
+                            name: if filter { "Without one" } else { "None" }.into(),
                             color: String::new(),
                             count: 0,
                             inbox: false,
@@ -1580,17 +1733,25 @@ impl Ctl {
                 .iter()
                 .filter(|e| e.name.to_lowercase().contains(q.trim()))
                 .map(|e| {
-                    pick_item(
-                        e,
-                        p.chosen.contains(&e.id) || (e.id == 0 && p.chosen.is_empty()),
-                    )
+                    let none = e.id == 0
+                        && p.chosen.is_empty()
+                        && !matches!(
+                            p.what,
+                            PickFor::Panel
+                                | PickFor::FilterCorrespondent
+                                | PickFor::FilterType
+                                | PickFor::FilterStorage
+                        );
+                    pick_item(e, p.chosen.contains(&e.id) || none)
                 })
                 .collect();
             ui.set_pick_items(model(items));
             // not for filters, where a new one would match nothing, and not for storage paths
             let creates = !matches!(
                 p.what,
-                PickFor::FilterTags
+                PickFor::Panel
+                    | PickFor::FilterWithout
+                    | PickFor::FilterTags
                     | PickFor::FilterCorrespondent
                     | PickFor::FilterType
                     | PickFor::FilterStorage
@@ -1611,9 +1772,23 @@ impl Ctl {
     /// Make what was typed on the server, and choose it.
     fn create_pick(self: &Rc<Self>) {
         let kind = match self.pick.borrow().as_ref().map(|p| p.what) {
-            Some(PickFor::EditTags | PickFor::ScanTags) => "tags",
-            Some(PickFor::EditCorrespondent | PickFor::ScanCorrespondent) => "correspondents",
-            Some(PickFor::EditType | PickFor::ScanType) => "document_types",
+            Some(
+                PickFor::EditTags
+                | PickFor::ScanTags
+                | PickFor::FileTags
+                | PickFor::UpTags
+                | PickFor::ReceiptTags
+                | PickFor::Emergency,
+            ) => "tags",
+            Some(
+                PickFor::EditCorrespondent
+                | PickFor::ScanCorrespondent
+                | PickFor::FileCorrespondent
+                | PickFor::UpCorrespondent,
+            ) => "correspondents",
+            Some(PickFor::EditType | PickFor::ScanType | PickFor::FileType | PickFor::UpType) => {
+                "document_types"
+            }
             _ => return,
         };
         if self.phone.network().is_none() {
@@ -1654,8 +1829,15 @@ impl Ctl {
     fn toggle_pick(self: &Rc<Self>, id: i64) {
         let many = self.ui().get_pick_many();
         if let Some(p) = &mut *self.pick.borrow_mut() {
+            let filter = matches!(
+                p.what,
+                PickFor::Panel
+                    | PickFor::FilterCorrespondent
+                    | PickFor::FilterType
+                    | PickFor::FilterStorage
+            );
             if !many {
-                p.chosen = if id == 0 { vec![] } else { vec![id] };
+                p.chosen = if id == 0 && !filter { vec![] } else { vec![id] };
             } else if let Some(i) = p.chosen.iter().position(|x| *x == id) {
                 p.chosen.remove(i);
             } else {
@@ -1671,6 +1853,7 @@ impl Ctl {
 
     fn close_pick(self: &Rc<Self>, apply: bool) {
         self.ui().set_pick_open(false);
+        let chosen = self.boards.chosen.take();
         let Some(p) = self.pick.borrow_mut().take().filter(|_| apply) else {
             return;
         };
@@ -1694,6 +1877,13 @@ impl Ctl {
             PickFor::UpType => self.change_defaults(|a, _| a.document_type = one),
             PickFor::ReceiptTags => self.change_defaults(|_, r| *r = p.chosen),
             PickFor::Emergency => self.set_emergency_tag(one),
+            PickFor::FilterWithout => self.change_filter(|f| f.without = p.chosen),
+            PickFor::Panel => {
+                if let Some(f) = chosen {
+                    f(self, p.chosen);
+                }
+                return;
+            }
         }
         self.show_file_about();
         self.show_edit();
@@ -1710,7 +1900,9 @@ impl Ctl {
         ui.set_doc_tab(0);
         self.load_detail(id);
         ui.set_page(Page::Document);
+        self.show_place(id);
         self.fetch_and_show(id);
+        self.look_closer(id);
     }
 
     fn reset_view(&self) {
@@ -1795,7 +1987,8 @@ impl Ctl {
             .iter()
             .any(|t| names.get(&("tags", *t)).is_some_and(|e| e.inbox));
         ui.set_doc_in_inbox(inbox && d.can_change);
-        ui.set_doc_tags(model(
+        ui.set_doc_tags(fresh(
+            ui.get_doc_tags(),
             d.doc
                 .tags
                 .iter()
@@ -1816,6 +2009,10 @@ impl Ctl {
                 self.name("document_types", d.doc.document_type, "–"),
             ),
         ];
+        facts.push((
+            "Storage path".into(),
+            self.name("storage_paths", d.raw["storage_path"].as_i64(), "–"),
+        ));
         if let Some(n) = d.doc.asn {
             facts.push(("Archive serial number".into(), n.to_string()));
         }
@@ -1831,19 +2028,23 @@ impl Ctl {
                 .map_or("Only details and text".into(), util::human_size),
         ));
         facts.retain(|(_, v)| v != "–");
-        ui.set_doc_facts(model(
+        ui.set_doc_facts(fresh(
+            ui.get_doc_facts(),
             facts
                 .into_iter()
                 .map(|(n, v)| Pair {
                     name: n.into(),
                     value: v.into(),
+                    id: 0,
                 })
                 .collect(),
         ));
-        ui.set_doc_notes(model(
+        ui.set_doc_notes(fresh(
+            ui.get_doc_notes(),
             d.notes
                 .iter()
                 .map(|n| Pair {
+                    id: n.id as i32,
                     name: n.text.as_str().into(),
                     value: match (n.pending, n.user.as_str()) {
                         (true, _) => "Not sent yet".into(),
@@ -1854,6 +2055,9 @@ impl Ctl {
                 .collect(),
         ));
         *self.detail.borrow_mut() = Some(d);
+        self.show_suggestions();
+        self.show_proposal();
+        self.show_working();
     }
 
     fn toggle_keep(self: &Rc<Self>) {
@@ -1953,17 +2157,22 @@ impl Ctl {
         let Shown::Doc(id) = self.shown.get() else {
             return;
         };
+        let remove = move |c: &Rc<Ctl>| {
+            c.pages.close();
+            c.shown.set(Shown::Nothing);
+            c.go(c.tab.get());
+            c.with_store(move |s| s.delete_doc(id), |c, r| c.after_edit(r));
+        };
+        if (self.engine.store()).is_ok_and(|s| !s.flag("ask_trash", true)) {
+            remove(self);
+            return self.toast("Moved to the trash.");
+        }
         self.ask(
             "Move to trash?",
             "The document can be brought back from the trash, in the settings.",
             "Move to trash",
             true,
-            move |c| {
-                c.pages.close();
-                c.shown.set(Shown::Nothing);
-                c.go(c.tab.get());
-                c.with_store(move |s| s.delete_doc(id), |c, r| c.after_edit(r));
-            },
+            remove,
         );
     }
 
@@ -1983,10 +2192,17 @@ impl Ctl {
     }
 
     fn start_edit(self: &Rc<Self>) {
-        let Some(d) = self.detail.borrow().as_ref().map(|d| d.doc.clone()) else {
+        let Some((d, raw)) =
+            (self.detail.borrow().as_ref()).map(|d| (d.doc.clone(), d.raw.clone()))
+        else {
             return;
         };
         let e = Edit {
+            storage_path: raw["storage_path"].as_i64(),
+            asn: d.asn.map(|n| n.to_string()).unwrap_or_default(),
+            fields: (raw["custom_fields"].as_array().into_iter().flatten())
+                .filter_map(|f| Some((f["field"].as_i64()?, papers::typed_text(&f["value"]))))
+                .collect(),
             doc: d.id,
             title: d.title,
             date: d.created,
@@ -2014,6 +2230,8 @@ impl Ctl {
                 .into(),
         );
         ui.set_edit_tags(self.tag_names(&e.1.tags, "None"));
+        drop(e);
+        self.show_edit_more();
     }
 
     /// The fields as they are on the screen.
@@ -2033,16 +2251,18 @@ impl Ctl {
             o.correspondent,
             o.document_type,
             ids(&o.tags),
+            (o.storage_path, o.asn, o.fields),
         ) != (
             n.title,
             n.date,
             n.correspondent,
             n.document_type,
             ids(&n.tags),
+            (n.storage_path, n.asn, n.fields),
         )
     }
 
-    fn save_edit(self: &Rc<Self>) {
+    fn save_edit(self: &Rc<Self>, next: bool) {
         let (o, n) = self.edited();
         let ui = self.ui();
         if n.title.is_empty() {
@@ -2067,7 +2287,33 @@ impl Ctl {
         if o.document_type != n.document_type {
             f.insert("document_type".into(), n.document_type.into());
         }
+        if o.storage_path != n.storage_path {
+            f.insert("storage_path".into(), n.storage_path.into());
+        }
+        if o.asn.trim() != n.asn.trim() {
+            let v = match n.asn.trim() {
+                "" => Value::Null,
+                t => match t.parse::<u32>() {
+                    Ok(n) => n.into(),
+                    Err(_) => {
+                        return ui.set_edit_error(
+                            "The archive serial number must be a whole number.".into(),
+                        );
+                    }
+                },
+            };
+            f.insert("archive_serial_number".into(), v);
+        }
+        if o.fields != n.fields {
+            match self.edited_fields(&n.fields) {
+                Ok(v) => {
+                    f.insert("custom_fields".into(), v);
+                }
+                Err(e) => return ui.set_edit_error(e.into()),
+            }
+        }
         ui.set_page(Page::Document);
+        let after = next.then(|| self.neighbour(n.doc, 1)).flatten();
         let marks: Vec<i64> = self
             .kind("tags")
             .iter()
@@ -2091,7 +2337,12 @@ impl Ctl {
                 tags.extend(n.tags.iter().filter(|t| !o.tags.contains(t)));
                 s.edit_tags(n.doc, &tags)
             },
-            |c, r| c.after_edit(r),
+            move |c, r| {
+                c.after_edit(r);
+                if let Some(id) = after {
+                    c.open_doc(id);
+                }
+            },
         );
     }
 
@@ -2323,6 +2574,9 @@ impl Ctl {
         ui.set_corner_tab(tab);
         if tab != 1 {
             return;
+        }
+        if ui.get_corner_server() {
+            return self.show_cut();
         }
         let Some(p) = self.corner_page() else {
             ui.set_corner_tab(0);
@@ -2839,6 +3093,11 @@ impl Ctl {
                 .into(),
         );
         self.load_desk_settings(s);
+        let n = |k: &str| s.get(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        util::write_dates(n("date_format"), n("time_format") == 1);
+        self.app
+            .global::<Theme>()
+            .set_hue(n("accent").min(8) as i32);
         self.apply_theme();
     }
 
@@ -3203,11 +3462,17 @@ impl Snapshot {
             backup_error: s.get("backup_error"),
             // those just missed are the most urgent
             deadlines: {
-                let mut l = s.deadlines(&util::add_days(&util::today(), -14))?;
-                l.truncate(6);
+                let n = |k: &str, d: i32| s.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+                let mut l =
+                    s.deadlines(&util::add_days(&util::today(), -n("deadline-missed", 14)))?;
+                l.truncate(n("home-length", 5) as usize);
                 l
             },
-            recent: s.recent(5)?,
+            recent: s.recent(
+                s.get("home-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(5),
+            )?,
         })
     }
 }

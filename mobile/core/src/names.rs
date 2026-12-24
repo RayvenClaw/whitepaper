@@ -33,6 +33,21 @@ fn plain(c: char) -> [Option<char>; 2] {
     }
 }
 
+/// A word without upper case and accents, as the search index of the app has it.
+#[allow(dead_code)] // the server has no use for it
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            // two letters for sorting, one for searching
+            'ß' | 'ẞ' => [Some('ß'), None],
+            'æ' | 'Æ' => [Some('æ'), None],
+            'œ' | 'Œ' => [Some('œ'), None],
+            c => plain(c),
+        })
+        .flatten()
+        .collect()
+}
+
 /// Upper and lower case and accents make no difference ("Österreich" stands between "Orange" and "Otto"),
 /// and numbers count by their value ("Invoice 2" comes before "Invoice 10").
 pub fn compare(a: &str, b: &str) -> Ordering {

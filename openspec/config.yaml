@@ -31,3 +31,18 @@ skillsScope: project
 #     archive:
 #       guidance:
 #         - Summarize the archive outcome before finishing
+
+context: |
+  Everything that works in the web UI must work in the mobile app and be possible to do from there. The full rule, its
+  few exceptions and how it is checked: openspec/project.md, "Rule: the app can do what the web UI can".
+rules:
+  proposal:
+    - If the web UI gains or changes something, list the same for the mobile app under What Changes.
+  specs:
+    - A requirement for the web UI needs its counterpart for the mobile app, with a scenario of its own.
+  tasks:
+    - A task for the web UI is followed by one for the mobile app, verified by frontend/src/parity.test.ts and a step in mobile/app/tests/manage.rs.
+operations:
+  apply:
+    guidance:
+      - A change that touches the web UI is not done before `npm test` in frontend passes, which compares it with the mobile app. Build what is missing in mobile/; do not excuse it in mobile/parity.json.
