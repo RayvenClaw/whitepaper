@@ -11,6 +11,7 @@ import android.graphics.Bitmap;
 import android.graphics.ImageDecoder;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
+import android.hardware.display.DisplayManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
@@ -19,6 +20,7 @@ import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.provider.DocumentsContract.Document;
 import android.provider.OpenableColumns;
+import android.view.Display;
 import android.view.WindowManager;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -59,6 +61,7 @@ public final class MainActivity extends NativeActivity {
             p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
             getWindow().setAttributes(p);
         }
+        smooth();
         // on a re-creation the intent is the old one, already handled
         if (state == null) shared(getIntent());
         network = new ConnectivityManager.NetworkCallback() {
@@ -86,6 +89,19 @@ public final class MainActivity extends NativeActivity {
     protected void onPause() {
         Bridge.event("paused", "");
         super.onPause();
+    }
+
+    /** As many pictures a second as the screen can show; some phones give an app like this one only 60. */
+    private void smooth() {
+        Display d = getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+        Display.Mode now = d.getMode(), best = now;
+        for (Display.Mode m : d.getSupportedModes()) {
+            boolean same = m.getPhysicalWidth() == now.getPhysicalWidth() && m.getPhysicalHeight() == now.getPhysicalHeight();
+            if (same && m.getRefreshRate() > best.getRefreshRate()) best = m;
+        }
+        WindowManager.LayoutParams p = getWindow().getAttributes();
+        p.preferredDisplayModeId = best.getModeId();
+        getWindow().setAttributes(p);
     }
 
     void secure() {

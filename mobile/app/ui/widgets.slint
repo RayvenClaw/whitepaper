@@ -38,6 +38,24 @@ export global Theme {
     out property <length> pad: 16px;
 }
 
+// How things move: soon there, and coming gently to rest. With "Remove animations" in the phone's settings nothing
+// moves; Slint sees to that by itself.
+export global Motion {
+    // something answers to the finger on it
+    out property <duration> touch: 90ms;
+    // a part of a page changes
+    out property <duration> state: 200ms;
+    // a page, a sheet or a question comes, and goes
+    out property <duration> come: 280ms;
+    out property <duration> go: 200ms;
+    out property <easing> rest: cubic-bezier(0.2, 0, 0, 1);
+    // for what is on the screen already when it begins to move
+    out property <easing> settle: cubic-bezier(0.1, 0.5, 0.2, 1);
+}
+
+// What is free on each side of the glass for the camera, the bars and the keyboard.
+export struct Room { left: length, right: length, top: length, bottom: length }
+
 export global Icons {
     out property <image> back: @image-url("icons/back.svg");
     out property <image> search: @image-url("icons/search.svg");
@@ -96,6 +114,15 @@ export global Typing {
     pure callback stray(/* text before the edit */ string, /* and after it */ string, /* left */ string) -> bool;
 }
 
+// What points at the screen: a finger, or a mouse or pen in the air above it. The latter are seen by a TouchArea around others
+// just like fingers (see Watch), and only the one that is pointed at is told the difference.
+export global Pointer {
+    in-out property <bool> hovers;
+}
+export component Tap inherits TouchArea {
+    pointer-event(e) => { if (e.kind != PointerEventKind.cancel) { Pointer.hovers = e.touch-finger-id == 0; } }
+}
+
 export component Label inherits Text {
     color: Theme.text;
     font-size: 1rem;
@@ -130,7 +157,8 @@ export component IconButton inherits Rectangle {
     width: Theme.control;
     height: Theme.control;
     border-radius: self.width / 2;
-    background: ta.pressed ? Theme.pressed : transparent;
+    background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
+    animate background { duration: Motion.touch; }
     opacity: root.enabled ? 1 : 0.35;
     accessible-role: button;
     accessible-label: root.label;
@@ -146,7 +174,7 @@ export component IconButton inherits Rectangle {
         background: Theme.accent;
         b := Text { text: root.badge; color: Theme.accent-contrast; font-size: 11px; font-weight: 700; }
     }
-    ta := TouchArea {
+    ta := Tap {
         enabled: root.enabled;
         clicked => { root.clicked(); }
     }
@@ -166,7 +194,9 @@ export component Button inherits Rectangle {
     vertical-stretch: 0;
     border-radius: self.height / 2;
     background: root.primary ? (ta.pressed ? Theme.accent.darker(20%) : Theme.accent) : ta.pressed ? Theme.pressed : root.danger ? Theme.danger-bg : Theme.accent-soft;
+    animate background { duration: Motion.touch; }
     opacity: root.enabled ? 1 : 0.45;
+    animate opacity { duration: Motion.state; }
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: root.enabled;
@@ -190,7 +220,7 @@ export component Button inherits Rectangle {
             overflow: elide;
         }
     }
-    ta := TouchArea {
+    ta := Tap {
         enabled: root.enabled;
         clicked => { root.clicked(); }
     }
@@ -220,6 +250,7 @@ export component Field inherits VerticalLayout {
             border-radius: Theme.radius;
             border-width: root.plain ? 0px : input.has-focus ? 2px : 1px;
             border-color: input.has-focus ? Theme.accent : Theme.border-control;
+            animate border-color { duration: Motion.touch; }
             clip: true;
         TouchArea { clicked => { input.focus(); } }
         if input.text == "" && input.preedit-text == "": Text {
@@ -314,6 +345,7 @@ export component Area inherits Rectangle {
         border-radius: Theme.radius;
         border-width: input.has-focus ? 2px : 1px;
         border-color: input.has-focus ? Theme.accent : Theme.border-control;
+        animate border-color { duration: Motion.touch; }
         TouchArea { clicked => { input.focus(); } }
         if input.text == "" && input.preedit-text == "": Text {
             x: 14px;
@@ -386,12 +418,13 @@ export component NavRow inherits Rectangle {
     callback remove;
     min-height: 60px;
     border-radius: 8px;
-    background: ta.pressed ? Theme.pressed : transparent;
+    background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
+    animate background { duration: Motion.touch; }
     accessible-role: button;
     accessible-label: root.label;
     accessible-value: root.hint;
     accessible-action-default => { ta.clicked(); }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := Tap { clicked => { root.clicked(); } }
     HorizontalLayout {
         padding-top: 8px;
         padding-bottom: 8px;
@@ -426,12 +459,13 @@ export component PickField inherits Rectangle {
     border-radius: Theme.radius;
     border-width: 1px;
     border-color: Theme.border-control;
-    background: ta.pressed ? Theme.pressed : transparent;
+    background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
+    animate background { duration: Motion.touch; }
     accessible-role: button;
     accessible-label: root.label;
     accessible-value: root.value;
     accessible-action-default => { ta.clicked(); }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := Tap { clicked => { root.clicked(); } }
     HorizontalLayout {
         padding-left: 12px;
         spacing: root.compact ? 8px : 12px;
@@ -463,6 +497,7 @@ export component Chip inherits Rectangle {
     width: min(230px, l.preferred-width);
     border-radius: self.height / 2;
     background: ta.pressed ? Theme.pressed : root.active ? Theme.accent-soft : Theme.surface-2;
+    animate background { duration: Motion.touch; }
     accessible-role: button;
     accessible-label: root.label;
     accessible-checkable: true;
@@ -476,7 +511,7 @@ export component Chip inherits Rectangle {
         Text { text: root.text; color: root.active ? Theme.accent-text : Theme.text; font-size: min(0.875rem, 18px); font-weight: 500; vertical-alignment: center; overflow: elide; }
         if root.more: VerticalLayout { alignment: center; Icon { width: 16px; height: 16px; source: Icons.down; tint: Theme.muted; } }
     }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := Tap { clicked => { root.clicked(); } }
 }
 
 export component Toggle inherits Rectangle {
@@ -507,6 +542,7 @@ export component Toggle inherits Rectangle {
                 height: 28px;
                 border-radius: 14px;
                 background: root.checked ? Theme.accent : Theme.surface-2;
+                animate background { duration: Motion.state; }
                 border-width: root.checked ? 0px : 2px;
                 border-color: Theme.border-control;
                 Rectangle {
@@ -515,12 +551,13 @@ export component Toggle inherits Rectangle {
                     height: self.width;
                     border-radius: self.width / 2;
                     background: root.checked ? Theme.accent-contrast : Theme.border-control;
-                    animate x { duration: 120ms; }
+                    animate x, width { duration: Motion.state; easing: Motion.rest; }
+                    animate background { duration: Motion.state; }
                 }
             }
         }
     }
-    ta := TouchArea { clicked => { root.toggled(!root.checked); } }
+    ta := Tap { clicked => { root.toggled(!root.checked); } }
 }
 
 export component Choice inherits Rectangle {
@@ -546,7 +583,14 @@ export component Choice inherits Rectangle {
                 border-radius: 11px;
                 border-width: 2px;
                 border-color: root.checked ? Theme.accent : Theme.border-control;
-                if root.checked: Rectangle { width: 12px; height: 12px; border-radius: 6px; background: Theme.accent; }
+                animate border-color { duration: Motion.state; }
+                Rectangle {
+                    width: root.checked ? 12px : 0px;
+                    height: self.width;
+                    border-radius: self.width / 2;
+                    background: Theme.accent;
+                    animate width { duration: Motion.state; easing: Motion.rest; }
+                }
             }
         }
         VerticalLayout {
@@ -556,7 +600,7 @@ export component Choice inherits Rectangle {
             if root.hint != "": Muted { text: root.hint; }
         }
     }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := Tap { clicked => { root.clicked(); } }
 }
 
 export component Segments inherits Rectangle {
@@ -567,15 +611,21 @@ export component Segments inherits Rectangle {
     vertical-stretch: 0;
     border-radius: self.height / 2;
     background: Theme.surface-2;
+    property <length> step: (self.width - 4px) / max(1, root.options.length);
+    Rectangle {
+        x: 4px + root.current * root.step;
+        y: 4px;
+        width: root.step - 4px;
+        height: parent.height - 8px;
+        border-radius: self.height / 2;
+        background: Theme.accent-soft;
+        animate x { duration: Motion.state; easing: Motion.rest; }
+    }
     HorizontalLayout {
         padding: 4px;
         spacing: 4px;
         for o[i] in root.options: Rectangle {
             horizontal-stretch: 1;
-            border-radius: self.height / 2;
-            background: i == root.current ? Theme.accent-soft : transparent;
-            border-width: 0px;
-            border-color: Theme.border;
             accessible-role: tab;
             accessible-label: o;
             accessible-item-selected: i == root.current;
@@ -585,11 +635,12 @@ export component Segments inherits Rectangle {
                 width: parent.width;
                 horizontal-alignment: center;
                 color: i == root.current ? Theme.accent-text : Theme.muted;
+                animate color { duration: Motion.state; }
                 font-size: 0.9375rem;
                 font-weight: i == root.current ? 600 : 400;
                 overflow: elide;
             }
-            ta := TouchArea { clicked => { root.selected(i); } }
+            ta := Tap { clicked => { root.selected(i); } }
         }
     }
 }
@@ -614,12 +665,13 @@ export component LinkRow inherits Rectangle {
     callback clear;
     min-height: Theme.control;
     vertical-stretch: 0;
-    background: ta.pressed ? Theme.pressed : transparent;
+    background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
+    animate background { duration: Motion.touch; }
     accessible-role: button;
     accessible-label: root.text;
     accessible-value: root.value;
     accessible-action-default => { ta.clicked(); }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := Tap { clicked => { root.clicked(); } }
     HorizontalLayout {
         spacing: 8px;
         VerticalLayout {
@@ -687,10 +739,299 @@ export component TopBar inherits Rectangle {
     }
 }
 
+// Something is on its way: a line that runs below the title, or fills as far as it is known how much is left. It takes its
+// place always, so that nothing jumps, and is seen only if it takes longer than a moment.
+export component BusyLine inherits Rectangle {
+    in property <bool> on;
+    in property <float> share: -1;
+    property <bool> seen;
+    height: 3px;
+    vertical-stretch: 0;
+    clip: true;
+    changed on => { if (!root.on) { root.seen = false; } }
+    Timer { interval: 150ms; running: root.on && !root.seen; triggered => { root.seen = true; } }
+    if root.on && root.seen: Rectangle {
+        property <float> wave: mod(animation-tick() / 1.4s, 1);
+        x: root.share >= 0 ? 0px : (parent.width + self.width) * self.wave - self.width;
+        width: root.share >= 0 ? parent.width * root.share : parent.width * 0.3;
+        background: Theme.accent;
+        border-radius: 1.5px;
+    }
+}
+
+component HeaderButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    callback clicked;
+    width: max(80px, h.preferred-width + 32px);
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { ta.clicked(); }
+    h := Text { text: root.text; color: Theme.on-header; opacity: ta.pressed ? 0.6 : 1; font-size: min(0.9375rem, 19px); font-weight: 600; }
+    ta := Tap { clicked => { root.clicked(); } }
+}
+
+// The way from 0 to 1 and back again, for what comes and goes. The first picture of something new takes longest, and an
+// animation by the clock would jump over most of its way meanwhile. So a picture counts for a thirtieth of a second at most.
+export component Way inherits Rectangle {
+    in property <bool> there: true;
+    in property <duration> come: Motion.come;
+    in property <duration> go: Motion.go;
+    // for what is on the screen already when it begins to move: it is off at once
+    in property <bool> off-at-once;
+    out property <float> at;
+    property <float> from;
+    property <float> share: 1;
+    property <duration> last;
+    property <duration> clock: root.share < 1 ? animation-tick() : 0ms;
+    // tells whether the phone wants animations: with them it is not there yet right after it was sent off
+    property <float> probe;
+    animate probe { duration: 1s; }
+    width: 0px;
+    height: 0px;
+    init => { root.at = root.there ? 1 : 0; }
+    function leave() {
+        let probed = root.probe + 1;
+        root.probe = probed;
+        root.from = root.at;
+        root.last = animation-tick();
+        root.share = 0;
+        if (root.probe == probed || (root.there ? root.come : root.go) <= 0ms) {
+            root.share = 1;
+            root.at = root.there ? 1 : 0;
+        }
+    }
+    // from the beginning once more
+    public function again() {
+        root.at = 0;
+        root.leave();
+    }
+    changed there => { root.leave(); }
+    changed clock => {
+        if (root.share < 1) {
+            root.share = min(1, root.share + clamp(root.clock - root.last, 0ms, 34ms) / (root.there ? root.come : root.go));
+            root.last = root.clock;
+            let left = 1 - root.share;
+            // slowly, quickly and gently to rest, or without the slow beginning
+            let way = root.off-at-once ? 1 - left * left * left : 1 - pow(left, 6) * (1 + 6 * root.share);
+            root.at = root.share == 1 ? (root.there ? 1 : 0) : root.from + ((root.there ? 1 : 0) - root.from) * way;
+        }
+    }
+}
+
+// Sees what a finger does on what lies in it, and leaves the finger to that. A SwipeGestureHandler in this place holds back every
+// press for a tenth of a second: a list in it begins to move late, and a quick flick does nothing, or opens what it began on.
+export component Watch inherits Tap {
+    // a finger is there, and how far it has come since
+    out property <bool> down;
+    out property <length> right: root.down ? self.mouse-x - root.from-x : 0px;
+    out property <length> below: root.down ? self.mouse-y - root.from-y : 0px;
+    // where it came, and when
+    out property <length> from-x;
+    out property <length> from-y;
+    out property <duration> since;
+    callback came;
+    // it leaves now: how far it has come is still known
+    callback left;
+    property <length> last-x;
+    property <length> last-y;
+    function begin() {
+        root.last-x = self.mouse-x;
+        root.last-y = self.mouse-y;
+        root.from-x = self.mouse-x;
+        root.from-y = self.mouse-y;
+        root.since = animation-tick();
+        root.down = true;
+        root.came();
+    }
+    function follow() {
+        // no finger is that fast: this one was lifted, and another one is still there
+        if (root.down && (abs(self.mouse-x - root.last-x) > 120px || abs(self.mouse-y - root.last-y) > 120px)) { root.begin(); }
+        root.last-x = self.mouse-x;
+        root.last-y = self.mouse-y;
+    }
+    changed mouse-x => { root.follow(); }
+    changed mouse-y => { root.follow(); }
+    property <bool> finger: self.has-hover && !Pointer.hovers;
+    changed finger => {
+        if (root.finger) {
+            root.begin();
+        } else if (root.down) {
+            // a mouse that comes after the finger does not finish what that began
+            if (!Pointer.hovers) { root.left(); }
+            root.down = false;
+        }
+    }
+    // it was there for a moment only
+    public pure function quick() -> bool { return animation-tick() - root.since < 250ms; }
+}
+
+// A list of which only the rows on the screen exist. The compiler knows it by its name and these properties; the one of the
+// widget style keeps room for scroll bars, and cannot be held still while a row is pushed aside.
+export component ListView inherits Flickable {
+    out property <length> visible-width: self.width;
+    out property <length> visible-height: self.height;
+    public function ensure-row-visible(row: int, behavior: ScrollBehavior) { }
+}
+
+// Slides in from below; the page behind it stays visible at the top. It goes when it is pulled down.
+export component BottomSheet inherits Rectangle {
+    in property <Room> room;
+    // 0: gone, 1: there
+    in property <float> at;
+    // not on its way out
+    in property <bool> open: true;
+    in property <string> title;
+    in property <bool> tall;
+    // with a coloured header: what it says on both sides
+    in property <string> left;
+    in property <string> right;
+    // what can be scrolled in it is at its beginning
+    in property <bool> at-top: true;
+    // the height there is for it and what is above it
+    out property <length> space: self.height - root.room.top - root.room.bottom;
+    callback left-clicked;
+    callback close;
+    // how far a finger has pulled it down
+    property <length> pulled;
+    property <duration> pace;
+    animate pulled { duration: root.pace; easing: Motion.settle; }
+    changed open => { if (root.open) { root.pace = Motion.go; root.pulled = 0px; } }
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay.transparentize(1 - root.at * (1 - 0.7 * min(1, root.pulled / panel.height)));
+    Watch {
+        width: 100%;
+        height: 100%;
+        // by its title always, elsewhere only if there was nothing to scroll back to
+        property <bool> holds;
+        property <bool> pulls;
+        came => {
+            self.holds = root.open && self.from-y > panel.y && (root.at-top || self.from-y < panel.y + 60px);
+            self.pulls = false;
+        }
+        changed below => {
+            if (self.down && self.holds && self.below > 8px && self.below > abs(self.right)) { self.pulls = true; }
+            if (self.down && self.pulls) {
+                root.pace = 0ms;
+                root.pulled = max(0px, self.below);
+            }
+        }
+        left => {
+            // far enough, or thrown
+            if (self.pulls && (root.pulled > min(140px, panel.height * 0.3) || (root.pulled > 30px && self.quick()))) {
+                root.close();
+            } else if (self.pulls) {
+                root.pace = Motion.go;
+                root.pulled = 0px;
+            }
+        }
+        TouchArea { clicked => { root.close(); } }
+        panel := Rectangle {
+            property <length> most: root.space - 64px;
+            x: root.room.left + (root.width - root.room.left - root.room.right - self.width) / 2;
+            y: root.height - (self.height - root.pulled) * root.at;
+            width: min(root.width - root.room.left - root.room.right, 560px);
+            // it goes on to the edge of the glass
+            height: (root.tall ? self.most : min(self.most, l.preferred-height)) + root.room.bottom;
+            background: Theme.bg;
+            border-top-left-radius: 24px;
+            border-top-right-radius: 24px;
+            clip: true;
+            TouchArea { }
+            l := VerticalLayout {
+                y: 0;
+                height: parent.height - root.room.bottom;
+                if root.right != "": Rectangle {
+                    height: 60px;
+                    background: Theme.header;
+                    border-top-left-radius: 24px;
+                    border-top-right-radius: 24px;
+                    HorizontalLayout {
+                        // it moves along with the finger that pulls the sheet, which is no tap
+                        HeaderButton { text: root.left; label: "Clear all filters"; clicked => { if (root.pulled == 0px) { root.left-clicked(); } } }
+                        Text { horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; overflow: elide; text: root.title; color: Theme.on-header; font-size: min(1.0625rem, 22px); font-weight: 600; accessible-role: text; accessible-label: self.text; }
+                        HeaderButton { text: root.right; label: root.right; clicked => { root.close(); } }
+                    }
+                }
+                if root.right == "": VerticalLayout {
+                    padding-top: 10px;
+                    spacing: 12px;
+                    HorizontalLayout { alignment: center; Rectangle { width: 36px; height: 4px; border-radius: 2px; background: Theme.border-control; } }
+                    HorizontalLayout { padding-left: 20px; padding-bottom: 8px; Heading { text: root.title; font-size: 1.1875rem; } }
+                }
+                @children
+            }
+        }
+    }
+    // what is going takes no more orders
+    if !root.open: TouchArea { }
+}
+
+export component SheetRow inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> hint;
+    in property <string> label: root.text;
+    in property <bool> selected;
+    in property <bool> faint;
+    callback clicked;
+    height: 60px;
+    background: ta.pressed ? Theme.pressed : root.selected ? Theme.accent-soft : Theme.pressed.transparentize(1);
+    animate background { duration: Motion.touch; }
+    opacity: root.faint ? 0.5 : 1;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { ta.clicked(); }
+    ta := Tap { clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 18px;
+        VerticalLayout { alignment: center; Icon { source: root.icon; tint: Theme.accent; } }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Text { text: root.text; color: Theme.text; font-size: 1rem; font-weight: 500; overflow: elide; }
+            if root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: 0.8125rem; overflow: elide; }
+        }
+        if root.selected: VerticalLayout { alignment: center; Icon { source: Icons.check; tint: Theme.accent-text; } }
+    }
+}
+
+// Shows what stands in it anew: it comes a little from the side it lies on, or from below.
+export component Turn inherits Rectangle {
+    // how deep that lies: what is deeper comes from the right
+    out property <int> level;
+    property <int> side;
+    property <length> off: (1 - way.at) * (root.side == 0 ? 14px : 48px);
+    public function turn(level: int) {
+        root.from(level > root.level ? 1 : level < root.level ? -1 : 0);
+        root.level = level;
+    }
+    // 1: from the right, -1: from the left, 0: from below
+    public function from(side: int) {
+        root.side = side;
+        way.again();
+    }
+    way := Way { off-at-once: true; }
+    Rectangle {
+        x: root.off * root.side;
+        y: root.side == 0 ? root.off : 0px;
+        width: parent.width;
+        height: parent.height;
+        // what was there before is gone at once, so it does not begin with nothing
+        opacity: min(1, 0.35 + way.at * 2);
+        @children
+    }
+}
+
 export component Scroll inherits Flickable {
     in property <length> spacing: 12px;
+    // so much longer than the page at least. With a little of it a finger that moves on what cannot be scrolled is no tap.
+    in property <length> slack: 0px;
     content-width: self.width;
-    content-height: max(self.height, l.preferred-height);
+    content-height: max(self.height + root.slack, l.preferred-height);
     l := VerticalLayout {
         width: root.width;
         padding: Theme.pad;

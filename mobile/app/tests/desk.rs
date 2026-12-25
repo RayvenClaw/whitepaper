@@ -20,6 +20,13 @@ fn page(s: &Screen, name: &str) {
     s.stretched(name);
 }
 
+/// Whether to ask before uploading.
+fn details(s: &Screen, ask: bool) {
+    let v = if ask { "1" } else { "0" };
+    let desk = s.ctl.app.global::<Desk>();
+    desk.invoke_set("upload_details".into(), v.into());
+}
+
 /// A photo of an Austrian receipt's QR code.
 fn receipt() -> Vec<u8> {
     const CODE: &str = include_str!("receipt.txt");
@@ -191,18 +198,10 @@ fn everything_beside_the_library() {
     s.tap("Use Energy Company");
     assert!(desk().get_recipient().contains("1020 Vienna"));
     s.ctl.back();
-    s.engine
-        .store()
-        .unwrap()
-        .set("upload_details", "0")
-        .unwrap();
+    details(&s, false);
 
     // ---- files that wait for an answer are not lost ----
-    s.engine
-        .store()
-        .unwrap()
-        .set("upload_details", "1")
-        .unwrap();
+    details(&s, true);
     *s.phone.files.lock().unwrap() = vec![("shared.pdf".into(), b"%PDF-1.4 hello".to_vec())];
     s.tap("Add");
     s.pump(300);
@@ -224,18 +223,10 @@ fn everything_beside_the_library() {
         s.ctl.back();
         s.pump(50);
     }
-    s.engine
-        .store()
-        .unwrap()
-        .set("upload_details", "0")
-        .unwrap();
+    details(&s, false);
 
     // ---- a receipt: its code says it all; also when the app is ended while it asks ----
-    s.engine
-        .store()
-        .unwrap()
-        .set("upload_details", "1")
-        .unwrap();
+    details(&s, true);
     *s.phone.photo.lock().unwrap() = Some(receipt());
     s.tap("Add");
     s.pump(300);
@@ -251,11 +242,7 @@ fn everything_beside_the_library() {
     s.tap("File it");
     s.wait("Receipt 22 Dec 2026, 27,10 €: ");
     s.ctl.back();
-    s.engine
-        .store()
-        .unwrap()
-        .set("upload_details", "0")
-        .unwrap();
+    details(&s, false);
     *s.phone.net.lock().unwrap() = None;
 
     // ---- notes from elsewhere ----

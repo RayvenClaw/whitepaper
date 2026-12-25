@@ -26,6 +26,15 @@ pub enum Shot {
     Code,
 }
 
+/// What a finger is told by a tremble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feel {
+    /// It stayed on something.
+    Held,
+    /// Letting go now does something.
+    Far,
+}
+
 /// Answers to the requests below, and things that happen by themselves.
 #[derive(Debug)]
 pub enum Event {
@@ -107,6 +116,8 @@ pub trait Phone: Send + Sync {
     fn open_link(&self, url: &str) -> Result<()>;
     /// End the app and start it again, for another library.
     fn restart(&self) {}
+    /// A short tremble under the finger: it stayed long enough, or came far enough.
+    fn feel(&self, _what: Feel) {}
     /// Back was pressed on the first screen.
     fn leave(&self);
 }

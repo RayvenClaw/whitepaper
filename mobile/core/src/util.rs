@@ -139,6 +139,13 @@ pub fn month_name(year: i16, month: i8) -> String {
         .unwrap_or_default()
 }
 
+/// `Nov 2026`, of a day or a moment.
+pub fn month(ts: &str) -> String {
+    (ts.get(..10).unwrap_or(ts).parse::<jiff::civil::Date>())
+        .map(|d| d.strftime("%b %Y").to_string())
+        .unwrap_or_default()
+}
+
 /// Year and month `by` months away, within what makes sense for documents.
 pub fn move_month(year: i16, month: i8, by: i32) -> (i16, i8) {
     let n = (year as i32 * 12 + month as i32 - 1 + by).clamp(1900 * 12, 2199 * 12 + 11);

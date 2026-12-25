@@ -98,6 +98,8 @@ pub(super) struct Open {
     typed: std::cell::Cell<bool>,
     pub query: RefCell<String>,
     pub pictures: RefCell<HashMap<String, Option<Image>>>,
+    /// How far it was scrolled when another one was opened on it.
+    top: std::cell::Cell<f32>,
 }
 
 impl Open {
@@ -444,12 +446,15 @@ impl Ctl {
             typed: Default::default(),
             query: Default::default(),
             pictures: Default::default(),
+            top: Default::default(),
         });
         let ui = self.ui();
         if ui.get_page() != Page::Panel {
             self.keep_draft();
             self.boards.stack.borrow_mut().clear();
             self.boards.from.set(Some(ui.get_page()));
+        } else if let Some(o) = self.board() {
+            o.top.set(self.app.global::<Panel>().get_top());
         }
         ui.set_toast("".into());
         ui.set_sheet(Sheet::None);
@@ -460,16 +465,18 @@ impl Ctl {
         o
     }
 
-    /// Another page is on top now: from its beginning.
+    /// Another page is on top now: from its beginning, or where it was left.
     fn new_board(&self) {
         let ui = self.app.global::<Panel>();
-        ui.set_page(ui.get_page() + 1);
+        ui.set_depth(self.boards.stack.borrow().len() as i32);
         // nothing of the page before stays, such as what was typed there
         ui.set_blocks(Default::default());
-        if let Some(o) = self.board() {
+        let o = self.board();
+        if let Some(o) = &o {
             ui.set_query(o.query.borrow().as_str().into());
         }
         self.draw_board();
+        ui.set_top(o.map_or(0.0, |o| o.top.get()));
     }
 
     /// Ask the server again for what the page shows.
@@ -563,8 +570,7 @@ impl Ctl {
         *o.problem.borrow_mut() = what.into();
         self.draw_board();
         // at the top, where it is written
-        let ui = self.app.global::<Panel>();
-        ui.set_page(ui.get_page() + 1);
+        self.app.global::<Panel>().set_top(0.0);
     }
 
     pub(super) fn draw_board(&self) {

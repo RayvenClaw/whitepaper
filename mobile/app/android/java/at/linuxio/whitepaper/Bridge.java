@@ -27,6 +27,7 @@ import android.provider.DocumentsContract.Document;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import android.view.HapticFeedbackConstants;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.lang.ref.WeakReference;
@@ -217,6 +218,12 @@ final class Bridge {
             case "leave": {
                 MainActivity m = activity.get();
                 if (m != null) m.runOnUiThread(() -> m.moveTaskToBack(true));
+                return "";
+            }
+            case "feel": {
+                MainActivity m = activity.get();
+                int what = a.equals("held") ? HapticFeedbackConstants.LONG_PRESS : HapticFeedbackConstants.CLOCK_TICK;
+                if (m != null) m.runOnUiThread(() -> m.getWindow().getDecorView().performHapticFeedback(what));
                 return "";
             }
             case "folder-set":

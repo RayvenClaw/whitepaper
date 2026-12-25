@@ -13,12 +13,14 @@ use std::{
 };
 use whitepaper_mobile_core::{
     names, render,
-    store::{Doc, Entity},
+    store::{Doc, Entity, Order},
     util,
 };
 
 /// Pictures that are kept: about a dozen screens full.
 const CACHED: usize = 150;
+/// How many pixels wide they are: as on the sharpest screens, and no more, as each is kept uncompressed.
+const WIDTH: u32 = 240;
 /// Pictures that wait to be made: more than fit on any screen.
 const WAITING: usize = 24;
 /// More changes than this at once, and the list is drawn anew.
@@ -90,7 +92,6 @@ struct Wanted {
     id: i64,
     rev: Option<String>,
     path: PathBuf,
-    width: u32,
 }
 
 struct Thumb {
@@ -106,8 +107,6 @@ pub struct Thumbs {
     ready: RefCell<HashMap<i64, Thumb>>,
     order: RefCell<VecDeque<i64>>,
     root: RefCell<PathBuf>,
-    /// In pixels, as they are drawn: no larger, as every one is kept uncompressed.
-    width: Cell<u32>,
     asked: Arc<Mutex<Vec<Wanted>>>,
     workers: [Worker; 2],
     turn: Cell<usize>,
@@ -120,16 +119,10 @@ impl Thumbs {
             ready: Default::default(),
             order: Default::default(),
             root: Default::default(),
-            width: Cell::new(240),
             asked: Default::default(),
             workers: [Worker::new("thumbnails 1"), Worker::new("thumbnails 2")],
             turn: Default::default(),
         }
-    }
-
-    /// How many pixels wide they are on this screen.
-    pub fn drawn_at(&self, width: f32) {
-        self.width.set((width.ceil() as u32).clamp(70, 400));
     }
 
     /// Where the files are; a restored backup has them elsewhere.
@@ -138,6 +131,10 @@ impl Thumbs {
             *self.root.borrow_mut() = root.to_path_buf();
             self.forget();
         }
+    }
+
+    pub fn file(&self, id: i64) -> PathBuf {
+        self.root.borrow().join(format!("{id}.thumb"))
     }
 
     pub fn forget(&self) {
@@ -170,8 +167,7 @@ impl Thumbs {
             asked.push(Wanted {
                 id: d.id,
                 rev: d.thumb.clone(),
-                path: self.root.borrow().join(format!("{}.thumb", d.id)),
-                width: self.width.get(),
+                path: self.file(d.id),
             });
             while asked.len() > WAITING {
                 // scrolled past: asked for again when it comes back
@@ -183,7 +179,7 @@ impl Thumbs {
         self.workers[self.turn.get()].run(
             move || {
                 let w = asked.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
-                let i = render::thumbnail(&w.path, w.width).ok();
+                let i = render::thumbnail(&w.path, WIDTH).ok();
                 Some((w, i.map(|i| to_buffer(&i))))
             },
             |c, r| {
@@ -304,6 +300,36 @@ impl DocModel {
         self.docs.borrow().iter().find(|d| d.id == id).cloned()
     }
 
+    /// What the list has at this place, for whoever scrolls past quickly: a month, a letter, a name.
+    pub fn word(&self, i: usize, order: Order) -> String {
+        let docs = self.docs.borrow();
+        let Some(d) = docs.get(i) else {
+            return String::new();
+        };
+        let names = self.names.borrow();
+        let name = |kind, id: Option<i64>| -> String {
+            (id.and_then(|i| names.get(kind, i)))
+                .map_or("–".into(), |e| e.name.chars().take(20).collect())
+        };
+        match order {
+            Order::Title => d
+                .title
+                .chars()
+                .take(1)
+                .flat_map(char::to_uppercase)
+                .collect(),
+            Order::Added => util::month(&d.added),
+            Order::Correspondent => name("correspondents", d.correspondent),
+            Order::Type => name("document_types", d.document_type),
+            Order::Asn => d.asn.map_or("–".into(), |n| n.to_string()),
+            // a row does not know these
+            Order::Modified | Order::Storage | Order::Pages => {
+                format!("{} of {}", i + 1, docs.len())
+            }
+            Order::Created | Order::Relevance => util::month(&d.created),
+        }
+    }
+
     /// These are ticked, the others are not.
     pub fn tick(&self, ids: &[i64]) {
         let new: HashSet<i64> = ids.iter().copied().collect();
@@ -364,5 +390,48 @@ impl Model for DocModel {
 
     fn model_tracker(&self) -> &dyn ModelTracker {
         &self.notify
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_says_where_one_is() {
+        let model = DocModel::new(false, Rc::new(Thumbs::new()));
+        let company = Entity {
+            id: 4,
+            name: "City Utilities".into(),
+            color: String::new(),
+            count: 1,
+            inbox: false,
+        };
+        let doc = Doc {
+            title: "über Strom".into(),
+            created: "2026-11-28".into(),
+            added: "2026-12-01T10:00:00Z".into(),
+            correspondent: Some(4),
+            asn: Some(12),
+            ..Default::default()
+        };
+        model.set(
+            Arc::new(vec![Doc::default(), doc]),
+            Arc::new(Names::new(vec![("correspondents", vec![company])])),
+        );
+        for (order, word) in [
+            (Order::Created, "Nov 2026"),
+            (Order::Added, "Dec 2026"),
+            (Order::Title, "Ü"),
+            (Order::Correspondent, "City Utilities"),
+            (Order::Type, "–"),
+            (Order::Asn, "12"),
+            (Order::Pages, "2 of 2"),
+        ] {
+            assert_eq!(model.word(1, order), word);
+        }
+        // nothing is known of the first one, and there is no third
+        assert_eq!(model.word(0, Order::Created), "");
+        assert_eq!(model.word(2, Order::Title), "");
     }
 }

@@ -1,6 +1,6 @@
-import { ListView, AboutSlint, Palette } from "std-widgets.slint";
-import { Typing, Theme, ThemeChoice, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, Banner, TopBar, Scroll, NavRow } from "widgets.slint";
-import { Desk, Line, MemoPage, LetterPage, FilePage, ContactsPage, ContactPage, TasksPage, TrashPage, LogPage, EmergencyPage, InstancesPage, HeadersPage, LookPage, FilingPage, WritingPage, LockPage, NotifyPage, NewsPage, LockScreen } from "more.slint";
+import { AboutSlint, Palette } from "std-widgets.slint";
+import { Typing, Theme, ThemeChoice, Motion, Room, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, Banner, TopBar, Scroll, NavRow, Way, Turn, BusyLine, Tap, Watch, ListView, BottomSheet, SheetRow } from "widgets.slint";
+import { Desk, Line, Chooser, MemoPage, LetterPage, FilePage, ContactsPage, ContactPage, TasksPage, TrashPage, LogPage, EmergencyPage, InstancesPage, HeadersPage, LookPage, FilingPage, WritingPage, LockPage, NotifyPage, NewsPage, LockScreen } from "more.slint";
 import { Panel, PanelPage, CellView, Cell, Block, CellKind } from "panel.slint";
 export { Typing, Theme, ThemeChoice, Palette, Desk, Line, Panel, Cell, Block, CellKind, Icons }
 
@@ -22,6 +22,8 @@ export struct UploadRow { id: int, name: string, detail: string, state: UploadSt
 export struct PickItem { id: int, name: string, count: int, color: color, has-color: bool, selected: bool }
 export struct ScanPage { id: int, picture: image, ready: bool }
 export struct ViewPage { picture: image, ready: bool, ratio: float, top: float }
+// a part of the pages drawn more sharply; all of it is measured in widths of a page
+export struct ViewPart { picture: image, x: float, y: float, width: float, height: float }
 export struct Pair { name: string, value: string, id: int }
 export struct ViewChip { id: int, name: string, usable: bool, count: int }
 export struct Corner { x: float, y: float }
@@ -117,6 +119,10 @@ export global Ui {
     callback type-open(int);
     callback view-open(int);
     callback search;
+    // what the list has at this place, for whoever scrolls past quickly: a month, a letter
+    pure callback word-at(int) -> string;
+    // something was reached that a finger shall feel
+    callback feel;
     callback reviewed-doc(int);
     callback toggle-view(int);
     callback query-changed(string);
@@ -124,6 +130,8 @@ export global Ui {
     // ticking several documents
     in property <bool> ticking;
     in property <int> ticked;
+    // a finger stayed on this one: it is the first of several
+    callback hold-doc(int);
     callback tick-start;
     callback tick-end;
     callback tick-all;
@@ -178,6 +186,8 @@ export global Ui {
     callback pick-create;
 
     // document
+    // counts the documents opened
+    in property <int> doc-opened;
     in property <string> doc-title;
     in property <string> doc-file;
     in property <[string]> doc-text;
@@ -195,6 +205,7 @@ export global Ui {
     in property <string> view-problem;
     in property <bool> view-loading;
     in property <[ViewPage]> view-pages;
+    in property <[ViewPart]> view-parts;
     in property <float> view-height;
     in property <int> view-generation;
     // the page in the middle of the screen, from 1
@@ -203,7 +214,8 @@ export global Ui {
     in-out property <int> view-jump;
     in-out property <int> view-target;
     in-out property <float> view-zoom: 1;
-    callback view-moved(float, float, float);
+    // left, top, width and height of what is shown, in widths of a page, and how wide one is
+    callback view-moved(float, float, float, float, float);
     callback toggle-keep;
     callback share-doc;
     callback open-elsewhere;
@@ -338,23 +350,33 @@ component Tabs inherits Rectangle {
     in property <[string]> options;
     in property <int> current;
     callback selected(int);
+    property <length> step: self.width / max(1, root.options.length);
     height: 48px;
     vertical-stretch: 0;
     background: Theme.bg;
-    HorizontalLayout {
-        for o[i] in root.options: Rectangle {
-            horizontal-stretch: 1;
-            background: ta.pressed ? Theme.pressed : transparent;
-            accessible-role: tab;
-            accessible-label: o;
-            accessible-item-selected: i == root.current;
-            accessible-action-default => { ta.clicked(); }
-            t := Text { width: parent.width; horizontal-alignment: center; text: o; color: i == root.current ? Theme.accent-text : Theme.muted; font-size: 0.9375rem; font-weight: 600; overflow: elide; }
-            if i == root.current: Rectangle { y: parent.height - 3px; width: min(parent.width, t.preferred-width); height: 3px; border-radius: 1.5px; background: Theme.accent; }
-            ta := TouchArea { clicked => { root.selected(i); } }
-        }
+    for o[i] in root.options: Rectangle {
+        x: i * root.step;
+        width: root.step;
+        background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
+        animate background { duration: Motion.touch; }
+        accessible-role: tab;
+        accessible-label: o;
+        accessible-item-selected: i == root.current;
+        accessible-action-default => { ta.clicked(); }
+        Text { width: parent.width - 8px; horizontal-alignment: center; text: o; color: i == root.current ? Theme.accent-text : Theme.muted; animate color { duration: Motion.state; } font-size: 0.9375rem; font-weight: 600; overflow: elide; }
+        ta := Tap { clicked => { root.selected(i); } }
     }
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
+    // slides to the one that is chosen
+    Rectangle {
+        x: (root.current + 0.2) * root.step;
+        y: parent.height - 3px;
+        width: root.step * 0.6;
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+        animate x { duration: Motion.state; easing: Motion.rest; }
+    }
 }
 
 // One document: the page itself, then its name and what it is, as calm text.
@@ -364,23 +386,71 @@ component DocItem inherits Rectangle {
     in property <bool> ticking;
     property <bool> with-tags: root.doc.pending || (Desk.show-tags && root.doc.tags.length > 0);
     property <bool> lines-more: Desk.show-who && root.doc.who != "";
+    // its picture was not there yet when it came into view
+    property <bool> late;
+    init => { root.late = !root.doc.has-thumb; }
     callback clicked;
     callback checked;
+    // a finger stays on it
+    in property <bool> can-hold;
+    callback held;
+    // a finger pushes it aside: how far, and whether that is enough
+    in property <bool> pushing;
+    in property <length> push;
+    in property <bool> enough;
+    property <length> pushed: root.push;
+    animate pushed { duration: root.pushing ? 0ms : Motion.go; easing: Motion.settle; }
+    // Done with it: it goes on to the side, and the others close the gap. The list is without it a moment later.
+    property <bool> leaving;
+    property <float> gone;
+    property <length> from;
+    animate gone { duration: Motion.come; easing: Motion.rest; }
+    public function leave(from: length) {
+        if (!root.leaving) {
+            root.leaving = true;
+            root.from = from;
+            root.gone = 1;
+            root.checked();
+        }
+    }
+    // still there: it could not be done
+    Timer { interval: 3s; running: root.leaving; triggered => { root.leaving = false; root.from = 0px; root.gone = 0; } }
     // grows with the font size of the system
-    height: (Desk.compact ? 28px + 2.5rem + (root.lines-more ? 1.125rem : 0px) + (root.with-tags ? 28px : 0px) : max(124px, 72px + 3.25rem)) + (root.doc.snippet != "" ? 2.25rem : 0px) + (root.doc.more != "" ? 1.25rem : 0px);
+    property <length> full: (Desk.compact ? 28px + 2.5rem + (root.lines-more ? 1.125rem : 0px) + (root.with-tags ? 28px : 0px) : max(124px, 72px + 3.25rem)) + (root.doc.snippet != "" ? 2.25rem : 0px) + (root.doc.more != "" ? 1.25rem : 0px);
+    height: root.full * (1 - max(0, root.gone * 2 - 1));
+    clip: root.gone > 0;
     accessible-role: list-item;
     accessible-label: root.doc.title;
     accessible-item-selected: root.doc.ticked;
-    accessible-action-default => { ta.clicked(); }
-    Rectangle {
+    accessible-action-default => { root.clicked(); }
+    // what it uncovers
+    if root.pushed > 0px || root.gone > 0: Rectangle {
         x: Theme.pad;
         y: 5px;
-        width: parent.width - 2 * self.x;
-        height: parent.height - 10px;
+        width: parent.width - 2 * Theme.pad;
+        height: root.full - 10px;
+        border-radius: 16px;
+        background: root.enough || root.gone > 0 ? Theme.accent : Theme.accent-soft;
+        animate background { duration: Motion.touch; }
+        opacity: 1 - max(0, root.gone * 2 - 1);
+        Icon { x: 22px; source: Icons.check; tint: root.enough || root.gone > 0 ? Theme.accent-contrast : Theme.accent-text; }
+    }
+    Rectangle {
+        x: Theme.pad + max(root.pushed, root.from + (root.width - root.from) * min(1, root.gone * 1.6));
+        y: 5px;
+        width: parent.width - 2 * Theme.pad;
+        height: root.full - 10px;
         border-radius: 16px;
         background: ta.pressed ? Theme.pressed : root.doc.ticked ? Theme.accent-soft : Theme.surface;
+        animate background { duration: Motion.touch; }
         clip: true;
-        ta := TouchArea { clicked => { root.clicked(); } }
+        ta := Tap {
+            property <bool> long;
+            changed pressed => { if (self.pressed) { self.long = false; } }
+            // a finger that has moved is no tap, also where there is nothing to scroll
+            clicked => { if (!self.long && root.push == 0px && abs(self.mouse-y - self.pressed-y) < 12px) { root.clicked(); } }
+        }
+        Timer { interval: 400ms; running: root.can-hold && ta.pressed && !ta.long; triggered => { ta.long = true; root.held(); } }
         if !Desk.compact: Rectangle {
             x: 10px;
             y: 10px;
@@ -389,7 +459,17 @@ component DocItem inherits Rectangle {
             border-radius: 8px;
             background: white;
             clip: true;
-            if root.doc.has-thumb: Image { source: root.doc.thumb; width: parent.width; height: parent.height; image-fit: cover; vertical-alignment: top; }
+            if root.doc.has-thumb: Image {
+                property <float> seen;
+                animate seen { duration: Motion.state; }
+                init => { self.seen = 1; }
+                source: root.doc.thumb;
+                width: parent.width;
+                height: parent.height;
+                image-fit: cover;
+                vertical-alignment: top;
+                opacity: root.late ? self.seen : 1;
+            }
             if !root.doc.has-thumb: Icon { source: Icons.doc; tint: #899390; }
         }
         VerticalLayout {
@@ -407,7 +487,11 @@ component DocItem inherits Rectangle {
             if root.lines-more: Text { text: root.doc.who; color: Theme.text; font-size: 0.875rem; overflow: elide; }
             Text { text: root.doc.date + (Desk.show-kind && root.doc.kind != "" ? "  ·  " + root.doc.kind : ""); color: Theme.muted; font-size: 0.8125rem; overflow: elide; }
             if root.doc.more != "": Text { text: root.doc.more; color: Theme.muted; font-size: 0.8125rem; overflow: elide; accessible-role: text; accessible-label: self.text; }
-            if root.doc.snippet != "": Text { max-height: 2.25rem; text: root.doc.snippet; color: Theme.muted; font-size: 0.8125rem; wrap: word-wrap; overflow: elide; }
+            // two lines of it, whatever a layout thinks of a text that could be longer
+            if root.doc.snippet != "": Rectangle {
+                height: min(2.25rem, words.preferred-height);
+                words := Text { width: parent.width; height: parent.height; text: root.doc.snippet; color: Theme.muted; font-size: 0.8125rem; wrap: word-wrap; overflow: elide; }
+            }
             if root.with-tags: Rectangle {
                 height: 28px;
                 clip: true;
@@ -435,7 +519,8 @@ component DocItem inherits Rectangle {
             border-radius: 13px;
             border-width: root.doc.ticked ? 0px : 2px;
             border-color: Theme.border-control;
-            background: root.doc.ticked ? Theme.accent : transparent;
+            background: root.doc.ticked ? Theme.accent : Theme.accent.transparentize(1);
+            animate background { duration: Motion.touch; }
             if root.doc.ticked: Icon { width: 18px; height: 18px; source: Icons.check; tint: Theme.accent-contrast; }
         }
         if root.with-check: Rectangle {
@@ -446,24 +531,13 @@ component DocItem inherits Rectangle {
             background: ca.pressed ? Theme.pressed : Theme.accent-soft;
             accessible-role: button;
             accessible-label: "Done with " + root.doc.title;
-            accessible-action-default => { ca.clicked(); }
+            accessible-action-default => { root.leave(0px); }
+            animate background { duration: Motion.touch; }
             Icon { width: 20px; height: 20px; source: Icons.check; tint: Theme.accent-text; }
             // a finger needs more room than the circle takes
-            ca := TouchArea { x: -10px; y: -14px; width: 62px; height: 68px; clicked => { root.checked(); } }
+            ca := Tap { x: -10px; y: -14px; width: 62px; height: 68px; clicked => { if (root.push == 0px) { root.leave(0px); } } }
         }
     }
-}
-
-component HeaderButton inherits Rectangle {
-    in property <string> text;
-    in property <string> label;
-    callback clicked;
-    width: max(80px, h.preferred-width + 32px);
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { ta.clicked(); }
-    h := Text { text: root.text; color: Theme.on-header; opacity: ta.pressed ? 0.6 : 1; font-size: min(0.9375rem, 19px); font-weight: 600; }
-    ta := TouchArea { clicked => { root.clicked(); } }
 }
 
 component BottomAction inherits Rectangle {
@@ -474,8 +548,6 @@ component BottomAction inherits Rectangle {
 
 // Long text in pieces: only those on the screen are laid out.
 component LongText inherits ListView {
-    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
     in property <[string]> pieces;
     for p[i] in root.pieces: VerticalLayout {
         width: parent.width;
@@ -510,15 +582,9 @@ component MainBar inherits Rectangle {
     }
 }
 
-component SyncLine inherits Rectangle {
-    height: 3px;
-    vertical-stretch: 0;
-    if Ui.syncing: Rectangle {
-        property <float> wave: mod(animation-tick() / 1.4s, 1);
-        x: Ui.sync-share >= 0 ? 0px : (parent.width + self.width) * self.wave - self.width;
-        width: Ui.sync-share >= 0 ? parent.width * Ui.sync-share : parent.width * 0.3;
-        background: Theme.accent;
-    }
+component SyncLine inherits BusyLine {
+    on: Ui.syncing;
+    share: Ui.sync-share;
 }
 
 component TopBanner inherits Banner {
@@ -540,10 +606,11 @@ component StatCard inherits Rectangle {
     horizontal-stretch: 1;
     border-radius: 16px;
     background: ta.pressed ? Theme.pressed : Theme.surface;
+    animate background { duration: Motion.touch; }
     accessible-role: button;
     accessible-label: root.number + " " + root.text;
     accessible-action-default => { ta.clicked(); }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := Tap { clicked => { root.clicked(); } }
     VerticalLayout {
         padding: 14px;
         spacing: 4px;
@@ -565,13 +632,14 @@ component CountRow inherits Rectangle {
     callback clicked;
     height: 48px;
     border-radius: 8px;
-    background: ta.pressed ? Theme.pressed : transparent;
+    background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
+    animate background { duration: Motion.touch; }
     opacity: root.enabled ? 1 : 0.5;
     accessible-role: button;
     accessible-label: root.label;
     accessible-value: root.count;
-    accessible-action-default => { ta.clicked(); }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    accessible-action-default => { root.clicked(); }
+    ta := Tap { clicked => { if (abs(self.mouse-y - self.pressed-y) < 12px) { root.clicked(); } } }
     HorizontalLayout {
         spacing: 14px;
         VerticalLayout {
@@ -595,24 +663,44 @@ component CountRow inherits Rectangle {
 }
 
 // Pulling the top of a page down syncs, as in other apps.
-component Pull inherits SwipeGestureHandler {
+component Pull inherits Watch {
     in property <bool> at-top;
-    property <length> way: self.swiping ? max(0px, self.current-position.y - self.pressed-position.y) : 0px;
+    property <bool> from-top;
+    property <length> way: root.from-top && root.at-top && !root.asked && root.below > abs(root.right) ? max(0px, root.below) : 0px;
     property <bool> far: self.way > 110px;
-    enabled: root.at-top && !Ui.syncing;
-    handle-swipe-down: true;
-    swiped => { if (self.current-position.y - self.pressed-position.y > 110px) { Ui.sync(); } }
+    // the sign stays and turns until what was asked for here is done
+    property <bool> asked;
+    property <bool> syncing: Ui.syncing;
+    property <length> sign: self.way > 0px ? min(root.way * 0.45, 72px) : root.asked ? 58px : 0px;
+    animate sign { duration: root.way > 0px ? 0ms : Motion.state; easing: Motion.rest; }
+    changed syncing => { if (!root.syncing) { root.asked = false; } }
+    // without a connection it does not even begin
+    Timer { interval: 800ms; running: root.asked && !Ui.syncing; triggered => { root.asked = false; } }
+    came => { root.from-top = root.at-top && !Ui.syncing; }
+    left => {
+        if (root.far) {
+            root.asked = true;
+            Ui.sync();
+        }
+    }
     @children
-    if root.way > 0px: Rectangle {
-        y: min(root.way * 0.45, 72px) - 44px;
+    if root.sign > 0px: Rectangle {
+        y: root.sign - 44px;
         width: 44px;
         height: 44px;
         border-radius: 22px;
-        background: root.far ? Theme.accent : Theme.surface-2;
+        background: root.far || root.asked ? Theme.accent : Theme.surface-2;
+        animate background { duration: Motion.touch; }
         drop-shadow-blur: 6px;
         drop-shadow-offset-y: 1px;
         drop-shadow-color: #00000040;
-        Icon { width: 22px; height: 22px; source: Icons.sync; tint: root.far ? Theme.accent-contrast : Theme.muted; transform-rotation: root.way / 1px * 1.5deg; }
+        Icon {
+            width: 22px;
+            height: 22px;
+            source: Icons.sync;
+            tint: root.far || root.asked ? Theme.accent-contrast : Theme.muted;
+            transform-rotation: root.asked ? mod(animation-tick() / 0.9s, 1) * 360deg : root.way / 1px * 1.5deg;
+        }
     }
 }
 
@@ -631,6 +719,9 @@ component TroublePage inherits Rectangle {
 }
 
 component HomePage inherits VerticalLayout {
+    // counts the taps on the tab that is chosen already
+    in property <int> again;
+    changed again => { if (Ui.page == Page.home) { list.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.smooth); } }
     MainBar { }
     SyncLine { }
     if Ui.banner != "": TopBanner { }
@@ -644,6 +735,7 @@ component HomePage inherits VerticalLayout {
             list := Scroll {
                 width: 100%;
                 height: 100%;
+                slack: 1px;
                 HorizontalLayout {
                     spacing: 14px;
                     StatCard { icon: Icons.doc; number: Ui.total; text: Ui.total == 1 ? "Document" : "Documents"; clicked => { Ui.view-open(0); } }
@@ -695,7 +787,7 @@ component HomePage inherits VerticalLayout {
                                 accessible-label: "All views";
                                 accessible-action-default => { av.clicked(); }
                                 all := Text { text: "Show all"; color: Theme.accent-text; font-size: 0.875rem; font-weight: 600; }
-                                av := TouchArea { clicked => { Ui.go(Page.documents); Ui.sheet = Sheet.views; } }
+                                av := Tap { clicked => { Ui.go(Page.documents); Ui.sheet = Sheet.views; } }
                             }
                         }
                         for v in Ui.front-views: CountRow { text: v.name; label: "Open view " + v.name; icon: Icons.filter; count: v.count; enabled: v.usable; clicked => { Ui.view-open(v.id); } }
@@ -721,30 +813,41 @@ component HomePage inherits VerticalLayout {
 }
 
 component LabelsPage inherits VerticalLayout {
+    // counts the taps on the tab that is chosen already
+    in property <int> again;
     MainBar { title: "Labels"; }
     SyncLine { }
     Tabs { options: ["Tags", "Correspondents", "Types"]; current: Ui.labels-tab; selected(i) => { Ui.labels-show(i); } }
-    if Ui.labels.length == 0: VerticalLayout { vertical-stretch: 1; padding: 32px; spacing: 12px; alignment: start; Muted { text: "Nothing here yet."; horizontal-alignment: center; } Button { text: "Add or change"; clicked => { Desk.open("labels"); } } }
-    if Ui.labels.length > 0: HorizontalLayout { padding-left: 16px; padding-right: 12px; NavRow { icon: Icons.edit; text: "Add or change"; clicked => { Desk.open("labels"); } } }
-    if Ui.labels.length > 0: host := Rectangle {
+    Turn {
         vertical-stretch: 1;
         clip: true;
-        Pull {
-            at-top: list.content-y >= 0;
+        property <int> tab: Ui.labels-tab;
+        changed tab => { self.turn(self.tab); }
+        VerticalLayout {
             width: 100%;
             height: 100%;
-            list := ListView {
-                // the style keeps this much free for scroll bars, even without any
-                x: 0;
-                y: 0;
-                width: parent.width + 12px;
-                height: parent.height + 12px;
-                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                for l in Ui.labels: Rectangle {
-                    height: 52px;
-                    width: host.width;
-                    CountRow { x: 16px; width: parent.width - 28px; text: l.name; has-dot: l.has-color; dot: l.color; icon: Ui.labels-tab == 0 ? Icons.label : Ui.labels-tab == 1 ? Icons.person : Icons.doc; count: l.count; clicked => { Ui.label-open(l.id); } }
+            if Ui.labels.length == 0: VerticalLayout { vertical-stretch: 1; padding: 32px; spacing: 12px; alignment: start; Muted { text: "Nothing here yet."; horizontal-alignment: center; } Button { text: "Add or change"; clicked => { Desk.open("labels"); } } }
+            if Ui.labels.length > 0: HorizontalLayout { padding-left: 16px; padding-right: 12px; NavRow { icon: Icons.edit; text: "Add or change"; clicked => { Desk.open("labels"); } } }
+            if Ui.labels.length > 0: host := Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+                Pull {
+                    at-top: list.content-y >= 0;
+                    width: 100%;
+                    height: 100%;
+                    list := ListView {
+                        width: 100%;
+                        height: 100%;
+                        property <int> tab: Ui.labels-tab;
+                        changed tab => { self.content-y = 0; }
+                        property <int> again: root.again;
+                        changed again => { if (Ui.page == Page.labels) { self.ensure-row-visible(0, ScrollBehavior.smooth); } }
+                        for l in Ui.labels: Rectangle {
+                            height: 52px;
+                            width: host.width;
+                            CountRow { x: 16px; width: parent.width - 28px; text: l.name; has-dot: l.has-color; dot: l.color; icon: Ui.labels-tab == 0 ? Icons.label : Ui.labels-tab == 1 ? Icons.person : Icons.doc; count: l.count; clicked => { Ui.label-open(l.id); } }
+                        }
+                    }
                 }
             }
         }
@@ -752,6 +855,8 @@ component LabelsPage inherits VerticalLayout {
 }
 
 component InboxPage inherits VerticalLayout {
+    // counts the taps on the tab that is chosen already
+    in property <int> again;
     MainBar { title: "Inbox"; note: Ui.inbox-docs.length > 0 ? Ui.inbox-docs.length : ""; }
     SyncLine { }
     if Ui.banner != "" && Ui.banner-danger: TopBanner { }
@@ -770,24 +875,59 @@ component InboxPage inherits VerticalLayout {
     if Ui.inbox-docs.length > 0: host := Rectangle {
         vertical-stretch: 1;
         clip: true;
-        Pull {
-            at-top: list.content-y >= 0;
+        // pushing a document to the side says the same as its check mark
+        side := Watch {
             width: 100%;
             height: 100%;
-            list := ListView {
-                // the style keeps this much free for scroll bars, even without any
-                x: 0;
-                y: 0;
-                width: parent.width + 12px;
-                height: parent.height + 12px;
-                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                for d in Ui.inbox-docs: DocItem { doc: d; width: host.width; with-check: true; clicked => { Ui.open-doc(d.id); } checked => { Ui.reviewed-doc(d.id); } }
+            // whoever has begun to scroll does not push
+            property <length> began;
+            property <bool> pushing;
+            property <length> push: self.pushing ? max(0px, self.right) : 0px;
+            property <bool> far: self.push > min(140px, self.width * 0.35);
+            // counts those let go far enough, and how far
+            property <int> thrown;
+            property <length> let-go;
+            came => { self.began = list.content-y; self.pushing = false; }
+            changed right => {
+                if (self.down && list.content-y == self.began && self.right > 8px && self.right > 1.5 * abs(self.below)) { self.pushing = true; }
+            }
+            changed far => { if (self.pushing) { Ui.feel(); } }
+            left => {
+                if (self.far || (self.push > 50px && self.quick())) {
+                    self.let-go = self.push;
+                    self.thrown += 1;
+                }
+                self.pushing = false;
+            }
+            pull := Pull {
+                at-top: list.content-y >= 0;
+                width: 100%;
+                height: 100%;
+                list := ListView {
+                    width: 100%;
+                    height: 100%;
+                    interactive: !side.pushing;
+                    property <int> again: root.again;
+                    changed again => { if (Ui.page == Page.inbox) { self.ensure-row-visible(0, ScrollBehavior.smooth); } }
+                    for d in Ui.inbox-docs: item := DocItem {
+                        property <length> top: self.y + list.content-y;
+                        property <bool> touched: side.from-y >= self.top && side.from-y < self.top + self.height;
+                        property <int> thrown: side.thrown;
+                        changed thrown => { if (self.touched) { self.leave(side.let-go); } }
+                        doc: d;
+                        width: host.width;
+                        with-check: true;
+                        pushing: side.pushing;
+                        push: self.touched ? side.push : 0px;
+                        enough: self.touched && side.far;
+                        clicked => { Ui.open-doc(d.id); }
+                        checked => { Ui.reviewed-doc(d.id); }
+                    }
+                }
             }
         }
     }
 }
-
 
 component ConnectPage inherits VerticalLayout {
     TopBar { title: Ui.has-library ? "Sign in" : "whitepaper"; can-go-back: Ui.has-library; back => { Ui.back(); } }
@@ -823,7 +963,66 @@ component ConnectPage inherits VerticalLayout {
 }
 
 
+// Beside a long list, while it is scrolled: shows how far down one is, and leads anywhere in it.
+component Rail inherits Rectangle {
+    in property <int> count;
+    in property <length> content-height;
+    in property <length> content-y;
+    callback go(length);
+    property <bool> long: root.count > 30 && root.content-height > 4 * root.height;
+    property <length> way: root.height - grip.height;
+    property <float> at: clamp(-root.content-y / max(1px, root.content-height - root.height), 0, 1);
+    property <bool> shown;
+    changed content-y => { if (root.long && !ta.pressed) { root.shown = true; rest.restart(); } }
+    rest := Timer { interval: 1.4s; running: root.shown && !ta.pressed; triggered => { root.shown = false; } }
+    property <float> there: root.long && root.shown ? 1 : 0;
+    animate there { duration: Motion.state; }
+    width: 44px;
+    if root.there > 0 && ta.pressed: Rectangle {
+        x: -self.width - 8px;
+        y: clamp(grip.y + (grip.height - self.height) / 2, 0px, root.height - self.height);
+        width: word.preferred-width + 32px;
+        height: 48px;
+        border-radius: 24px;
+        background: Theme.accent;
+        word := Text { text: Ui.word-at(round(root.at * (root.count - 1))); color: Theme.accent-contrast; font-size: min(1.125rem, 22px); font-weight: 600; }
+    }
+    grip := Rectangle {
+        property <length> held;
+        y: ta.pressed ? self.held : root.at * root.way;
+        height: 56px;
+        visible: root.there > 0;
+        accessible-role: slider;
+        accessible-label: "Scroll quickly";
+        Rectangle {
+            x: parent.width - self.width - 4px;
+            width: ta.pressed ? 12px : 6px;
+            border-radius: self.width / 2;
+            background: ta.pressed ? Theme.accent : Theme.border-control;
+            opacity: root.there;
+            animate width, background { duration: Motion.touch; }
+        }
+        ta := TouchArea {
+            enabled: root.shown;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down) {
+                    grip.held = root.at * root.way;
+                    // it may still be rolling
+                    root.go(root.content-y);
+                    Ui.feel();
+                }
+            }
+            moved => {
+                grip.held = clamp(grip.held + self.mouse-y - self.pressed-y, 0px, root.way);
+                root.go(-grip.held / max(1px, root.way) * max(0px, root.content-height - root.height));
+            }
+        }
+    }
+}
+
 component DocumentsPage inherits VerticalLayout {
+    // counts the taps on the tab that is chosen already
+    in property <int> again;
     MainBar { title: "Documents"; note: Ui.doc-count < 0 ? "" : Ui.doc-count; with-search: false; with-ticks: Ui.doc-count > 0; }
     head := Rectangle {
         property <bool> wide: self.width > 640px;
@@ -908,17 +1107,22 @@ component DocumentsPage inherits VerticalLayout {
             width: 100%;
             height: 100%;
             list := ListView {
-                // the style keeps this much free for scroll bars, even without any
-                x: 0;
-                y: 0;
-                width: parent.width + 12px;
-                height: parent.height + 12px;
-                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                width: 100%;
+                height: 100%;
                 property <int> top: Ui.list-top;
                 changed top => { self.content-y = 0; }
-                for d in Ui.docs: DocItem { doc: d; width: host.width; ticking: Ui.ticking; clicked => { Ui.open-doc(d.id); } }
+                property <int> again: root.again;
+                changed again => { if (Ui.page == Page.documents) { self.ensure-row-visible(0, ScrollBehavior.smooth); } }
+                for d in Ui.docs: DocItem { doc: d; width: host.width; ticking: Ui.ticking; can-hold: !Ui.ticking; clicked => { Ui.open-doc(d.id); } held => { Ui.hold-doc(d.id); } }
             }
+        }
+        Rail {
+            x: parent.width - self.width;
+            height: parent.height;
+            count: Ui.doc-count;
+            content-height: list.content-height;
+            content-y: list.content-y;
+            go(y) => { list.content-y = y; }
         }
     }
     if Ui.ticking: Rectangle {
@@ -938,114 +1142,40 @@ component DocumentsPage inherits VerticalLayout {
     }
 }
 
-// Slides in from below; the page behind it stays visible at the top.
-component BottomSheet inherits Rectangle {
-    in property <string> title;
-    in property <bool> tall;
-    // with a coloured header: what it says on both sides
-    in property <string> left;
-    in property <string> right;
-    callback left-clicked;
-    callback close;
-    property <bool> shown;
-    init => { self.shown = true; }
-    background: root.shown ? Theme.overlay : transparent;
-    animate background { duration: 180ms; }
-    TouchArea { clicked => { root.close(); } }
-    panel := Rectangle {
-        property <length> tall-height: root.height - 64px;
-        width: min(parent.width, 560px);
-        height: root.tall ? self.tall-height : min(self.tall-height, l.preferred-height);
-        y: root.shown ? parent.height - self.height : parent.height;
-        animate y { duration: 220ms; easing: ease-out; }
-        background: Theme.bg;
-        border-top-left-radius: 24px;
-        border-top-right-radius: 24px;
-        clip: true;
-        TouchArea { }
-        l := VerticalLayout {
-            if root.right != "": Rectangle {
-                height: 60px;
-                background: Theme.header;
-                border-top-left-radius: 24px;
-                border-top-right-radius: 24px;
-                HorizontalLayout {
-                    HeaderButton { text: root.left; label: "Clear all filters"; clicked => { root.left-clicked(); } }
-                    Text { horizontal-stretch: 1; horizontal-alignment: center; vertical-alignment: center; overflow: elide; text: root.title; color: Theme.on-header; font-size: min(1.0625rem, 22px); font-weight: 600; accessible-role: text; accessible-label: self.text; }
-                    HeaderButton { text: root.right; label: root.right; clicked => { root.close(); } }
-                }
-            }
-            if root.right == "": VerticalLayout {
-                padding-top: 10px;
-                spacing: 12px;
-                HorizontalLayout { alignment: center; Rectangle { width: 36px; height: 4px; border-radius: 2px; background: Theme.border-control; } }
-                HorizontalLayout { padding-left: 20px; padding-bottom: 8px; Heading { text: root.title; font-size: 1.1875rem; } }
-            }
-            @children
-        }
-    }
-}
-
-
-component SheetRow inherits Rectangle {
-    in property <image> icon;
-    in property <string> text;
-    in property <string> hint;
-    in property <string> label: root.text;
-    in property <bool> selected;
-    in property <bool> faint;
-    callback clicked;
-    height: 60px;
-    background: ta.pressed ? Theme.pressed : root.selected ? Theme.accent-soft : transparent;
-    opacity: root.faint ? 0.5 : 1;
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { ta.clicked(); }
-    ta := TouchArea { clicked => { root.clicked(); } }
-    HorizontalLayout {
-        padding-left: 20px;
-        padding-right: 20px;
-        spacing: 18px;
-        VerticalLayout { alignment: center; Icon { source: root.icon; tint: Theme.accent; } }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            Text { text: root.text; color: Theme.text; font-size: 1rem; font-weight: 500; overflow: elide; }
-            if root.hint != "": Text { text: root.hint; color: Theme.muted; font-size: 0.8125rem; overflow: elide; }
-        }
-        if root.selected: VerticalLayout { alignment: center; Icon { source: Icons.check; tint: Theme.accent-text; } }
-    }
-}
-
 component AddSheet inherits BottomSheet {
     title: "Add to your archive";
     close => { Ui.sheet = Sheet.none; }
-    Flickable {
-    // more than fits on a phone lying on its side
-    height: min(root.height - 140px, 6 * 60px + 16px);
-    content-height: 6 * 60px + 16px;
-    VerticalLayout {
-    alignment: start;
-    SheetRow { icon: Icons.scan; text: "Scan document"; hint: "With the camera, several pages become one PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); } }
-    SheetRow { icon: Icons.image; text: "Scan from pictures"; hint: "Photos you have already taken"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); Ui.scan-pictures(); } }
-    SheetRow { icon: Icons.upload; text: "Add files"; hint: "PDF, pictures or text from this phone"; clicked => { Ui.sheet = Sheet.none; Ui.add-files(); } }
-    SheetRow { icon: Icons.qr; text: "Scan receipt"; hint: "Get it from the QR code on the till or the slip"; clicked => { Ui.sheet = Sheet.none; Ui.scan-receipt(); } }
-    SheetRow { icon: Icons.note; text: "Write a memo"; hint: "Text that is filed as a PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.memo); } }
-    SheetRow { icon: Icons.mail; text: "Write a letter"; hint: "With an address book, ready for the envelope"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.letter); } }
-    }
+    at-top: rows.content-y >= 0px;
+    rows := Flickable {
+        // more than fits on a phone lying on its side
+        height: min(root.space - 140px, 6 * 60px + 16px);
+        // a pixel more, so that a finger that pulls the sheet taps nothing
+        content-height: 6 * 60px + 17px;
+        VerticalLayout {
+            alignment: start;
+            SheetRow { icon: Icons.scan; text: "Scan document"; hint: "With the camera, several pages become one PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); } }
+            SheetRow { icon: Icons.image; text: "Scan from pictures"; hint: "Photos you have already taken"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); Ui.scan-pictures(); } }
+            SheetRow { icon: Icons.upload; text: "Add files"; hint: "PDF, pictures or text from this phone"; clicked => { Ui.sheet = Sheet.none; Ui.add-files(); } }
+            SheetRow { icon: Icons.qr; text: "Scan receipt"; hint: "Get it from the QR code on the till or the slip"; clicked => { Ui.sheet = Sheet.none; Ui.scan-receipt(); } }
+            SheetRow { icon: Icons.note; text: "Write a memo"; hint: "Text that is filed as a PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.memo); } }
+            SheetRow { icon: Icons.mail; text: "Write a letter"; hint: "With an address book, ready for the envelope"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.letter); } }
+        }
     }
 }
 
 component SortSheet inherits BottomSheet {
     title: "Sort by";
     close => { Ui.sheet = Sheet.none; }
+    at-top: rows.content-y >= 0px;
     property <[string]> names: ["Date", "Added", "Title", "Changed", "Correspondent", "Type", "Storage path", "Serial number", "Pages", "Best match"];
     property <[string]> hints: ["Date on the document, newest first", "Newest in the archive first", "A to Z", "Last changed first", "A to Z", "A to Z", "A to Z", "Highest archive serial number first", "Most pages first", "Of a search; without one, the newest first"];
-    Flickable {
-        height: min(root.height - 200px, root.names.length * 60px);
-        content-height: root.names.length * 60px;
-        VerticalLayout {
+    rows := Flickable {
+        height: min(root.space - 140px, all.preferred-height);
+        content-height: all.preferred-height + 1px;
+        all := VerticalLayout {
+            width: parent.width;
             alignment: start;
+            padding-bottom: 16px;
             for o[i] in root.names: SheetRow {
                 icon: i == 0 ? Icons.calendar : i == 1 ? Icons.plus : i == 3 ? Icons.edit : i == 4 ? Icons.person : i == 5 ? Icons.doc : i == 6 ? Icons.folder : i == 9 ? Icons.search : Icons.sort;
                 text: o;
@@ -1054,18 +1184,18 @@ component SortSheet inherits BottomSheet {
                 selected: Ui.filter-order == i;
                 clicked => { Ui.set-order(i); Ui.sheet = Sheet.none; }
             }
+            HorizontalLayout { padding-left: 20px; padding-right: 20px; Toggle { text: "The other way round"; checked: Ui.filter-reverse; toggled(v) => { Ui.set-reverse(v); } } }
         }
     }
-    HorizontalLayout { padding-left: 20px; padding-right: 20px; Toggle { text: "The other way round"; checked: Ui.filter-reverse; toggled(v) => { Ui.set-reverse(v); } } }
-    Rectangle { height: 16px; }
 }
 
 component ViewsSheet inherits BottomSheet {
     title: "Views";
     close => { Ui.sheet = Sheet.none; }
-    Flickable {
-        height: min(root.height - 160px, (Ui.views.length + 1) * 60px + 16px);
-        content-height: (Ui.views.length + 1) * 60px + 16px;
+    at-top: rows.content-y >= 0px;
+    rows := Flickable {
+        height: min(root.space - 160px, (Ui.views.length + 1) * 60px + 16px);
+        content-height: (Ui.views.length + 1) * 60px + 17px;
         VerticalLayout {
             alignment: start;
             SheetRow { icon: Icons.doc; text: "All documents"; label: "View all documents"; selected: Ui.view-name == "All documents"; clicked => { Ui.toggle-view(0); Ui.sheet = Sheet.none; } }
@@ -1079,10 +1209,12 @@ component FilterSheet inherits BottomSheet {
     left: "Clear";
     right: "Done";
     tall: true;
+    at-top: fields.content-y >= 0px;
     left-clicked => { Ui.clear-filter("all"); }
     close => { Ui.sheet = Sheet.none; }
-    Scroll {
+    fields := Scroll {
         spacing: 12px;
+        slack: 1px;
         PickField { icon: Icons.label; label: "Tags"; value: Ui.filter-tags; clearable: Ui.filter-tags != "Any"; clicked => { Ui.pick("filter-tags"); } clear => { Ui.clear-filter("tags"); } }
         PickField { icon: Icons.person; label: "Correspondent"; value: Ui.filter-correspondent; clearable: Ui.filter-correspondent != "Any"; clicked => { Ui.pick("filter-correspondent"); } clear => { Ui.clear-filter("correspondent"); } }
         PickField { icon: Icons.doc; label: "Document type"; value: Ui.filter-type; clearable: Ui.filter-type != "Any"; clicked => { Ui.pick("filter-type"); } clear => { Ui.clear-filter("type"); } }
@@ -1121,23 +1253,65 @@ component FilterSheet inherits BottomSheet {
 
 // Pages below each other; two fingers or a double tap zoom.
 component Viewer inherits Rectangle {
-    property <float> zoom: 1;
+    out property <float> zoom: 1;
+    out property <length> content-y: fl.content-y;
+    // two fingers are on it
+    out property <bool> busy: gesture.active;
+    // it is moved as a whole
+    in property <bool> still;
     property <length> page-width: self.width * self.zoom;
     clip: true;
     background: Theme.surface-2;
-    function report() { Ui.view-zoom = root.zoom; Ui.view-moved(-fl.content-y / root.page-width, root.height / root.page-width, root.page-width / 1px); }
+    // where it has come to; on the way there nothing is drawn anew
+    function report() { if (!gesture.active && !root.gliding) { root.tell(); } }
+    function tell() {
+        Ui.view-zoom = root.zoom;
+        Ui.view-moved(-fl.content-x / root.page-width, -fl.content-y / root.page-width, root.width / root.page-width, root.height / root.page-width, root.page-width / 1px);
+    }
     // Zoom so that the document point below `at` stays where it is.
     function zoom-to(z: float, px: float, py: float, at-x: length, at-y: length) {
-        root.zoom = clamp(z, 1, 6);
-        fl.content-x = clamp(at-x - px * root.page-width, root.width - root.page-width, 0px);
+        // a little further than it goes, as if it were elastic
+        root.zoom = clamp(z, 0.8, 7);
+        fl.content-x = clamp(at-x - px * root.page-width, min(0px, root.width - root.page-width), 0px);
         fl.content-y = clamp(at-y - py * root.page-width, min(0px, root.height - Ui.view-height * root.page-width), 0px);
     }
+    // The same, but one sees the way there.
+    property <bool> gliding;
+    property <float> from;
+    property <float> to;
+    property <float> px;
+    property <float> py;
+    property <length> at-x;
+    property <length> at-y;
+    glide := Way { }
+    property <float> glided: glide.at;
+    function glide-to(z: float, px: float, py: float, at-x: length, at-y: length) {
+        root.from = root.zoom;
+        root.to = z;
+        root.px = px;
+        root.py = py;
+        root.at-x = at-x;
+        root.at-y = at-y;
+        root.gliding = true;
+        glide.again();
+        // with animations removed
+        if (glide.at == 1) { root.move(); }
+    }
+    function move() {
+        if (root.gliding) {
+            root.zoom-to(root.from + (root.to - root.from) * glide.at, root.px, root.py, root.at-x, root.at-y);
+            if (glide.at == 1) {
+                root.gliding = false;
+                root.report();
+            }
+        }
+    }
+    changed glided => { root.move(); }
     property <int> generation: Ui.view-generation;
-    changed generation => { root.zoom = 1; fl.content-x = 0; fl.content-y = 0; root.report(); }
+    changed generation => { root.gliding = false; root.zoom = 1; fl.content-x = 0; fl.content-y = 0; root.report(); }
     property <int> jump: Ui.view-jump;
     changed jump => {
-        fl.content-y = clamp(-Ui.view-pages[Ui.view-target].top * root.page-width, min(0px, root.height - Ui.view-height * root.page-width), 0px);
-        root.report();
+        fl.scroll-to({ x: -fl.content-x, y: clamp(Ui.view-pages[Ui.view-target].top * root.page-width, 0px, max(0px, Ui.view-height * root.page-width - root.height)) }, ScrollBehavior.smooth);
     }
     changed height => { root.report(); }
     changed width => { root.report(); }
@@ -1150,7 +1324,15 @@ component Viewer inherits Rectangle {
         // *difference* of the finger distances. Taking the steps apart again gives the true ratio.
         property <float> before: 1;
         property <float> ratio: 1;
+        function finish() {
+            if (root.zoom < 1 || root.zoom > 6) {
+                root.glide-to(clamp(root.zoom, 1, 6), self.px, self.py, self.center.x, self.center.y);
+            } else {
+                root.tell();
+            }
+        }
         started => {
+            root.gliding = false;
             self.before = self.scale;
             self.ratio = 1;
             self.from = root.zoom;
@@ -1162,27 +1344,39 @@ component Viewer inherits Rectangle {
             self.before = self.scale;
             root.zoom-to(self.from * self.ratio, self.px, self.py, self.center.x, self.center.y);
         }
-        ended => { root.report(); }
-        cancelled => { root.report(); }
+        ended => { self.finish(); }
+        cancelled => { self.finish(); }
         fl := Flickable {
             width: parent.width;
             height: parent.height;
-            interactive: !gesture.active;
-            content-width: root.page-width;
+            interactive: !gesture.active && !root.still;
+            content-width: max(self.width, root.page-width);
             content-height: max(self.height, Ui.view-height * root.page-width);
             changed content-y => { root.report(); }
+            changed content-x => { root.report(); }
+            // smaller than the view only for a moment
+            property <length> left: max(0px, (root.width - root.page-width) / 2);
             for p[i] in Ui.view-pages: Rectangle {
+                x: fl.left;
                 y: p.top * root.page-width;
-                x: 0;
                 width: root.page-width;
                 height: p.ratio * root.page-width;
                 background: white;
                 accessible-role: image;
                 accessible-label: "Page " + (i + 1) + (p.ready ? "" : ", loading");
-                if p.ready: Image { width: parent.width; height: parent.height; source: p.picture; image-fit: fill; image-rendering: smooth; }
+                if p.picture.width > 0: Image { width: parent.width; height: parent.height; source: p.picture; image-fit: fill; image-rendering: smooth; }
+            }
+            for p in Ui.view-parts: Image {
+                x: p.x * root.page-width;
+                y: p.y * root.page-width;
+                width: p.width * root.page-width;
+                height: p.height * root.page-width;
+                source: p.picture;
+                image-fit: fill;
+                image-rendering: smooth;
             }
             // over all pages, not only the first screenful
-            TouchArea {
+            Tap {
                 width: fl.content-width;
                 height: fl.content-height;
                 // `double-clicked` does not come with fingers: lifting one resets the count
@@ -1190,6 +1384,7 @@ component Viewer inherits Rectangle {
                 property <length> last-x;
                 property <length> last-y;
                 clicked => {
+                    if (root.still) { return; }
                     if (animation-tick() - self.last > 400ms || abs(self.mouse-x - self.last-x) > 40px || abs(self.mouse-y - self.last-y) > 40px) {
                         self.last = animation-tick();
                         self.last-x = self.mouse-x;
@@ -1197,21 +1392,47 @@ component Viewer inherits Rectangle {
                         return;
                     }
                     self.last = -1s;
-                    if (root.zoom > 1.05) {
-                        root.zoom-to(1, 0, (self.mouse-y) / root.page-width, 0px, self.mouse-y + fl.content-y);
-                    } else {
-                        root.zoom-to(2.5, self.mouse-x / root.page-width, self.mouse-y / root.page-width, self.mouse-x + fl.content-x, self.mouse-y + fl.content-y);
-                    }
-                    root.report();
+                    root.glide-to(root.zoom > 1.05 ? 1 : 2.5, self.mouse-x / root.page-width, self.mouse-y / root.page-width, self.mouse-x + fl.content-x, self.mouse-y + fl.content-y);
                 }
             }
         }
     }
 }
 
+// The pages of a document; a swipe to the side leads to the next one, or to the one before.
+component Leaf inherits Watch {
+    callback step(int);
+    // whoever has begun to scroll does not mean the next document, nor who looks at this one closely or with two fingers
+    property <length> began;
+    property <bool> pinched;
+    property <bool> busy: viewer.busy;
+    changed busy => { if (root.busy) { root.pinched = true; root.swiping = false; } }
+    property <bool> swiping;
+    // the next one comes in its place, so it does not go back
+    property <bool> stepped;
+    property <length> off: root.swiping ? root.right * 0.7 : 0px;
+    animate off { duration: root.swiping || root.stepped ? 0ms : Motion.go; easing: Motion.settle; }
+    came => { root.began = viewer.content-y; root.pinched = root.busy; root.swiping = false; root.stepped = false; }
+    changed right => {
+        if (root.down && !root.pinched && !Ui.doc-is-upload && viewer.zoom < 1.01 && viewer.content-y == root.began
+            && abs(root.right) > 8px && abs(root.right) > 1.5 * abs(root.below) && (root.right < 0px ? Ui.doc-has-next : Ui.doc-has-previous)) { root.swiping = true; }
+    }
+    left => {
+        let enough = root.quick() ? 40px : 90px;
+        if (root.swiping && abs(root.right) > enough && (root.right < 0px ? Ui.doc-has-next : Ui.doc-has-previous)) {
+            root.stepped = true;
+            root.step(root.right < 0px ? 1 : -1);
+        }
+        root.swiping = false;
+    }
+    viewer := Viewer { x: root.off; width: parent.width; height: parent.height; still: root.swiping; }
+}
 
 component DocumentPage inherits VerticalLayout {
     property <string> draft;
+    // the next one was asked for, or the one before
+    property <int> stepped;
+    function step(by: int) { root.stepped = by; Ui.doc-step(by); }
     TopBar {
         title: Ui.doc-title;
         back => { Ui.back(); }
@@ -1227,19 +1448,79 @@ component DocumentPage inherits VerticalLayout {
         VerticalLayout { padding: 10px; padding-left: Theme.pad; Text { text: "The server is working on this document…"; color: Theme.warn; font-size: 0.875rem; wrap: word-wrap; accessible-role: text; accessible-label: self.text; } }
     }
     if !Ui.doc-is-upload && !Ui.doc-processing && Ui.doc-proposal != "" && Ui.doc-tab < 2: Banner { text: Ui.doc-proposal; action: "Look at it"; clicked => { Ui.open-proposal(); } }
-    if Ui.doc-tab == 0: Rectangle {
+    BusyLine { on: Ui.view-loading && Ui.doc-tab == 0; }
+    Turn {
         vertical-stretch: 1;
-        if Ui.view-problem != "": VerticalLayout {
-            alignment: center;
-            padding: 32px;
-            spacing: 12px;
-            Heading { text: "Cannot be shown"; horizontal-alignment: center; }
-            Muted { text: Ui.view-problem; horizontal-alignment: center; accessible-role: text; accessible-label: self.text; }
-            if Ui.doc-on-phone: Button { text: "Open in another app"; clicked => { Ui.open-elsewhere(); } }
+        clip: true;
+        property <int> tab: Ui.doc-tab;
+        changed tab => { self.turn(self.tab); }
+        // another document at the same place
+        property <int> opened: Ui.doc-opened;
+        changed opened => {
+            root.draft = "";
+            if (root.stepped != 0) { self.from(root.stepped); root.stepped = 0; }
         }
-        if Ui.view-loading: Muted { text: "Loading…"; horizontal-alignment: center; }
-        if Ui.view-text.length > 0: LongText { width: 100%; height: 100%; pieces: Ui.view-text; }
-        if Ui.view-problem == "" && !Ui.view-loading && Ui.view-text.length == 0: Viewer { }
+        // stays, so that one comes back to the same place of the same page
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            visible: Ui.doc-tab == 0;
+            if Ui.view-problem != "": VerticalLayout {
+                alignment: center;
+                padding: 32px;
+                spacing: 12px;
+                Heading { text: "Cannot be shown"; horizontal-alignment: center; }
+                Muted { text: Ui.view-problem; horizontal-alignment: center; accessible-role: text; accessible-label: self.text; }
+                if Ui.doc-on-phone: Button { text: "Open in another app"; clicked => { Ui.open-elsewhere(); } }
+            }
+            if Ui.view-text.length > 0: LongText { width: 100%; height: 100%; pieces: Ui.view-text; }
+            if Ui.view-problem == "" && Ui.view-text.length == 0 && Ui.view-pages.length > 0: Leaf { width: 100%; height: 100%; step(by) => { root.step(by); } }
+        }
+        if Ui.doc-tab == 1: Scroll {
+            width: 100%;
+            height: 100%;
+            if Ui.doc-place != "": HorizontalLayout {
+                alignment: space-between;
+                IconButton { icon: Icons.prev; label: "Previous document"; enabled: Ui.doc-has-previous; clicked => { root.step(-1); } }
+                Text { text: Ui.doc-place; color: Theme.muted; font-size: 0.875rem; vertical-alignment: center; accessible-role: text; accessible-label: self.text; }
+                IconButton { icon: Icons.next; label: "Next document"; enabled: Ui.doc-has-next; clicked => { root.step(1); } }
+            }
+            if Ui.doc-suggestions.length > 0: Card {
+                spacing: 8px;
+                Heading { text: "Suggestions"; }
+                for t[i] in Ui.doc-suggestions: HorizontalLayout { alignment: start; Chip { text: t; label: "Take over " + t; icon: Icons.plus; clicked => { Ui.doc-suggestion(i); } } }
+            }
+            if Ui.doc-in-inbox: Button { text: "Done, remove from inbox"; icon: Icons.check; primary: true; clicked => { Ui.reviewed(); } }
+            if Ui.doc-tags.length > 0: Card {
+                Heading { text: "Tags"; }
+                for t in Ui.doc-tags: HorizontalLayout { alignment: start; TagChip { tag: t; } }
+            }
+            Card {
+                spacing: 10px;
+                for f in Ui.doc-facts: VerticalLayout {
+                    Text { text: f.name; color: Theme.muted; font-size: 0.8125rem; font-weight: 600; }
+                    Label { text: f.value; accessible-role: text; accessible-label: f.name + ": " + f.value; }
+                }
+            }
+            if Ui.doc-on-phone: Button { text: "Open in another app"; clicked => { Ui.open-elsewhere(); } }
+            if Ui.doc-can-change: Button { text: "Move to trash"; danger: true; icon: Icons.trash; clicked => { Ui.delete-doc(); } }
+        }
+        if Ui.doc-tab == 2: LongText { width: 100%; height: 100%; pieces: Ui.doc-text; }
+        if Ui.doc-tab == 3: Scroll {
+            width: 100%;
+            height: 100%;
+            if Ui.doc-notes.length == 0: Muted { text: "No notes yet."; }
+            for n in Ui.doc-notes: Card {
+                spacing: 4px;
+                Label { text: n.name; accessible-role: text; accessible-label: n.name; }
+                HorizontalLayout {
+                    Muted { text: n.value; horizontal-stretch: 1; vertical-alignment: center; }
+                    if Ui.doc-can-change && n.id > 0: IconButton { icon: Icons.trash; label: "Delete note"; tint: Theme.muted; clicked => { Ui.remove-note(n.id); } }
+                }
+            }
+            if Ui.doc-can-change: Field { label: "New note"; text <=> root.draft; }
+            if Ui.doc-can-change: Button { text: "Add note"; primary: true; enabled: root.draft != ""; clicked => { Ui.add-note(root.draft); root.draft = ""; } }
+        }
     }
     if Ui.doc-tab == 0 && Ui.doc-in-inbox: Rectangle {
         vertical-stretch: 0;
@@ -1258,47 +1539,6 @@ component DocumentPage inherits VerticalLayout {
             Text { text: "Page " + Ui.view-page + " of " + Ui.view-pages.length; color: Theme.text; font-size: 0.875rem; vertical-alignment: center; accessible-role: text; accessible-label: self.text; }
             IconButton { icon: Icons.next; label: "Next page"; enabled: Ui.view-page < Ui.view-pages.length; clicked => { Ui.view-target = Ui.view-page; Ui.view-jump += 1; } }
         }
-    }
-    if Ui.doc-tab == 1: Scroll {
-        if Ui.doc-place != "": HorizontalLayout {
-            alignment: space-between;
-            IconButton { icon: Icons.prev; label: "Previous document"; enabled: Ui.doc-has-previous; clicked => { Ui.doc-step(-1); } }
-            Text { text: Ui.doc-place; color: Theme.muted; font-size: 0.875rem; vertical-alignment: center; accessible-role: text; accessible-label: self.text; }
-            IconButton { icon: Icons.next; label: "Next document"; enabled: Ui.doc-has-next; clicked => { Ui.doc-step(1); } }
-        }
-        if Ui.doc-suggestions.length > 0: Card {
-            spacing: 8px;
-            Heading { text: "Suggestions"; }
-            for t[i] in Ui.doc-suggestions: HorizontalLayout { alignment: start; Chip { text: t; label: "Take over " + t; icon: Icons.plus; clicked => { Ui.doc-suggestion(i); } } }
-        }
-        if Ui.doc-in-inbox: Button { text: "Done, remove from inbox"; icon: Icons.check; primary: true; clicked => { Ui.reviewed(); } }
-        if Ui.doc-tags.length > 0: Card {
-            Heading { text: "Tags"; }
-            for t in Ui.doc-tags: HorizontalLayout { alignment: start; TagChip { tag: t; } }
-        }
-        Card {
-            spacing: 10px;
-            for f in Ui.doc-facts: VerticalLayout {
-                Text { text: f.name; color: Theme.muted; font-size: 0.8125rem; font-weight: 600; }
-                Label { text: f.value; accessible-role: text; accessible-label: f.name + ": " + f.value; }
-            }
-        }
-        if Ui.doc-on-phone: Button { text: "Open in another app"; clicked => { Ui.open-elsewhere(); } }
-        if Ui.doc-can-change: Button { text: "Move to trash"; danger: true; icon: Icons.trash; clicked => { Ui.delete-doc(); } }
-    }
-    if Ui.doc-tab == 2: LongText { vertical-stretch: 1; pieces: Ui.doc-text; }
-    if Ui.doc-tab == 3: Scroll {
-        if Ui.doc-notes.length == 0: Muted { text: "No notes yet."; }
-        for n in Ui.doc-notes: Card {
-            spacing: 4px;
-            Label { text: n.name; accessible-role: text; accessible-label: n.name; }
-            HorizontalLayout {
-                Muted { text: n.value; horizontal-stretch: 1; vertical-alignment: center; }
-                if Ui.doc-can-change && n.id > 0: IconButton { icon: Icons.trash; label: "Delete note"; tint: Theme.muted; clicked => { Ui.remove-note(n.id); } }
-            }
-        }
-        if Ui.doc-can-change: Field { label: "New note"; text <=> root.draft; }
-        if Ui.doc-can-change: Button { text: "Add note"; primary: true; enabled: root.draft != ""; clicked => { Ui.add-note(root.draft); root.draft = ""; } }
     }
 }
 
@@ -1362,7 +1602,7 @@ component ScanPage_ inherits VerticalLayout {
                     background: Theme.accent;
                     Text { accessible-role: none; text: i + 1; color: Theme.accent-contrast; font-size: 12px; font-weight: 600; }
                 }
-                pa := TouchArea { clicked => { Ui.scan-edit(p.id); } }
+                pa := Tap { clicked => { Ui.scan-edit(p.id); } }
             }
         }
         if Ui.scan-pages.length > 0: Muted { text: "Tap a page to straighten, turn, move or remove it."; }
@@ -1450,7 +1690,7 @@ component CornersPage inherits VerticalLayout {
                     accessible-role: slider;
                     accessible-label: ["Top left corner", "Top right corner", "Bottom right corner", "Bottom left corner"][i];
                     Rectangle { width: 26px; height: 26px; border-radius: 13px; background: Theme.accent; border-width: 3px; border-color: white; }
-                    ta := TouchArea {
+                    ta := Tap {
                         moved => {
                             Ui.corners[i] = {
                                 x: clamp(c.x + (self.mouse-x - self.pressed-x) / frame.width, 0, 1),
@@ -1501,10 +1741,11 @@ component UploadsPage inherits VerticalLayout {
             height: max(72px, ul.preferred-height);
             border-radius: 16px;
             background: ua.pressed ? Theme.pressed : Theme.surface;
+            animate background { duration: Motion.touch; }
             accessible-role: button;
             accessible-label: "Open " + u.name;
             accessible-action-default => { ua.clicked(); }
-            ua := TouchArea { clicked => { Ui.upload-open(u.id); } }
+            ua := Tap { clicked => { Ui.upload-open(u.id); } }
             ul := HorizontalLayout {
                 padding-left: 16px;
                 padding-right: 6px;
@@ -1680,17 +1921,16 @@ component Picker inherits Rectangle {
         if Ui.pick-new != "": SheetRow { icon: Icons.plus; text: "Create “" + Ui.pick-new + "”"; label: "Create " + Ui.pick-new; hint: Ui.pick-busy ? "Creating…" : ""; clicked => { if (!Ui.pick-busy) { Ui.pick-create(); } } }
         if Ui.pick-items.length == 0: VerticalLayout { vertical-stretch: 1; padding: 24px; alignment: start; Muted { text: Ui.pick-new != "" ? "" : "Nothing here."; horizontal-alignment: center; } }
         if Ui.pick-items.length > 0: ListView {
-            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
             vertical-stretch: 1;
             for it in Ui.pick-items: Rectangle {
                 height: 52px;
-                background: ta.pressed ? Theme.pressed : transparent;
+                background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
+                animate background { duration: Motion.touch; }
                 accessible-role: list-item;
                 accessible-label: it.name;
                 accessible-item-selected: it.selected;
                 accessible-action-default => { ta.clicked(); }
-                ta := TouchArea { clicked => { Ui.pick-toggle(it.id); } }
+                ta := Tap { clicked => { Ui.pick-toggle(it.id); } }
                 HorizontalLayout {
                     padding-left: Theme.pad;
                     padding-right: Theme.pad;
@@ -1705,11 +1945,39 @@ component Picker inherits Rectangle {
     }
 }
 
-component Calendar inherits Rectangle {
+// A box in the middle of everything; what lies behind it is dimmed.
+component Over inherits Rectangle {
+    in property <Room> room;
+    // 0: gone, 1: there
+    in property <float> at;
+    // not on its way out
+    in property <bool> open;
+    // the height there is for it
+    out property <length> space: area.height;
+    callback outside;
+    width: 100%;
+    height: 100%;
+    background: Theme.overlay.transparentize(1 - root.at);
+    TouchArea { clicked => { root.outside(); } }
+    area := Rectangle {
+        x: root.room.left;
+        y: root.room.top + (1 - root.at) * 24px;
+        width: root.width - root.room.left - root.room.right;
+        // moves up when the keyboard comes
+        height: root.height - root.room.top - root.room.bottom;
+        animate height { duration: Motion.state; easing: Motion.rest; }
+        opacity: root.at;
+        @children
+    }
+    // what is going takes no more orders
+    if !root.open: TouchArea { }
+}
+
+component Calendar inherits Over {
     // lower rows when the phone lies on its side
-    property <length> step: clamp((root.height - 186px) / 6, 28px, 44px);
-    background: Theme.overlay;
-    TouchArea { clicked => { Ui.calendar-close(); } }
+    property <length> step: clamp((root.space - 186px) / 6, 28px, 44px);
+    open: Ui.calendar-open;
+    outside => { Ui.calendar-close(); }
     Rectangle {
         width: min(parent.width - 32px, 360px);
         height: min(parent.height - 16px, box.preferred-height);
@@ -1737,7 +2005,8 @@ component Calendar inherits Rectangle {
                     width: root.step - 2px;
                     height: self.width;
                     border-radius: self.width / 2;
-                    background: d.selected ? Theme.accent : ta.pressed ? Theme.pressed : transparent;
+                    background: d.selected ? Theme.accent : ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
+                    animate background { duration: Motion.touch; }
                     border-width: d.today && !d.selected ? 1px : 0px;
                     border-color: Theme.accent;
                     accessible-role: button;
@@ -1745,7 +2014,7 @@ component Calendar inherits Rectangle {
                     accessible-item-selected: d.selected;
                     accessible-action-default => { ta.clicked(); }
                     Text { text: d.number; color: d.selected ? Theme.accent-contrast : d.inside ? Theme.text : Theme.muted; opacity: d.inside || d.selected ? 1 : 0.55; font-size: min(0.9375rem, 18px); }
-                    ta := TouchArea { clicked => { Ui.calendar-pick(d.iso); } }
+                    ta := Tap { clicked => { Ui.calendar-pick(d.iso); } }
                 }
             }
             HorizontalLayout {
@@ -1759,15 +2028,15 @@ component Calendar inherits Rectangle {
     }
 }
 
-component Dialog inherits Rectangle {
-    background: Theme.overlay;
-    TouchArea { }
+component Dialog inherits Over {
+    open: Ui.dialog-open;
     Rectangle {
         width: min(parent.width - 40px, 420px);
         height: min(parent.height - 24px, l.preferred-height);
         background: Theme.surface;
         border-radius: 18px;
         clip: true;
+        TouchArea { }
         l := VerticalLayout {
             padding: 20px;
             spacing: 14px;
@@ -1795,7 +2064,15 @@ component Tab inherits Rectangle {
     accessible-label: root.text;
     accessible-item-selected: root.current;
     accessible-action-default => { ta.clicked(); }
-    Rectangle { y: 8px; width: 60px; height: 32px; border-radius: 16px; background: root.current ? Theme.accent-soft : ta.pressed ? Theme.pressed : transparent; }
+    Rectangle {
+        y: 8px;
+        width: root.current || ta.pressed ? 60px : 36px;
+        height: 32px;
+        border-radius: 16px;
+        background: root.current ? Theme.accent-soft : ta.pressed ? Theme.pressed : Theme.accent-soft.transparentize(1);
+        animate width { duration: Motion.state; easing: Motion.rest; }
+        animate background { duration: Motion.state; }
+    }
     Icon { y: 12px; source: root.icon; tint: root.current ? Theme.accent-text : Theme.muted; }
     if root.badge > 0: Rectangle {
         x: parent.width / 2 + 8px;
@@ -1807,126 +2084,208 @@ component Tab inherits Rectangle {
         n := Text { text: root.badge; color: Theme.accent-contrast; font-size: 10px; font-weight: 700; }
     }
     Text { y: 44px; width: parent.width; text: root.text; color: root.current ? Theme.accent-text : Theme.muted; font-size: min(0.75rem, 13.5px); font-weight: root.current ? 600 : 400; horizontal-alignment: center; overflow: elide; }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := Tap { clicked => { root.clicked(); } }
 }
+
+// A message at the lower edge, for a few seconds.
+component Toast inherits Rectangle {
+    in property <float> at;
+    in property <string> text;
+    height: max(48px, tt.preferred-height + 26px);
+    border-radius: 8px;
+    background: Theme.text;
+    opacity: root.at;
+    drop-shadow-blur: 8px;
+    drop-shadow-offset-y: 2px;
+    drop-shadow-color: #00000050;
+    TouchArea { clicked => { Ui.toast = ""; } }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 6px;
+        spacing: 8px;
+        tt := Text { horizontal-stretch: 1; vertical-alignment: center; text: root.text; color: Theme.bg; font-size: 0.9375rem; wrap: word-wrap; accessible-role: AccessibleRole.text; accessible-label: self.text; }
+        if Ui.toast-action != "": Rectangle {
+            width: a.preferred-width + 24px;
+            accessible-role: button;
+            accessible-label: Ui.toast-action;
+            accessible-action-default => { ua.clicked(); }
+            a := Text { text: Ui.toast-action; color: Theme.dark ? #00504c : #84d5ce; font-size: 0.9375rem; font-weight: 700; }
+            ua := Tap { clicked => { Ui.toast-clicked(); } }
+        }
+    }
+}
+
+// What the window shows, apart from what lies over it.
+struct Place { page: Page, depth: int }
 
 export component App inherits Window {
     title: "whitepaper";
     preferred-width: 412px;
     preferred-height: 892px;
-    // what shows behind the navigation bar
-    background: root.tabs ? Theme.bar : Theme.bg;
+    background: Theme.bg;
     property <bool> keyboard: self.virtual-keyboard-size.height > 0;
     property <bool> tabs: Ui.trouble == "" && (Ui.page == Page.home || Ui.page == Page.documents || Ui.page == Page.labels || Ui.page == Page.inbox);
-    property <length> top: self.safe-area-insets.top;
-    property <length> bottom: self.keyboard ? max(0px, self.height - self.virtual-keyboard-position.y) : self.safe-area-insets.bottom;
-    // beside a camera hole in landscape the page goes on, down to the tabs
-    Rectangle { x: 0; y: 0; width: 100%; height: root.height - (root.tabs && !root.keyboard ? root.bottom + 68px : 0px); background: Theme.bg; }
-    content := Rectangle {
-        x: root.safe-area-insets.left;
-        y: root.top;
-        width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
-        height: root.height - root.top - root.bottom;
-        background: Theme.bg;
+    property <Room> room: {
+        left: self.safe-area-insets.left,
+        right: self.safe-area-insets.right,
+        top: self.safe-area-insets.top,
+        bottom: self.keyboard ? max(0px, self.height - self.virtual-keyboard-position.y) : self.safe-area-insets.bottom,
+    };
+
+    // ---- the pages ----
+
+    // Pages one comes back to stay as they were left: the four main ones, the settings while one of theirs is open, and a
+    // document while something is done with it.
+    property <bool> with-home;
+    property <bool> with-labels;
+    property <bool> with-inbox;
+    property <bool> with-settings;
+    property <bool> with-document;
+    property <int> document-depth;
+    property <Place> place: { page: Ui.page, depth: root.depth(Ui.page) };
+    changed place => { root.arrive(); stage.turn(Ui.page == Page.document ? root.document-depth : root.place.depth); }
+    init => { root.arrive(); }
+
+    pure function depth(p: Page) -> int {
+        if (p == Page.home || p == Page.documents || p == Page.labels || p == Page.inbox || p == Page.connect) { return 0; }
+        if (p == Page.document || p == Page.scan || p == Page.uploads || p == Page.settings || p == Page.memo || p == Page.letter) { return 1; }
+        if (p == Page.contacts || p == Page.log) { return 3; }
+        if (p == Page.contact) { return 4; }
+        if (p == Page.panel) { return 10 + Panel.depth; }
+        if (p == Page.corners && Ui.corner-server) { return 100; }
+        return 2;
+    }
+    function arrive() {
+        let p = Ui.page;
+        if (p == Page.home) { root.with-home = true; }
+        if (p == Page.labels) { root.with-labels = true; }
+        if (p == Page.inbox) { root.with-inbox = true; }
+        if (p == Page.settings) { root.with-settings = true; }
+        if (p == Page.document && !root.with-document) {
+            // it can be opened from any page, and lies on it
+            root.document-depth = stage.level + 1;
+            root.with-document = true;
+        }
+        if (root.tabs) { root.with-settings = false; }
+        if (p != Page.document && p != Page.edit && p != Page.panel && p != Page.corners) { root.with-document = false; }
+    }
+
+    stage := Turn {
+        x: root.room.left;
+        y: root.room.top;
+        width: root.width - root.room.left - root.room.right;
+        height: root.height - root.room.top - root.room.bottom - (root.tabs && !root.keyboard ? 68px : 0px);
         clip: true;
-        Rectangle {
+        if Ui.page == Page.connect: ConnectPage { width: 100%; height: 100%; }
+        DocumentsPage { width: 100%; height: 100%; visible: Ui.page == Page.documents; again: root.again; }
+        if Ui.page == Page.home || root.with-home: HomePage { width: 100%; height: 100%; visible: Ui.page == Page.home; again: root.again; }
+        if Ui.page == Page.labels || root.with-labels: LabelsPage { width: 100%; height: 100%; visible: Ui.page == Page.labels; again: root.again; }
+        if Ui.page == Page.inbox || root.with-inbox: InboxPage { width: 100%; height: 100%; visible: Ui.page == Page.inbox; again: root.again; }
+        if Ui.page == Page.document || root.with-document: DocumentPage { width: 100%; height: 100%; visible: Ui.page == Page.document; }
+        if Ui.page == Page.settings || root.with-settings: SettingsPage { width: 100%; height: 100%; visible: Ui.page == Page.settings; }
+        if Ui.page == Page.edit: EditPage { width: 100%; height: 100%; }
+        if Ui.page == Page.scan: ScanPage_ { width: 100%; height: 100%; }
+        if Ui.page == Page.corners: CornersPage { width: 100%; height: 100%; }
+        if Ui.page == Page.uploads: UploadsPage { width: 100%; height: 100%; }
+        if Ui.page == Page.backup: BackupPage { width: 100%; height: 100%; }
+        if Ui.page == Page.about: AboutPage { width: 100%; height: 100%; }
+        if Ui.page == Page.storage: StoragePage { width: 100%; height: 100%; }
+        if Ui.page == Page.memo: MemoPage { width: 100%; height: 100%; }
+        if Ui.page == Page.letter: LetterPage { width: 100%; height: 100%; }
+        if Ui.page == Page.file: FilePage { width: 100%; height: 100%; }
+        if Ui.page == Page.contacts: ContactsPage { width: 100%; height: 100%; }
+        if Ui.page == Page.contact: ContactPage { width: 100%; height: 100%; }
+        if Ui.page == Page.tasks: TasksPage { width: 100%; height: 100%; }
+        if Ui.page == Page.trash: TrashPage { width: 100%; height: 100%; }
+        if Ui.page == Page.log: LogPage { width: 100%; height: 100%; }
+        if Ui.page == Page.emergency: EmergencyPage { width: 100%; height: 100%; }
+        if Ui.page == Page.instances: InstancesPage { width: 100%; height: 100%; }
+        if Ui.page == Page.headers: HeadersPage { width: 100%; height: 100%; }
+        if Ui.page == Page.look: LookPage { width: 100%; height: 100%; }
+        if Ui.page == Page.filing: FilingPage { width: 100%; height: 100%; }
+        if Ui.page == Page.writing: WritingPage { width: 100%; height: 100%; }
+        if Ui.page == Page.security: LockPage { width: 100%; height: 100%; }
+        if Ui.page == Page.notify: NotifyPage { width: 100%; height: 100%; }
+        if Ui.page == Page.panel: PanelPage { width: 100%; height: 100%; }
+        if Ui.page == Page.news: NewsPage { width: 100%; height: 100%; }
+    }
+
+    // ---- the tabs, behind the keyboard if there is one ----
+
+    // a tap on the one that is chosen leads back to the top
+    property <int> again;
+    function choose(p: Page) { if (Ui.page == p) { root.again += 1; } else { Ui.go(p); } }
+
+    if root.tabs || bar.at > 0: Rectangle {
+        y: root.height - self.height * bar.at;
+        height: 68px + root.safe-area-insets.bottom;
+        background: Theme.bar;
+        TouchArea { }
+        Rectangle { y: 0; height: 1px; background: Theme.border; }
+        HorizontalLayout {
             y: 0;
-            height: parent.height - (root.tabs && !root.keyboard ? 68px : 0px);
-            if Ui.page == Page.connect: ConnectPage { width: 100%; height: 100%; }
-            // kept while a document is open, so that the list is where it was
-            documents := DocumentsPage { width: 100%; height: 100%; visible: Ui.page == Page.documents; }
-            if Ui.page == Page.home: HomePage { width: 100%; height: 100%; }
-            if Ui.page == Page.labels: LabelsPage { width: 100%; height: 100%; }
-            if Ui.page == Page.inbox: InboxPage { width: 100%; height: 100%; }
-            if Ui.page == Page.document: DocumentPage { width: 100%; height: 100%; }
-            if Ui.page == Page.edit: EditPage { width: 100%; height: 100%; }
-            if Ui.page == Page.scan: ScanPage_ { width: 100%; height: 100%; }
-            if Ui.page == Page.corners: CornersPage { width: 100%; height: 100%; }
-            if Ui.page == Page.uploads: UploadsPage { width: 100%; height: 100%; }
-            if Ui.page == Page.settings: SettingsPage { width: 100%; height: 100%; }
-            if Ui.page == Page.backup: BackupPage { width: 100%; height: 100%; }
-            if Ui.page == Page.about: AboutPage { width: 100%; height: 100%; }
-            if Ui.page == Page.storage: StoragePage { width: 100%; height: 100%; }
-            if Ui.page == Page.memo: MemoPage { width: 100%; height: 100%; }
-            if Ui.page == Page.letter: LetterPage { width: 100%; height: 100%; }
-            if Ui.page == Page.file: FilePage { width: 100%; height: 100%; }
-            if Ui.page == Page.contacts: ContactsPage { width: 100%; height: 100%; }
-            if Ui.page == Page.contact: ContactPage { width: 100%; height: 100%; }
-            if Ui.page == Page.tasks: TasksPage { width: 100%; height: 100%; }
-            if Ui.page == Page.trash: TrashPage { width: 100%; height: 100%; }
-            if Ui.page == Page.log: LogPage { width: 100%; height: 100%; }
-            if Ui.page == Page.emergency: EmergencyPage { width: 100%; height: 100%; }
-            if Ui.page == Page.instances: InstancesPage { width: 100%; height: 100%; }
-            if Ui.page == Page.headers: HeadersPage { width: 100%; height: 100%; }
-            if Ui.page == Page.look: LookPage { width: 100%; height: 100%; }
-            if Ui.page == Page.filing: FilingPage { width: 100%; height: 100%; }
-            if Ui.page == Page.writing: WritingPage { width: 100%; height: 100%; }
-            if Ui.page == Page.security: LockPage { width: 100%; height: 100%; }
-            if Ui.page == Page.notify: NotifyPage { width: 100%; height: 100%; }
-            if Ui.page == Page.panel: PanelPage { width: 100%; height: 100%; }
-            if Ui.page == Page.news: NewsPage { width: 100%; height: 100%; }
-        }
-        if root.tabs && !root.keyboard: Rectangle {
-            y: parent.height - 68px;
             height: 68px;
-            background: Theme.bar;
-            Rectangle { y: 0; height: 1px; background: Theme.border; }
-            HorizontalLayout {
-                Tab { icon: Icons.home; text: "Home"; current: Ui.page == Page.home; clicked => { Ui.go(Page.home); } }
-                Tab { icon: Icons.doc; text: "Documents"; current: Ui.page == Page.documents; clicked => { Ui.go(Page.documents); } }
-                Tab { icon: Icons.label; text: "Labels"; current: Ui.page == Page.labels; clicked => { Ui.go(Page.labels); } }
-                Tab { icon: Icons.inbox; text: "Inbox"; badge: Ui.inbox-count; current: Ui.page == Page.inbox; clicked => { Ui.go(Page.inbox); } }
-            }
+            padding-left: root.room.left;
+            padding-right: root.room.right;
+            Tab { icon: Icons.home; text: "Home"; current: Ui.page == Page.home; clicked => { root.choose(Page.home); } }
+            Tab { icon: Icons.doc; text: "Documents"; current: Ui.page == Page.documents; clicked => { root.choose(Page.documents); } }
+            Tab { icon: Icons.label; text: "Labels"; current: Ui.page == Page.labels; clicked => { root.choose(Page.labels); } }
+            Tab { icon: Icons.inbox; text: "Inbox"; badge: Ui.inbox-count; current: Ui.page == Page.inbox; clicked => { root.choose(Page.inbox); } }
         }
-        if Ui.sheet == Sheet.add: AddSheet { width: 100%; height: 100%; }
-        if Ui.sheet == Sheet.sort: SortSheet { width: 100%; height: 100%; }
-        if Ui.sheet == Sheet.views: ViewsSheet { width: 100%; height: 100%; }
-        if Ui.sheet == Sheet.filter: FilterSheet { width: 100%; height: 100%; }
-        if Ui.pick-open: Picker { width: 100%; height: 100%; }
-        if Ui.toast != "": Rectangle {
-            y: parent.height - self.height - 80px;
-            width: min(parent.width - 24px, 460px);
-            height: max(48px, tt.preferred-height + 26px);
-            border-radius: 8px;
-            background: Theme.text;
-            drop-shadow-blur: 8px;
-            drop-shadow-offset-y: 2px;
-            drop-shadow-color: #00000050;
-            TouchArea { clicked => { Ui.toast = ""; } }
-            HorizontalLayout {
-                padding-left: 16px;
-                padding-right: 6px;
-                spacing: 8px;
-                tt := Text { horizontal-stretch: 1; vertical-alignment: center; text: Ui.toast; color: Theme.bg; font-size: 0.9375rem; wrap: word-wrap; accessible-role: text; accessible-label: self.text; }
-                if Ui.toast-action != "": Rectangle {
-                    width: a.preferred-width + 24px;
-                    accessible-role: button;
-                    accessible-label: Ui.toast-action;
-                    accessible-action-default => { ua.clicked(); }
-                    a := Text { text: Ui.toast-action; color: Theme.dark ? #00504c : #84d5ce; font-size: 0.9375rem; font-weight: 700; }
-                    ua := TouchArea { clicked => { Ui.toast-clicked(); } }
-                }
-            }
-        }
-        if Ui.calendar-open: Calendar { width: 100%; height: 100%; }
-        if Ui.dialog-open: Dialog { width: 100%; height: 100%; }
-        if Ui.trouble != "": TroublePage { width: 100%; height: 100%; }
     }
-    if Desk.locked: LockScreen { width: 100%; height: 100%; }
-    // what is dimmed is dimmed up to the edges of the glass
-    property <bool> dialog: (Ui.dialog-open || Ui.calendar-open) && !Desk.locked;
-    if root.dialog || (Ui.sheet != Sheet.none && !Ui.pick-open && !Desk.locked): Rectangle { x: 0; y: 0; width: 100%; height: root.top; background: Theme.overlay; }
-    if root.dialog || (Ui.sheet != Sheet.none && !Ui.pick-open && !Desk.locked): Rectangle { x: 0; y: root.top; width: content.x; height: content.height; background: Theme.overlay; }
-    if root.dialog || (Ui.sheet != Sheet.none && !Ui.pick-open && !Desk.locked): Rectangle { x: content.x + content.width; y: root.top; width: root.width - self.x; height: content.height; background: Theme.overlay; }
-    if !root.keyboard && !root.dialog && Ui.pick-open && !Desk.locked: Rectangle { x: 0; y: root.height - root.bottom; width: 100%; height: root.bottom; background: Theme.bg; }
-    if !root.keyboard && !root.dialog && !Ui.pick-open && Ui.sheet != Sheet.none && !Desk.locked: Rectangle {
-        x: 0;
-        y: root.height - root.bottom;
+    bar := Way { there: root.tabs && !root.keyboard; come: Motion.state; }
+
+    // ---- what comes over the page; it stays until it has gone again ----
+
+    property <Sheet> last-sheet;
+    property <Sheet> open-sheet: Ui.sheet;
+    changed open-sheet => { if (Ui.sheet != Sheet.none) { root.last-sheet = Ui.sheet; } }
+    property <Sheet> sheet: Ui.sheet == Sheet.none && sheets.at > 0 ? root.last-sheet : Ui.sheet;
+    sheets := Way { there: Ui.sheet != Sheet.none; }
+    if root.sheet == Sheet.add: AddSheet { room: root.room; at: sheets.at; open: Ui.sheet != Sheet.none; }
+    if root.sheet == Sheet.sort: SortSheet { room: root.room; at: sheets.at; open: Ui.sheet != Sheet.none; }
+    if root.sheet == Sheet.views: ViewsSheet { room: root.room; at: sheets.at; open: Ui.sheet != Sheet.none; }
+    if root.sheet == Sheet.filter: FilterSheet { room: root.room; at: sheets.at; open: Ui.sheet != Sheet.none; }
+
+    property <int> last-choosing;
+    property <int> choosing: Ui.page == Page.memo || Ui.page == Page.letter ? Desk.choosing : 0;
+    changed choosing => { if (root.choosing > 0) { root.last-choosing = root.choosing; } }
+    choosers := Way { there: root.choosing > 0; }
+    if root.choosing > 0 || choosers.at > 0: Chooser { room: root.room; at: choosers.at; open: root.choosing > 0; addresses: (root.choosing > 0 ? root.choosing : root.last-choosing) == 2; }
+
+    pickers := Way { there: Ui.pick-open; }
+    if Ui.pick-open || pickers.at > 0: Rectangle {
+        y: root.height * (1 - pickers.at);
         width: 100%;
-        height: root.bottom;
-        background: Theme.overlay;
-        // the sheet goes on to the edge
-        Rectangle { x: content.x + (content.width - self.width) / 2; width: min(content.width, 560px); background: Theme.bg; }
+        height: 100%;
+        background: Theme.bg;
+        TouchArea { }
+        Picker { x: root.room.left; y: root.room.top; width: root.width - root.room.left - root.room.right; height: root.height - root.room.top - root.room.bottom; }
+        if !Ui.pick-open: TouchArea { }
     }
-    if !root.keyboard && root.dialog: Rectangle { x: 0; y: root.height - root.bottom; width: 100%; height: root.bottom; background: Theme.overlay; }
+
+    property <string> last-toast;
+    property <string> toast: Ui.toast;
+    changed toast => { if (Ui.toast != "") { root.last-toast = Ui.toast; } }
+    toasts := Way { there: Ui.toast != ""; come: Motion.state; }
+    if Ui.toast != "" || toasts.at > 0: Toast {
+        x: root.room.left + (root.width - root.room.left - root.room.right - self.width) / 2;
+        y: root.height - root.room.bottom - self.height - 80px + (1 - toasts.at) * 16px;
+        width: min(root.width - root.room.left - root.room.right - 24px, 460px);
+        text: Ui.toast != "" ? Ui.toast : root.last-toast;
+        at: toasts.at;
+    }
+
+    calendars := Way { there: Ui.calendar-open; come: Motion.state; }
+    if Ui.calendar-open || calendars.at > 0: Calendar { room: root.room; at: calendars.at; }
+    dialogs := Way { there: Ui.dialog-open; come: Motion.state; }
+    if Ui.dialog-open || dialogs.at > 0: Dialog { room: root.room; at: dialogs.at; }
+
+    if Ui.trouble != "": Rectangle {
+        background: Theme.bg;
+        TroublePage { x: root.room.left; y: root.room.top; width: root.width - root.room.left - root.room.right; height: root.height - root.room.top - root.room.bottom; }
+    }
+    // shuts at once, and opens gently
+    locks := Way { there: Desk.locked; come: 0ms; }
+    if Desk.locked || locks.at > 0: LockScreen { width: 100%; height: 100%; opacity: Desk.locked ? 1 : locks.at; }
 }

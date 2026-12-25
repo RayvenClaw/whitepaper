@@ -1,5 +1,7 @@
 //! Runs the app's real screens without a display: finds controls by their accessible label, taps
 //! them with pointer events, and stores pictures of what is drawn.
+pub mod library;
+
 use i_slint_backend_testing::{ElementHandle, ElementQuery};
 use i_slint_core::{input::TouchPhase, lengths::logical_point_from_api, platform::InternalEvent};
 use slint::{
@@ -43,6 +45,15 @@ struct Headless {
     start: Instant,
 }
 thread_local!(static WINDOW: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) });
+thread_local! {
+    /// The time as the screen sees it, if it is held; and how far it is ahead of the real one since it was.
+    static CLOCK: Cell<(Option<Duration>, Duration)> = const { Cell::new((None, Duration::ZERO)) };
+}
+/// Let the screen believe that so much time went by.
+fn skip(by: Duration) {
+    let (held, ahead) = CLOCK.get();
+    CLOCK.set((held.map(|h| h + by), ahead + by));
+}
 impl Platform for Headless {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
         let w = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
@@ -51,7 +62,11 @@ impl Platform for Headless {
         Ok(w)
     }
     fn duration_since_start(&self) -> Duration {
-        self.start.elapsed()
+        let now = self.start.elapsed();
+        CLOCK.with(|c| {
+            let (held, ahead) = c.get();
+            held.unwrap_or(now + ahead)
+        })
     }
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
         Some(Box::new(Proxy(self.queue.clone())))
@@ -338,6 +353,21 @@ impl Screen {
         self.pump(20);
     }
 
+    /// Nobody taps what still moves: let it arrive, faster than on a phone.
+    pub fn settle(&self) {
+        for _ in 0..3 {
+            if !self.window.has_active_animations() {
+                return;
+            }
+            // what comes and goes counts pictures, too, but not whether they were drawn
+            for _ in 0..12 {
+                skip(Duration::from_millis(30));
+                self.turn();
+            }
+            self.draw();
+        }
+    }
+
     fn draw(&self) -> Vec<Rgb8Pixel> {
         let size = self.window.size();
         let (w, h) = (size.width as usize, size.height as usize);
@@ -348,6 +378,13 @@ impl Screen {
         b
     }
     pub fn shot(&self, name: &str) {
+        if std::env::var_os("SCREENSHOTS").is_some() {
+            self.settle();
+            self.picture(name);
+        }
+    }
+    /// What is on the screen right now, also if it moves.
+    fn picture(&self, name: &str) {
         let Some(d) = std::env::var_os("SCREENSHOTS") else {
             return;
         };
@@ -364,6 +401,34 @@ impl Screen {
             image::ColorType::Rgb8,
         )
         .unwrap();
+    }
+
+    /// Pictures of something that moves, so many milliseconds after `f` set it going.
+    pub fn film(&self, name: &str, at: &[u64], f: impl FnOnce()) {
+        let real = Instant::now();
+        let start = Duration::from(i_slint_core::animations::current_tick());
+        let ahead = CLOCK.get().1;
+        CLOCK.set((Some(start), ahead));
+        f();
+        // sixty pictures a second, as on a phone
+        let end = at.last().copied().unwrap_or(0);
+        let mut left = at.iter().copied().peekable();
+        for ms in (0..=end + 16).step_by(16) {
+            CLOCK.set((Some(start + Duration::from_millis(ms)), ahead));
+            self.turn();
+            if left.next_if(|t| *t <= ms).is_some() {
+                self.picture(&format!("{name}-{ms:03}"));
+            } else {
+                self.draw();
+            }
+        }
+        // the clock never goes back
+        let last = Duration::from_millis(end + 16);
+        CLOCK.set((
+            None,
+            ahead + last.saturating_sub(real.elapsed()) + Duration::from_millis(1),
+        ));
+        self.pump(50);
     }
 
     fn all(&self) -> Vec<ElementHandle> {
@@ -399,6 +464,12 @@ impl Screen {
             .into_iter()
             .rfind(|e| e.accessible_label().is_some_and(|l| l == label) && self.visible(e))
     }
+    /// How high it begins, also if most of it is beyond the edges.
+    pub fn top_of(&self, label: &str) -> Option<f32> {
+        let e = self.all().into_iter();
+        let mut e = e.filter(|e| e.accessible_label().is_some_and(|l| l == label));
+        e.next_back().map(|e| e.absolute_position().y)
+    }
     pub fn has(&self, label: &str) -> bool {
         self.labels().iter().any(|l| l.contains(label))
     }
@@ -419,22 +490,111 @@ impl Screen {
             }));
     }
     pub fn tap_at(&self, x: f32, y: f32) {
+        self.settle();
         self.finger(0, (x, y), TouchPhase::Started);
         self.turn();
         self.finger(0, (x, y), TouchPhase::Ended);
         self.pump(30);
     }
     pub fn double_tap(&self, x: f32, y: f32) {
+        self.settle();
         for _ in 0..2 {
             self.finger(0, (x, y), TouchPhase::Started);
             self.turn();
             self.finger(0, (x, y), TouchPhase::Ended);
             self.turn();
         }
-        self.pump(200);
+        self.pump(30);
+        self.settle();
+    }
+    /// A tap on what is there now, without waiting for anything.
+    pub fn touch(&self, label: &str) {
+        let e = self.find(label).expect(label);
+        let (p, s) = (e.absolute_position(), e.size());
+        let at = (p.x + s.width / 2.0, p.y + s.height / 2.0);
+        self.finger(0, at, TouchPhase::Started);
+        self.turn();
+        self.finger(0, at, TouchPhase::Ended);
+        self.turn();
+    }
+    pub fn touch_twice(&self, x: f32, y: f32) {
+        for _ in 0..2 {
+            self.finger(0, (x, y), TouchPhase::Started);
+            self.turn();
+            self.finger(0, (x, y), TouchPhase::Ended);
+            self.turn();
+        }
+    }
+    /// A finger pushes what lies at `from` so far to the right, stops for a picture and lets go.
+    pub fn push(&self, from: (f32, f32), by: f32, name: &str) {
+        self.settle();
+        self.finger(0, from, TouchPhase::Started);
+        for i in 1..=10 {
+            self.finger(
+                0,
+                (from.0 + by * i as f32 / 10.0, from.1),
+                TouchPhase::Moved,
+            );
+            self.pump(12);
+        }
+        self.picture(name);
+        self.finger(0, (from.0 + by, from.1), TouchPhase::Ended);
+    }
+    /// A quick thumb: down, along and up again within 50 ms.
+    pub fn flick(&self, from: (f32, f32), to: (f32, f32)) {
+        self.settle();
+        self.finger(0, from, TouchPhase::Started);
+        self.turn();
+        for i in 1..=6 {
+            std::thread::sleep(Duration::from_millis(8));
+            let t = i as f32 / 6.0;
+            let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            self.finger(0, at, TouchPhase::Moved);
+            self.turn();
+        }
+        self.finger(0, to, TouchPhase::Ended);
+        self.turn();
+    }
+    /// A second finger comes, and the first one is lifted; then the second one.
+    pub fn other_finger(&self, first: (f32, f32), second: (f32, f32)) {
+        self.settle();
+        self.finger(0, first, TouchPhase::Started);
+        self.pump(20);
+        self.finger(1, second, TouchPhase::Started);
+        self.pump(20);
+        self.finger(0, first, TouchPhase::Ended);
+        self.pump(20);
+        self.finger(1, second, TouchPhase::Moved);
+        self.pump(20);
+        self.finger(1, second, TouchPhase::Ended);
+        self.pump(50);
+    }
+    /// A mouse or pen is moved above the screen, and goes away if `off`.
+    pub fn hover(&self, from: (f32, f32), to: (f32, f32), off: bool) {
+        self.settle();
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            let position = LogicalPosition::new(x, y);
+            (self.ctl.app.window()).dispatch_event(WindowEvent::PointerMoved { position });
+            self.pump(5);
+        }
+        if off {
+            (self.ctl.app.window()).dispatch_event(WindowEvent::PointerExited);
+            self.pump(20);
+        }
+    }
+    /// A finger stays for a while.
+    pub fn hold(&self, at: (f32, f32), ms: u64) {
+        self.settle();
+        self.finger(0, at, TouchPhase::Started);
+        self.pump(ms);
+        self.finger(0, at, TouchPhase::Ended);
+        self.pump(50);
     }
     /// Two fingers around `c` moving apart from `from` to `to`.
     pub fn pinch(&self, c: (f32, f32), from: f32, to: f32) {
+        self.settle();
         let at = |d: f32| ((c.0 - d / 2.0, c.1), (c.0 + d / 2.0, c.1));
         let (a, b) = at(from);
         self.finger(0, a, TouchPhase::Started);
@@ -448,10 +608,12 @@ impl Screen {
         let (a, b) = at(to);
         self.finger(1, b, TouchPhase::Ended);
         self.finger(0, a, TouchPhase::Ended);
-        self.pump(200);
+        self.pump(30);
+        self.settle();
     }
     pub fn tap(&self, label: &str) {
         self.until(label, |s| s.find(label).is_some());
+        self.settle();
         let Some(e) = self.find(label) else {
             // drawn anew just now
             return self.tap(label);
@@ -460,6 +622,7 @@ impl Screen {
         self.tap_at(p.x + s.width / 2.0, p.y + s.height / 2.0);
     }
     pub fn drag(&self, from: (f32, f32), to: (f32, f32)) {
+        self.settle();
         self.finger(0, from, TouchPhase::Started);
         for i in 1..=10 {
             let t = i as f32 / 10.0;
@@ -475,6 +638,7 @@ impl Screen {
     }
     /// Pull the page down from its top, stopping for a look half way.
     pub fn pull(&self) {
+        self.settle();
         self.finger(0, (200.0, 300.0), TouchPhase::Started);
         for i in 1..=15 {
             self.finger(0, (200.0, 300.0 + 10.0 * i as f32), TouchPhase::Moved);
@@ -483,6 +647,12 @@ impl Screen {
         self.shot("04b-pull");
         self.finger(0, (200.0, 450.0), TouchPhase::Ended);
         self.pump(50);
+    }
+    pub fn resize(&self, w: f32, h: f32) {
+        self.window
+            .set_size(PhysicalSize::new((w * SCALE) as u32, (h * SCALE) as u32));
+        self.pump(60);
+        self.settle();
     }
     /// With a system font half as large again on a small phone, and with the phone on its side.
     pub fn stretched(&self, name: &str) {
@@ -547,6 +717,7 @@ impl Screen {
                 .global::<whitepaper_app::Ui>()
                 .set_toast("".into());
         }
+        self.settle();
         for _ in 0..12 {
             if self
                 .find(label)
@@ -561,6 +732,8 @@ impl Screen {
         panic!("{label} is nowhere: {:#?}", self.labels());
     }
     pub fn write(&self, field: &str, text: &str) {
+        // what is on its way out may have something of that name, too
+        self.settle();
         // a page that is drawn anew just now has other fields a moment later
         self.until(field, |s| {
             let e = s.find(field);

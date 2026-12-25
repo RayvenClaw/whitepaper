@@ -1,7 +1,7 @@
 //! The connection to Android. The Java side (`android/java`) is one method for requests and one for events.
 use crate::{
     ctl::{self, Ctl},
-    phone::{Event, Incoming, Phone, Shot},
+    phone::{Event, Feel, Incoming, Phone, Shot},
 };
 use anyhow::{Result, anyhow, bail};
 use data_encoding::BASE64;
@@ -209,6 +209,12 @@ impl Phone for Android {
     }
     fn restart(&self) {
         let _ = call("restart", [""; 3]);
+    }
+    fn feel(&self, what: Feel) {
+        let _ = call(
+            "feel",
+            [if what == Feel::Held { "held" } else { "" }, "", ""],
+        );
     }
     fn leave(&self) {
         let _ = call("leave", [""; 3]);

@@ -1,5 +1,5 @@
 // Pages beside the library: writing, what the server is doing, the trash, the emergency folder, and settings.
-import { Theme, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, TopBar, Scroll, Area, NavRow } from "widgets.slint";
+import { Theme, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, TopBar, Scroll, Area, NavRow, BusyLine, BottomSheet } from "widgets.slint";
 
 // A line of a list: what it is about, more about it, and whether it can be used.
 export struct Line { id: int, key: string, text: string, hint: string, on: bool, bad: bool }
@@ -119,43 +119,32 @@ component Problem inherits Rectangle {
 // ---- writing ----
 
 // Templates or addresses to choose from.
-component Chooser inherits Rectangle {
+export component Chooser inherits BottomSheet {
     in property <bool> addresses;
-    background: Theme.overlay;
-    TouchArea { clicked => { Desk.choosing = 0; } }
-    panel := Rectangle {
-        width: min(parent.width, 560px);
-        height: min(parent.height - 48px, 86px + Desk.choices.length * 64px + 80px);
-        y: parent.height - self.height;
-        background: Theme.bg;
-        border-top-left-radius: 24px;
-        border-top-right-radius: 24px;
-        clip: true;
-        TouchArea { }
-        VerticalLayout {
-            HorizontalLayout {
-                padding: 8px;
-                padding-left: 20px;
-                height: 64px;
-                Heading { text: root.addresses ? "Address book" : "Templates"; font-size: 1.1875rem; vertical-alignment: center; horizontal-stretch: 1; }
-                IconButton { icon: Icons.close; label: "Close"; clicked => { Desk.choosing = 0; } }
+    title: root.addresses ? "Address book" : "Templates";
+    at-top: rows.content-y >= 0px;
+    close => { Desk.choosing = 0; }
+    rows := Flickable {
+        height: min(root.space - 150px, l.preferred-height);
+        content-height: l.preferred-height + 1px;
+        l := VerticalLayout {
+            width: parent.width;
+            padding-left: 20px;
+            padding-right: 12px;
+            padding-bottom: 12px;
+            alignment: start;
+            for c in Desk.choices: NavRow {
+                icon: root.addresses ? Icons.person : Icons.note;
+                text: c.text;
+                hint: c.hint;
+                label: "Use " + c.text;
+                removable: !root.addresses;
+                remove-label: "Delete template " + c.text;
+                clicked => { Desk.act(root.addresses ? "use-address" : "use-template", c.key); }
+                remove => { Desk.act("remove-template", c.key); }
             }
-            Scroll {
-                vertical-stretch: 1;
-                spacing: 0px;
-                for c in Desk.choices: NavRow {
-                    icon: root.addresses ? Icons.person : Icons.note;
-                    text: c.text;
-                    hint: c.hint;
-                    label: "Use " + c.text;
-                    removable: !root.addresses;
-                    remove-label: "Delete template " + c.text;
-                    clicked => { Desk.act(root.addresses ? "use-address" : "use-template", c.key); }
-                    remove => { Desk.act("remove-template", c.key); }
-                }
-                if root.addresses: NavRow { icon: Icons.edit; text: "Change address book"; clicked => { Desk.choosing = 0; Desk.open("contacts"); } }
-                if !root.addresses: NavRow { icon: Icons.plus; text: "Save this text as a template"; with-arrow: false; clicked => { Desk.act("save-template", ""); } }
-            }
+            if root.addresses: NavRow { icon: Icons.edit; text: "Change address book"; clicked => { Desk.choosing = 0; Desk.open("contacts"); } }
+            if !root.addresses: NavRow { icon: Icons.plus; text: "Save this text as a template"; with-arrow: false; clicked => { Desk.act("save-template", ""); } }
         }
     }
 }
@@ -183,7 +172,6 @@ export component MemoPage inherits Rectangle {
         }
         Foot { Button { text: "Save as PDF"; primary: true; clicked => { Desk.act("file", ""); } } }
     }
-    if Desk.choosing > 0: Chooser { width: 100%; height: 100%; }
 }
 
 export component LetterPage inherits Rectangle {
@@ -218,7 +206,6 @@ export component LetterPage inherits Rectangle {
         }
         Foot { Button { text: "Save as PDF"; primary: true; clicked => { Desk.act("file", ""); } } }
     }
-    if Desk.choosing > 0: Chooser { width: 100%; height: 100%; addresses: Desk.choosing == 2; }
 }
 
 export component FilePage inherits VerticalLayout {
@@ -269,11 +256,11 @@ component ListPage inherits VerticalLayout {
     in property <string> empty;
     in property <string> about;
     TopBar { title: root.title; back => { Desk.back(); } IconButton { icon: Icons.sync; label: "Read again"; enabled: !Desk.loading; clicked => { Desk.act("reload", ""); } } }
+    BusyLine { on: Desk.loading; }
     Scroll {
         vertical-stretch: 1;
         if root.about != "": Muted { text: root.about; }
         if Desk.problem != "": Problem { text: Desk.problem; }
-        if Desk.loading && Desk.lines.length == 0: Muted { text: "Loading…"; horizontal-alignment: center; }
         if !Desk.loading && Desk.problem == "" && Desk.lines.length == 0: Muted { text: root.empty; horizontal-alignment: center; }
         @children
     }

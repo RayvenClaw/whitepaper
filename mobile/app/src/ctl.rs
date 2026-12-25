@@ -3,8 +3,8 @@ use crate::{
     App, Corner, Day, Page, Pair, Palette, PickItem, ScanPage, Sheet, Theme, ThemeChoice, Typing,
     Ui, UploadRow, UploadState, ViewChip,
     docs::{DocModel, Names, Thumbs, hex_color, tag, to_buffer},
-    phone::{Event, Incoming, Phone, Shot},
-    viewer::Pages,
+    phone::{Event, Feel, Incoming, Phone, Shot},
+    viewer::{Look, Pages},
 };
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value, json};
@@ -27,7 +27,7 @@ use whitepaper_mobile_core::{
     Engine, Store,
     api::{self, NetError},
     backup, door, names, places, render, scan,
-    store::{About, DocDetail, Entity, Filter, Order, SavedView},
+    store::{About, Doc, DocDetail, Entity, Filter, Order, SavedView},
     sync::{Outcome, Progress, Trust},
     tls, util,
 };
@@ -331,7 +331,7 @@ fn fresh<T: Clone + PartialEq + 'static>(old: ModelRc<T>, new: Vec<T>) -> ModelR
 }
 
 /// Text in pieces of whole lines, about a screenful each.
-pub fn pieces(text: &str) -> ModelRc<SharedString> {
+pub fn pieces(text: &str) -> Vec<SharedString> {
     let mut out: Vec<String> = vec![];
     for line in text.lines() {
         // text without line breaks exists too
@@ -358,7 +358,7 @@ pub fn pieces(text: &str) -> ModelRc<SharedString> {
             l.push('\n');
         }
     }
-    model(out.iter().map(SharedString::from).collect())
+    out.iter().map(SharedString::from).collect()
 }
 
 /// Whether an edit from `before` to `now` put in the last word of the field that had the focus before.
@@ -609,6 +609,18 @@ impl Ctl {
         } else {
             c.open_doc(id as i64)
         });
+        on!(on_hold_doc, |c, id| {
+            c.phone.feel(Feel::Held);
+            c.ui().invoke_tick_start();
+            c.tick(id as i64);
+        });
+        on!(on_feel, |c| c.phone.feel(Feel::Far));
+        let w = Rc::downgrade(self);
+        ui.on_word_at(move |i| {
+            let c = w.upgrade();
+            let word = c.map(|c| c.docs.word(i.max(0) as usize, c.filter.borrow().order));
+            word.unwrap_or_default().into()
+        });
         on!(on_tick_start, |c| {
             // it would lie on the buttons for what is ticked
             c.ui().set_toast("".into());
@@ -659,7 +671,15 @@ impl Ctl {
             let ui = c.ui();
             ui.set_search_count(ui.get_search_count() + 1);
         });
-        on!(on_reviewed_doc, |c, id| c.reviewed(id as i64));
+        on!(on_reviewed_doc, |c, id| {
+            // it leaves to the side meanwhile (DocItem in main.slint), and the list closes the gap
+            let w = Rc::downgrade(&c);
+            Timer::single_shot(Duration::from_millis(280), move || {
+                if let Some(c) = w.upgrade() {
+                    c.reviewed(id as i64);
+                }
+            });
+        });
         on!(on_quick_dates, |c, name| {
             // a second tap takes it back
             let f = c.filter.borrow().clone();
@@ -743,7 +763,10 @@ impl Ctl {
         on!(on_pick_query_changed, |c, _t| c.show_pick());
         on!(on_pick_toggle, |c, id| c.toggle_pick(id as i64));
         on!(on_pick_done, |c, yes| c.close_pick(yes));
-        on!(on_view_moved, |c, y, h, w| c.pages.moved(&c, y, h, w));
+        on!(on_view_moved, |c, x, y, w, h, px| {
+            let px = px * c.app.window().scale_factor();
+            c.pages.moved(&c, Look { x, y, w, h, px })
+        });
         on!(on_toggle_keep, |c| c.toggle_keep());
         on!(on_share_doc, |c| c.hand_over(true));
         on!(on_open_elsewhere, |c| c.hand_over(false));
@@ -1639,6 +1662,17 @@ impl Ctl {
         self.reset_view();
         ui.set_doc_is_upload(false);
         ui.set_doc_tab(0);
+        // what the list knows is there at once, the rest a moment later
+        let d = self.docs.find(id).or_else(|| self.inbox.find(id));
+        ui.set_doc_title(d.as_ref().map_or("", |d| &d.title).into());
+        let mut picture = None;
+        if let Some(d) = d {
+            ui.set_doc_keep(d.keep);
+            ui.set_doc_on_phone(d.on_phone);
+            ui.set_doc_in_inbox(self.in_inbox(&d));
+            picture = self.thumbs.get(&d);
+        }
+        self.pages.cover(self, picture, self.thumbs.file(id));
         self.load_detail(id);
         ui.set_page(Page::Document);
         self.show_place(id);
@@ -1646,9 +1680,15 @@ impl Ctl {
         self.look_closer(id);
     }
 
+    fn in_inbox(&self, d: &Doc) -> bool {
+        let names = self.names.borrow();
+        (d.tags.iter()).any(|t| names.get("tags", *t).is_some_and(|e| e.inbox))
+    }
+
     fn reset_view(&self) {
         let ui = self.ui();
         self.pages.close();
+        ui.set_doc_opened(ui.get_doc_opened() + 1);
         ui.set_view_problem("".into());
         ui.set_view_text(Default::default());
         ui.set_view_loading(true);
@@ -1658,28 +1698,31 @@ impl Ctl {
         let e = self.engine.clone();
         // a thread of its own: it may download, and the others go on
         let job = wrap(
-            move || -> Result<(PathBuf, String), NetError> {
-                let p = e.open(id)?;
-                let mime = e.store()?.outside_name(id)?.1;
-                Ok((p, mime))
+            move || -> Result<(PathBuf, String, bool), NetError> {
+                let s = e.store()?;
+                // a file that is here is shown at once: to note that it was opened may have to wait for a sync
+                let here = s.file(id, "view");
+                let fetched = here.is_none();
+                let p = here.map_or_else(|| e.open(id), Ok)?;
+                Ok((p, s.outside_name(id)?.1, fetched))
             },
             move |c, r| {
+                if matches!(r, Ok((_, _, false))) {
+                    c.with_store(move |s| s.mark_opened(id), |_, _| {});
+                }
                 if c.shown.get() != Shown::Doc(id) {
                     return;
                 }
                 match r {
-                    Ok((p, mime)) => {
+                    Ok((p, mime, fetched)) => {
                         c.pages.show(p, mime);
-                        c.load_detail(id);
+                        if fetched {
+                            // its size is known now
+                            c.load_detail(id);
+                        }
                     }
-                    Err(e) => {
-                        let ui = c.ui();
-                        ui.set_view_loading(false);
-                        ui.set_view_problem(match e {
-                            NetError::Offline(_) => "This file is not on this phone, and there is no connection to the server. Its details and text are here.".into(),
-                            e => e.to_string().into(),
-                        });
-                    }
+                    Err(NetError::Offline(_)) => c.pages.fail(c, "This file is not on this phone, and there is no connection to the server. Its details and text are here."),
+                    Err(e) => c.pages.fail(c, &e.to_string()),
                 }
             },
         );
@@ -1688,13 +1731,22 @@ impl Ctl {
 
     fn load_detail(self: &Rc<Self>, id: i64) {
         self.ask_store(
-            move |s| s.detail(id),
+            move |s| {
+                // cutting a long text takes a moment, too
+                Ok(s.detail(id)?.map(|d| {
+                    let text = match d.content.trim() {
+                        "" => pieces("No text was recognised in this document."),
+                        _ => pieces(&d.content),
+                    };
+                    (d, text)
+                }))
+            },
             move |c, r| {
                 if c.shown.get() != Shown::Doc(id) {
                     return;
                 }
                 match r {
-                    Ok(Some(d)) => c.show_detail(d),
+                    Ok(Some((d, text))) => c.show_detail(d, text),
                     Ok(None) => {
                         // removed on the server meanwhile
                         if matches!(c.ui().get_page(), Page::Document | Page::Edit) {
@@ -1710,24 +1762,20 @@ impl Ctl {
         );
     }
 
-    fn show_detail(&self, d: DocDetail) {
+    fn show_detail(&self, d: DocDetail, text: Vec<SharedString>) {
         let ui = self.ui();
         ui.set_doc_title(d.doc.title.as_str().into());
-        ui.set_doc_text(if d.content.trim().is_empty() {
-            pieces("No text was recognised in this document.")
-        } else {
-            pieces(&d.content)
-        });
+        // whoever reads it stays where they are
+        let same = (self.detail.borrow().as_ref())
+            .is_some_and(|b| b.doc.id == d.doc.id && b.content == d.content);
+        if !same {
+            ui.set_doc_text(model(text));
+        }
         ui.set_doc_keep(d.doc.keep);
         ui.set_doc_on_phone(d.doc.on_phone);
         ui.set_doc_can_change(d.can_change);
+        ui.set_doc_in_inbox(d.can_change && self.in_inbox(&d.doc));
         let names = self.names.borrow();
-        let inbox = d
-            .doc
-            .tags
-            .iter()
-            .any(|t| names.get("tags", *t).is_some_and(|e| e.inbox));
-        ui.set_doc_in_inbox(inbox && d.can_change);
         ui.set_doc_tags(fresh(
             ui.get_doc_tags(),
             d.doc
@@ -3126,7 +3174,7 @@ mod tests {
             "x".repeat(5000),
             "line of text\n".repeat(500)
         );
-        let p: Vec<SharedString> = pieces(&text).iter().collect();
+        let p = pieces(&text);
         assert!(p.len() > 8 && p.iter().all(|x| x.chars().count() <= 1010));
         let count = |s: &str, c: char| s.chars().filter(|x| *x == c).count();
         let all: String = p.iter().map(|x| x.as_str()).collect();
@@ -3134,6 +3182,6 @@ mod tests {
             (count(&all, 'x') - 500, count(&all, 'a'), count(&all, 'f')),
             (5000, 1, 500)
         );
-        assert_eq!(pieces("").row_count(), 0);
+        assert!(pieces("").is_empty());
     }
 }

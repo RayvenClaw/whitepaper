@@ -12,7 +12,12 @@ use whitepaper_mobile_core::{
 /// For the page "What's new".
 const NEWS: [(&str, &str); 1] = [(
     "This version",
-    "• Everything the web page can do, the app can do now: labels with their rules, custom fields, saved views, share links, \
+    "• Faster and smoother: lists, search and documents are there at once, also with thousands of documents and \
+       during a sync. What comes and goes moves, unless your phone is set to remove animations.\n\
+     • Push a document in the inbox to the right when you are done with it. Hold one in the list to select several. \
+       In a document, swipe to the next one. Enlarged pages are as sharp as the screen.\n\
+     • In long lists a handle at the edge leads anywhere; a tap on the tab you are on leads back to the top.\n\
+     • Everything the web page can do, the app can do now: labels with their rules, custom fields, saved views, share links, \
        permissions, several documents at once, turning, splitting, merging, cutting and cleaning up pages.\n\
      • Administration: users and groups, the server's backup and settings, its state, and moving in from paperless-ngx.\n\
      • Your account: password, two-factor authentication, browsers and phones that are signed in.\n\

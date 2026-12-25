@@ -2,89 +2,18 @@
 #[allow(dead_code)]
 mod screen;
 
-use screen::{Screen, init};
-use serde_json::json;
+use screen::{
+    Screen, init,
+    library::{library, with_files},
+};
 use slint::ComponentHandle;
 use std::{
     path::Path,
     sync::mpsc::channel,
     time::{Duration, Instant},
 };
-use whitepaper_app::{Page, Ui};
-use whitepaper_mobile_core::{
-    Store,
-    store::{self, Filter},
-    util,
-};
-
-fn library(dir: &Path, n: i64) {
-    let words = [
-        "Rechnung",
-        "Vertrag",
-        "Strom",
-        "Wasser",
-        "Versicherung",
-        "Steuer",
-        "Miete",
-        "Auto",
-        "Schule",
-        "Arzt",
-    ];
-    let mut s = Store::open(dir).unwrap();
-    for (k, v) in [
-        ("server", "http://127.0.0.1:1"),
-        ("user", "eva"),
-        ("token", "t"),
-        ("synced", "2026-12-24T10:00:00Z"),
-    ] {
-        s.set(k, v).unwrap();
-    }
-    let thumb = {
-        let i = image::RgbImage::from_fn(500, 707, |x, y| {
-            image::Rgb(if y % 28 < 9 && (60..420).contains(&x) && y > 60 {
-                [90; 3]
-            } else {
-                [255; 3]
-            })
-        });
-        let mut b = std::io::Cursor::new(vec![]);
-        i.write_to(&mut b, image::ImageFormat::Png).unwrap();
-        b.into_inner()
-    };
-    std::fs::create_dir_all(s.root()).unwrap();
-    let tx = s.tx().unwrap();
-    let list = |what: &str, n: i64| -> Vec<serde_json::Value> {
-        (1..=n)
-            .map(|i| json!({"id": i, "name": format!("{what} {i}"), "color": "#a6cee3", "is_inbox_tag": what == "Tag" && i == 1}))
-            .collect()
-    };
-    store::put_entities(&tx, "tags", &list("Tag", 60)).unwrap();
-    store::put_entities(&tx, "correspondents", &list("Company", 200)).unwrap();
-    store::put_entities(&tx, "document_types", &list("Type", 12)).unwrap();
-    for id in 1..=n {
-        let w = |k: i64| words[((id * k) % 10) as usize];
-        let text: String = (0..300)
-            .map(|i| format!("{} {} ", w(i + 1), (id * i) % 5000))
-            .collect();
-        store::put_doc(&tx, &json!({"id": id, "title": format!("{} {} {id}", w(1), w(3)), "content": text,
-            "created": format!("20{:02}-{:02}-{:02}", 26 - id * 20 / (n + 1), id % 12 + 1, id % 28 + 1),
-            "added": format!("2024-01-01T00:{:02}:{:02}Z", id / 60 % 60, id % 60), "modified": "m", "correspondent": id % 200 + 1, "document_type": id % 12 + 1,
-            "tags": if id % 40 == 0 { vec![1, id % 59 + 2] } else { vec![id % 59 + 2, id % 7 + 2] }, "notes": [], "custom_fields": [],
-            "original_file_name": "a.pdf", "mime_type": "application/pdf", "page_count": 1, "user_can_change": true, "versions": [{"checksum": id.to_string()}]})).unwrap();
-        tx.execute(
-            "INSERT INTO files (doc, kind, etag, size, rev) VALUES (?1, 'thumb', 'e', 1, 'm'), (?1, 'view', 'e', 100000, 'm')",
-            [id],
-        )
-        .unwrap();
-    }
-    tx.commit().unwrap();
-    let root = s.root();
-    let first = root.join("1.thumb");
-    std::fs::write(&first, &thumb).unwrap();
-    for id in 2..=n {
-        std::fs::hard_link(&first, root.join(format!("{id}.thumb"))).unwrap();
-    }
-}
+use whitepaper_app::{Page, Sheet, Ui};
+use whitepaper_mobile_core::{Store, store::Filter, util};
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -155,6 +84,62 @@ fn a_sync_that_writes_does_not_stop_the_screen() {
             && (kept.get("filter")).is_some_and(|f| f.contains("[30]") && f.contains("Title"))
     });
     assert_eq!((ui().get_doc_count(), ui().get_filter_order()), (few, 2));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Pictures of what moves, to be looked at:
+/// `SCREENSHOTS=target/film cargo test --test smooth film -- --ignored`
+#[test]
+#[ignore = "draws pictures"]
+fn film() {
+    let queue = init();
+    let base = std::env::temp_dir().join(format!("wp-film-{}", util::unique()));
+    let dir = base.join("data");
+    library(&dir, 120);
+    with_files(&dir, 120);
+    let s = Screen::start(&queue, &dir);
+    *s.phone.net.lock().unwrap() = None;
+    let ui = || s.ctl.app.global::<Ui>();
+    s.pump(600);
+    let steps = [0, 48, 96, 144, 192, 320];
+    s.film("01-sheet-in", &steps, || ui().set_sheet(Sheet::Add));
+    s.film("02-sheet-out", &steps, || ui().set_sheet(Sheet::None));
+    s.film("03-tab", &steps, || ui().invoke_go(Page::Documents));
+    s.film("04-filter", &steps, || ui().set_sheet(Sheet::Filter));
+    s.film("05-picker", &steps, || {
+        ui().invoke_pick("filter-tags".into())
+    });
+    s.film("06-picker-out", &steps, || ui().invoke_pick_done(false));
+    s.film("07-calendar", &steps, || {
+        ui().invoke_calendar("from".into())
+    });
+    s.film("08-calendar-out", &steps, || ui().invoke_calendar_close());
+    ui().set_sheet(Sheet::None);
+    s.pump(400);
+    s.film("09-doc-in", &steps, || ui().invoke_open_doc(3));
+    s.until("the page is drawn", |s| {
+        s.has("Page 1") && !s.has("Page 1, loading")
+    });
+    let last = [0, 32, 64, 128, 192, 320];
+    s.film("10-zoom-in", &last, || s.touch_twice(300.0, 300.0));
+    s.pump(1500);
+    s.shot("11-sharp");
+    s.film("12-zoom-out", &last, || s.touch_twice(300.0, 300.0));
+    s.film("13-details", &steps, || ui().set_doc_tab(1));
+    s.film("14-next", &steps, || s.touch("Next document"));
+    s.film("15-doc-out", &steps, || ui().invoke_back());
+    s.flick((200.0, 700.0), (200.0, 500.0));
+    s.film("16-scroll", &[0, 100, 400, 800, 1800, 2000], || {});
+    ui().set_query("steuer".into());
+    ui().invoke_query_changed("steuer".into());
+    s.pump(1000);
+    s.shot("16a-found");
+    ui().invoke_go(Page::Inbox);
+    s.pump(500);
+    s.push((120.0, 260.0), 90.0, "17-push-a");
+    s.push((120.0, 260.0), 190.0, "18-push-b");
+    s.film("19-gone", &steps, || {});
+    s.film("20-undo", &steps, || s.touch("Undo"));
     let _ = std::fs::remove_dir_all(&base);
 }
 

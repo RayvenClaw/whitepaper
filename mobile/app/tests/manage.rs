@@ -389,6 +389,7 @@ fn everything_the_web_page_manages() {
     s.ctl.back();
     // pages: nonsense is refused here, sense is asked about
     let write = |field: &str, t: &str| {
+        s.settle();
         for _ in 0..10 {
             if s.find(field).is_some() {
                 break;

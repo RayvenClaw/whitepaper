@@ -75,6 +75,7 @@ fn everything_against_a_real_server() {
         s.pump(700);
     };
     let write = |field: &str, t: &str| {
+        s.settle();
         for _ in 0..14 {
             if s.find(field)
                 .is_some_and(|e| e.absolute_position().y < 760.0)

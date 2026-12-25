@@ -1,6 +1,6 @@
 // One page for everything that is managed on the server: what stands on it is described in Rust (src/ctl/panel.rs),
 // so that a new feature of the web page needs no page of its own here.
-import { Theme, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Toggle, Choice, Segments, Card, TopBar, Scroll, Area, NavRow } from "widgets.slint";
+import { Theme, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Toggle, Choice, Segments, Card, TopBar, Scroll, Area, NavRow, Motion, BusyLine, Tap } from "widgets.slint";
 
 export enum CellKind { text, note, problem, code, fact, nav, toggle, choice, field, secret, area, pick, segments, buttons, button, primary, danger, picture, swatches, progress }
 
@@ -38,8 +38,10 @@ export global Panel {
     in property <bool> again;
     in property <bool> search;
     in-out property <string> query;
-    // counts the pages opened, so that each starts at its top
-    in property <int> page;
+    // how many lie on each other
+    in property <int> depth;
+    // how far the one on top is scrolled
+    in-out property <length> top;
     // more fields of the page for editing a document
     in property <[Cell]> edit;
     callback back;
@@ -67,7 +69,7 @@ component Swatch inherits Rectangle {
     accessible-checkable: true;
     accessible-checked: root.chosen;
     accessible-action-default => { ta.clicked(); }
-    ta := TouchArea { clicked => { root.clicked(); } }
+    ta := Tap { clicked => { root.clicked(); } }
 }
 
 export component CellView inherits VerticalLayout {
@@ -147,7 +149,7 @@ export component CellView inherits VerticalLayout {
             height: 6px;
             border-radius: 3px;
             background: Theme.surface-2;
-            Rectangle { x: 0; width: parent.width * clamp(c.share, 0.02, 1); border-radius: 3px; background: Theme.accent; }
+            Rectangle { x: 0; width: parent.width * clamp(c.share, 0.02, 1); border-radius: 3px; background: Theme.accent; animate width { duration: Motion.state; } }
         }
     }
 }
@@ -157,14 +159,13 @@ export component PanelPage inherits VerticalLayout {
     function reach(y: length) {
         if (y + 24px > scroll.absolute-position.y + scroll.height) { scroll.content-y -= y + 24px - scroll.absolute-position.y - scroll.height; }
     }
-    property <int> page: Panel.page;
-    changed page => { scroll.content-y = 0; }
     TopBar {
         title: Panel.title;
         back => { Panel.back(); }
         if Panel.again: IconButton { icon: Icons.sync; label: "Read again"; enabled: !Panel.loading; clicked => { Panel.act("reload", ""); } }
         if Panel.add != "": IconButton { icon: Icons.plus; label: Panel.add; enabled: !Panel.loading; clicked => { Panel.act("add", ""); } }
     }
+    BusyLine { on: Panel.loading; }
     if Panel.search: VerticalLayout {
         padding-left: 12px;
         padding-right: 12px;
@@ -172,6 +173,7 @@ export component PanelPage inherits VerticalLayout {
         Field { placeholder: "Search"; verbatim: true; text <=> Panel.query; edited(t) => { Panel.set("query", t); } }
     }
     scroll := Scroll {
+        content-y <=> Panel.top;
         vertical-stretch: 1;
         if Panel.problem != "": Rectangle {
             background: Theme.danger-bg;
@@ -181,7 +183,6 @@ export component PanelPage inherits VerticalLayout {
                 Text { text: Panel.problem; color: Theme.danger; wrap: word-wrap; font-size: 0.9375rem; accessible-role: text; accessible-label: self.text; }
             }
         }
-        if Panel.loading: Muted { text: "One moment…"; horizontal-alignment: center; }
         for b in Panel.blocks: Card {
             spacing: 10px;
             if b.title != "": Heading { text: b.title; accessible-role: text; accessible-label: b.title; }
