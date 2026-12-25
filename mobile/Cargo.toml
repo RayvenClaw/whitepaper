@@ -16,3 +16,6 @@ codegen-units = 4
 # Decoding, scaling and compressing pictures is unbearably slow unoptimised; tests do a lot of it.
 [profile.dev.package."*"]
 opt-level = 2
+# So is finding and smoothing the sheets in them, which is our own code.
+[profile.dev.package.whitepaper-mobile-core]
+opt-level = 2

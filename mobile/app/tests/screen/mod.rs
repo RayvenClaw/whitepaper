@@ -13,6 +13,7 @@ use slint::{
 };
 use std::{
     cell::{Cell, RefCell},
+    hash::{BuildHasher, RandomState},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, LazyLock, Mutex},
@@ -28,10 +29,13 @@ use whitepaper_mobile_core::{Engine, backup::Folder, door::PhoneKey, sync::Conne
 type Queue = Arc<Mutex<Vec<(Instant, Box<dyn FnOnce() + Send>)>>>;
 
 /// `LATE=300 cargo test`: every answer takes so many milliseconds longer, as on a busy machine. Finds what does not wait for it.
-static LATE: LazyLock<Duration> = LazyLock::new(|| {
-    let ms = std::env::var("LATE").map_or(0, |v| v.parse().unwrap());
-    Duration::from_millis(ms)
-});
+static LATE: LazyLock<Duration> = LazyLock::new(|| millis("LATE"));
+/// `SLOW=40 cargo test`: every picture takes up to so many milliseconds longer, one more than the other, as on another machine.
+/// Finds what depends on when they come.
+static SLOW: LazyLock<Duration> = LazyLock::new(|| millis("SLOW"));
+fn millis(name: &str) -> Duration {
+    Duration::from_millis(std::env::var(name).map_or(0, |v| v.parse().unwrap()))
+}
 
 struct Proxy(Queue);
 impl EventLoopProxy for Proxy {
@@ -316,6 +320,10 @@ impl Screen {
     }
 
     fn turn(&self) {
+        if !SLOW.is_zero() {
+            let some = RandomState::new().hash_one(0) as f64 / u64::MAX as f64;
+            std::thread::sleep(SLOW.mul_f64(some));
+        }
         let there: Vec<_> = {
             let mut q = self.queue.lock().unwrap();
             let n = q.partition_point(|(at, _)| *at <= Instant::now());

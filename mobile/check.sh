@@ -25,6 +25,7 @@ if [ "$stage" != lint ]; then
 	else
 		echo "no small disk here: the test with a full one is left out" >&2
 	fi
-	cargo test --locked -q
+	# all of them, also after one that failed: whoever reads the log of a release wants to know everything at once
+	cargo test --locked -q --no-fail-fast
 fi
 echo "mobile gate ($stage): OK"

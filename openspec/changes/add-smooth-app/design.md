@@ -63,6 +63,9 @@ While a finger moves, time passes only as the test says, so a flick is as quick 
 Everything beside the screen answers when it likes. With `LATE=300` each answer takes 300 ms longer: whatever does not wait for it, in the tests or in the app, shows. That is how
 two old faults were found: "Edit" right after opening a document offered the one opened before it, and a page that was saved slowly closed the one the user had gone to.
 
+`SLOW=40` lets each picture take up to 40 ms longer, one more than the other: what depends on when they come shows here and not first on a slower machine. Slint takes numbers for equal that are
+less than a millionth apart, so what moves is at its end a moment before it is; where it ends is therefore set, not worked out.
+
 ## Measured
 
 On the build machine with an optimised build (`measure` in `tests/smooth.rs`): 10,000 documents, 200 correspondents, 60 tags.
