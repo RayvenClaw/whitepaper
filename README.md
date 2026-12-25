@@ -43,7 +43,9 @@ release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps
 * **At a glance**: four tabs. *Home* has the number of documents, the inbox, your saved views and document types with counts;
   *Documents* the list with search, views, filters and sorting; *Labels* all tags, correspondents and types; *Inbox* what still has
   to be checked, ticked off one by one, with an undo. **+** scans or adds files from everywhere, pulling a page down syncs, and holding the app's icon offers scan, add and search.
-
+* **Quick**: lists, labels and search are there at once, also with ten thousand documents and in the middle of a sync. Push a document in the inbox to the
+  right when you are done with it, hold one in the list to select several, swipe to get from one document to the next. Enlarged pages are as sharp as the
+  screen. A handle at the edge leads anywhere in a long list; a tap on the tab you are on leads back to its top.
 * **Library**: details, text, thumbnails and files of your documents are on the phone; search, filters, reading, editing (title,
   date, correspondent, type, tags, notes, trash) and your saved views work offline and are synced later. New tags, correspondents and
   types can be created while there is a connection. Files are downloaded over Wi-Fi unless you allow
