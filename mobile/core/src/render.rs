@@ -60,10 +60,14 @@ impl Viewer {
                     }
                     _ => anyhow!("this PDF is damaged and cannot be shown"),
                 })?;
-            let sizes: Vec<(f32, f32)> = doc
-                .pages()
-                .iter()
-                .map(|p| (p.width().value.max(1.0), p.height().value.max(1.0)))
+            // without reading the pages themselves: there may be hundreds
+            let pages = doc.pages();
+            let sizes: Vec<(f32, f32)> = (pages.as_range())
+                .map(|i| match pages.page_size(i) {
+                    Ok(r) => (r.width().value.max(1.0), r.height().value.max(1.0)),
+                    // a broken one among others: the size of most
+                    Err(_) => (595.0, 842.0),
+                })
                 .collect();
             if sizes.is_empty() {
                 bail!("this PDF has no pages");
@@ -106,20 +110,54 @@ impl Viewer {
         let max = (24e6 / r).sqrt().min(8000.0 / r.max(1.0)) as u32;
         let width = width.clamp(16, max.max(16));
         match self {
-            Viewer::Pdf(doc, _) => {
-                let p = doc
-                    .pages()
-                    .get(page as _)
-                    .map_err(|e| anyhow!("page {}: {e}", page + 1))?;
-                let bmp = p
-                    .render_with_config(&PdfRenderConfig::new().set_target_width(width as _))
-                    .map_err(|e| anyhow!("page {} cannot be shown: {e}", page + 1))?;
-                Ok(bmp.as_image().map_err(|e| anyhow!("{e}"))?.into_rgba8())
+            Viewer::Pdf(..) => {
+                let h = ((width as f32 * r).round() as u32).max(1);
+                self.part(page, width, [0, 0, width, h])
             }
             Viewer::Picture(i) => {
                 let w = width.min(i.width());
                 let h = ((w as f32 * r) as u32).max(1);
                 let s = imageops::resize(i.as_ref(), w, h, imageops::FilterType::Triangle);
+                Ok(image::DynamicImage::ImageRgb8(s).into_rgba8())
+            }
+            Viewer::Text(_) => bail!("text has no picture"),
+        }
+    }
+
+    /// Of a page that is `width` pixels wide in all, only the rectangle `[left, top, width, height]`. So a page can be
+    /// looked at as closely as one likes, without drawing much more than fits the screen.
+    pub fn part(&self, page: usize, width: u32, [x, y, w, h]: [u32; 4]) -> Result<RgbaImage> {
+        match self {
+            Viewer::Pdf(doc, _) => {
+                let e = |e: PdfiumError| anyhow!("page {} cannot be shown: {e}", page + 1);
+                let p = doc.pages().get(page as _).map_err(e)?;
+                let mut b = PdfBitmap::empty(w as _, h as _, PdfBitmapFormat::BGRA).map_err(e)?;
+                let how = PdfRenderConfig::new()
+                    .set_target_width(width as _)
+                    .set_origin(-(x as i32), -(y as i32));
+                p.render_into_bitmap_with_config(&mut b, &how).map_err(e)?;
+                Ok(b.as_image().map_err(e)?.into_rgba8())
+            }
+            Viewer::Picture(i) => {
+                let k = i.width() as f32 / width.max(1) as f32;
+                let of = |v: u32| (v as f32 * k) as u32;
+                let s = if k > 1.0 {
+                    let (x, y) = (of(x).min(i.width() - 1), of(y).min(i.height() - 1));
+                    let cut = imageops::crop_imm(i.as_ref(), x, y, of(w).max(1), of(h).max(1));
+                    imageops::resize(&*cut, w, h, imageops::FilterType::Triangle)
+                } else {
+                    // it has no more than this; and exactly there, or it would jump when it comes
+                    let (ow, oh) = (of(w).max(1), of(h).max(1));
+                    let at = |o: u32, all: u32, from: u32, len: u32, end: u32| {
+                        let v = from as f32 + (o as f32 + 0.5) * len as f32 / all as f32;
+                        (v * k - 0.5).clamp(0.0, (end - 1) as f32)
+                    };
+                    image::RgbImage::from_fn(ow, oh, |ox, oy| {
+                        let (sx, sy) = (at(ox, ow, x, w, i.width()), at(oy, oh, y, h, i.height()));
+                        let p = imageops::interpolate_bilinear(i.as_ref(), sx, sy);
+                        p.unwrap_or(image::Rgb([255; 3]))
+                    })
+                };
                 Ok(image::DynamicImage::ImageRgb8(s).into_rgba8())
             }
             Viewer::Text(_) => bail!("text has no picture"),
@@ -182,10 +220,25 @@ mod tests {
         assert!(px[0] > 180 && px[2] < 40 && px[3] == 255, "{px:?}");
         assert!(v.render(7, 300).is_err());
         assert!(v.render(1, 100_000).unwrap().width() <= 8000);
+        // a part is what the whole page shows there
+        let part = v.part(0, 300, [120, 100, 90, 50]).unwrap();
+        assert_eq!(part.dimensions(), (90, 50));
+        assert_eq!(part.get_pixel(45, 25), i.get_pixel(165, 125));
 
         red.save(d.0.join("x.png")).unwrap();
         let v = Viewer::open(&d.0.join("x.png"), "image/png").unwrap();
         assert_eq!(v.render(0, 150).unwrap().dimensions(), (150, 200));
+        let part = |width, r| v.part(0, width, r).unwrap().dimensions();
+        assert_eq!(part(150, [50, 100, 100, 100]), (100, 100));
+        // looked at more closely than it was taken: as it is
+        assert_eq!(part(600, [300, 400, 300, 400]), (150, 200));
+        assert_eq!(part(600, [590, 790, 10, 10]), (5, 5));
+        // to the half of one of its own pixels
+        let two =
+            image::RgbImage::from_fn(4, 4, |x, _| image::Rgb([if x < 2 { 0 } else { 200 }; 3]));
+        let v = Viewer::Picture(Box::new(two));
+        let i = v.part(0, 16, [6, 0, 4, 4]).unwrap();
+        assert_eq!(i.get_pixel(0, 0).0, [100, 100, 100, 255]);
         std::fs::write(d.0.join("t"), "Grüße\r\nZeile 2").unwrap();
         assert!(
             matches!(Viewer::open(&d.0.join("t"), "text/plain").unwrap(), Viewer::Text(t) if t == "Grüße\nZeile 2")
