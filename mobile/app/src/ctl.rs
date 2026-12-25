@@ -977,6 +977,13 @@ impl Ctl {
         self.refresh();
     }
 
+    /// Something begun on the page `from` is done: on to the next page, unless the user went elsewhere meanwhile.
+    fn go_on(&self, from: Page, to: Page) {
+        if self.ui().get_page() == from {
+            self.ui().set_page(to);
+        }
+    }
+
     pub fn back(self: &Rc<Self>) {
         let ui = self.ui();
         if !self.open.get() {
@@ -1875,7 +1882,8 @@ impl Ctl {
             move |c, r| {
                 let Some(before) = c.report(r) else { return };
                 // the open one is finished: on to the next
-                if c.ui().get_page() == Page::Document && c.tab.get() == Page::Inbox {
+                let open = c.ui().get_page() == Page::Document && c.shown.get() == Shown::Doc(id);
+                if open && c.tab.get() == Page::Inbox {
                     c.back();
                 }
                 c.toast_with("Removed from the inbox.", "Undo", move |c| {
@@ -2218,7 +2226,7 @@ impl Ctl {
                         ui.set_scan_title(default_scan_title().into());
                         c.scan_about.replace(c.defaults());
                         ui.set_scan_date("".into());
-                        ui.set_page(Page::Uploads);
+                        c.go_on(Page::Scan, Page::Uploads);
                         if c.phone.network().is_none() {
                             c.toast("Saved. It is uploaded as soon as there is a connection.");
                         }

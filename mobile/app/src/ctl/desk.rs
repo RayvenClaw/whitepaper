@@ -1019,6 +1019,7 @@ impl Ctl {
             _ => None,
         };
         let total = what.count();
+        let from = self.ui().get_page();
         self.with_store(
             move |s| {
                 let title = Some(title).filter(|t| !t.is_empty());
@@ -1060,7 +1061,10 @@ impl Ctl {
                     }
                     None => {}
                 }
-                c.ui().set_page(Page::Uploads);
+                // the page may ask about the next ones already
+                if c.desk.pending.borrow().is_none() {
+                    c.go_on(from, Page::Uploads);
+                }
                 c.reschedule();
                 c.sync(false);
             },
@@ -1256,6 +1260,7 @@ impl Ctl {
     }
 
     pub(super) fn import_notes(self: &Rc<Self>, l: Vec<Incoming>) {
+        let from = self.ui().get_page();
         self.with_store(
             move |s| {
                 let (look, about) = (look(|k| s.get(k)), s.upload_defaults());
@@ -1283,7 +1288,7 @@ impl Ctl {
                 }
                 Ok((n, problem))
             },
-            |c, r| {
+            move |c, r| {
                 let Some((n, problem)) = c.report(r) else {
                     return;
                 };
@@ -1292,7 +1297,7 @@ impl Ctl {
                     None => format!("{n} notes imported."),
                 });
                 if n > 0 {
-                    c.ui().set_page(Page::Uploads);
+                    c.go_on(from, Page::Uploads);
                 }
                 c.reschedule();
                 c.sync(false);
