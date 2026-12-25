@@ -1,5 +1,5 @@
 //! Saved views: paperless-ngx filter rules, applied to the library on the phone.
-use crate::store::{Filter, NOW, fts_query};
+use crate::store::{Filter, IN_INBOX, NOW, fts_query};
 use rusqlite::types::ToSql;
 use serde_json::{Value, json};
 
@@ -19,7 +19,7 @@ fn like(v: &str) -> String {
 pub fn field_sql(id: i64, op: &str, v: &Value, binds: &mut Binds) -> Option<String> {
     let there = |cond: &str| {
         format!(
-            "EXISTS (SELECT 1 FROM json_each({NOW}, '$.custom_fields') f WHERE json_extract(f.value, '$.field') = {id}{cond})"
+            "(d.field_count > 0 AND EXISTS (SELECT 1 FROM json_each({NOW}, '$.custom_fields') f WHERE json_extract(f.value, '$.field') = {id}{cond}))"
         )
     };
     let value = "json_extract(f.value, '$.value')";
@@ -259,7 +259,9 @@ pub fn sql(view: &Value, binds: &mut Binds) -> Option<String> {
             format!("substr({col}, 1, 10) {op} ?")
         };
         let field = |cond: String| {
-            format!("EXISTS (SELECT 1 FROM json_each({NOW}, '$.custom_fields') f WHERE {cond})")
+            format!(
+                "(d.field_count > 0 AND EXISTS (SELECT 1 FROM json_each({NOW}, '$.custom_fields') f WHERE {cond}))"
+            )
         };
         let words = |cols: &str, binds: &mut Binds| {
             let q = fts_query(text)?;
@@ -283,11 +285,9 @@ pub fn sql(view: &Value, binds: &mut Binds) -> Option<String> {
             2 => is("d.asn".into())?,
             3 => is("d.correspondent".into())?,
             4 => is("d.document_type".into())?,
-            5 => format!(
-                "{not}EXISTS (SELECT 1 FROM doc_tags x JOIN entities e ON e.kind = 'tags' AND e.id = x.tag WHERE x.doc = d.id AND json_extract(e.raw, '$.is_inbox_tag') = 1)"
-            ),
+            5 => format!("{not}{IN_INBOX}"),
             6 => format!(
-                "EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id AND x.tag = {})",
+                "d.id IN (SELECT doc FROM doc_tags WHERE tag = {})",
                 number()?
             ),
             7 => format!("{not}EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id)"),
@@ -301,7 +301,7 @@ pub fn sql(view: &Value, binds: &mut Binds) -> Option<String> {
             15 => date("d.modified", "<", binds),
             16 => date("d.modified", ">", binds),
             17 => format!(
-                "NOT EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id AND x.tag IN ({}))",
+                "d.id NOT IN (SELECT doc FROM doc_tags WHERE tag IN ({}))",
                 ids()?
             ),
             18 => format!("d.asn IS {}NULL", if yes { "" } else { "NOT " }),
@@ -311,18 +311,18 @@ pub fn sql(view: &Value, binds: &mut Binds) -> Option<String> {
             19 | 49 => words("title content", binds)?,
             48 => words("title", binds)?,
             22 => format!(
-                "EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id AND x.tag IN ({}))",
+                "d.id IN (SELECT doc FROM doc_tags WHERE tag IN ({}))",
                 ids()?
             ),
             23 => format!("d.asn > {}", number()?),
             24 => format!("d.asn < {}", number()?),
-            25 => is(json("storage_path"))?,
+            25 => is("d.storage_path".into())?,
             26 => format!("d.correspondent IN ({})", ids()?),
             27 => format!("coalesce(d.correspondent, -1) NOT IN ({})", ids()?),
             28 => format!("d.document_type IN ({})", ids()?),
             29 => format!("coalesce(d.document_type, -1) NOT IN ({})", ids()?),
-            30 => format!("{} IN ({})", json("storage_path"), ids()?),
-            31 => format!("coalesce({}, -1) NOT IN ({})", json("storage_path"), ids()?),
+            30 => format!("d.storage_path IN ({})", ids()?),
+            31 => format!("coalesce(d.storage_path, -1) NOT IN ({})", ids()?),
             32 => is(json("owner"))?,
             33 => format!("{} IN ({})", json("owner"), ids()?),
             34 => format!("{} IS {}NULL", json("owner"), if yes { "" } else { "NOT " }),
@@ -364,27 +364,23 @@ pub fn order(view: &Value) -> &'static str {
         ("added", false) => "d.added DESC, d.id DESC",
         ("modified", true) => "d.modified, d.id DESC",
         ("modified", false) => "d.modified DESC, d.id DESC",
-        ("page_count", true) => {
-            "json_extract(coalesce(d.now, d.server), '$.page_count'), d.id DESC"
-        }
-        ("page_count", false) => {
-            "json_extract(coalesce(d.now, d.server), '$.page_count') DESC, d.id DESC"
-        }
-        ("title", true) => "d.title COLLATE names, d.id DESC",
-        ("title", false) => "d.title COLLATE names DESC, d.id DESC",
+        ("page_count", true) => "d.page_count, d.id DESC",
+        ("page_count", false) => "d.page_count DESC, d.id DESC",
+        ("title", true) => "name_key(d.title), d.id DESC",
+        ("title", false) => "name_key(d.title) DESC, d.id DESC",
         ("archive_serial_number", true) => "d.asn, d.id DESC",
         ("archive_serial_number", false) => "d.asn DESC, d.id DESC",
         ("correspondent__name", true) => {
-            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE names, d.id DESC"
+            "name_key((SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent)), d.id DESC"
         }
         ("correspondent__name", false) => {
-            "(SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent) COLLATE names DESC, d.id DESC"
+            "name_key((SELECT name FROM entities WHERE kind = 'correspondents' AND id = d.correspondent)) DESC, d.id DESC"
         }
         ("document_type__name", true) => {
-            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE names, d.id DESC"
+            "name_key((SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type)), d.id DESC"
         }
         ("document_type__name", false) => {
-            "(SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type) COLLATE names DESC, d.id DESC"
+            "name_key((SELECT name FROM entities WHERE kind = 'document_types' AND id = d.document_type)) DESC, d.id DESC"
         }
         _ => "d.created DESC, d.id DESC",
     }

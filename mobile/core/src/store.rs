@@ -5,7 +5,8 @@
 use crate::{util, views};
 use anyhow::{Context, Result, bail};
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::ToSql,
+    Connection, OptionalExtension, Transaction, TransactionBehavior, functions::FunctionFlags,
+    params, types::ToSql,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -67,7 +68,7 @@ CREATE TABLE scan_pages (
 ";
 
 /// Changes to the database since the first release, applied in order; `SCHEMA` is version 1.
-const UPGRADES: [&str; 3] = [
+const UPGRADES: [&str; 4] = [
     "
 ALTER TABLE uploads ADD COLUMN correspondent INTEGER;
 ALTER TABLE uploads ADD COLUMN document_type INTEGER;
@@ -76,10 +77,21 @@ ALTER TABLE uploads ADD COLUMN created TEXT;
     // `server` with the waiting edits on top; empty while there are none
     "ALTER TABLE docs ADD COLUMN now TEXT;",
     "ALTER TABLE scan_pages ADD COLUMN smooth INTEGER NOT NULL DEFAULT 0;",
+    // Lists, orders and counts are read from this index alone. In the table the text of a document stands before its
+    // title, its date and the rest, so that looking at any of them means going past all of the text.
+    "
+ALTER TABLE docs ADD COLUMN storage_path INTEGER GENERATED ALWAYS AS (json_extract(coalesce(now, server), '$.storage_path')) VIRTUAL;
+ALTER TABLE docs ADD COLUMN page_count INTEGER GENERATED ALWAYS AS (json_extract(coalesce(now, server), '$.page_count')) VIRTUAL;
+ALTER TABLE docs ADD COLUMN field_count INTEGER GENERATED ALWAYS AS (json_array_length(coalesce(now, server), '$.custom_fields')) VIRTUAL;
+DROP INDEX docs_created;
+CREATE INDEX docs_list ON docs (hidden, created DESC, id DESC, title, added, modified, correspondent, document_type, storage_path, asn, page_count, field_count, keep);
+",
 ];
 
 /// A document as it is shown, as JSON, in a query over `docs d`.
 pub const NOW: &str = "coalesce(d.now, d.server)";
+/// It has an inbox tag, in a query over `docs d`.
+pub const IN_INBOX: &str = "d.id IN (SELECT x.doc FROM entities e JOIN doc_tags x ON x.tag = e.id WHERE e.kind = 'tags' AND json_extract(e.raw, '$.is_inbox_tag') = 1)";
 
 pub const KINDS: [&str; 6] = [
     "tags",
@@ -406,6 +418,13 @@ impl Store {
         let mut db = Connection::open(dir.join("library.db"))?;
         db.busy_timeout(Duration::from_secs(20))?;
         db.create_collation(crate::names::COLLATION, crate::names::compare)?;
+        // for the order of whole lists: worked out once for each name, not for each comparison
+        db.create_scalar_function(
+            "name_key",
+            1,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            |c| Ok(c.get::<Option<String>>(0)?.map(|n| crate::names::key(&n))),
+        )?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         // FULL: a queued upload must survive the battery being pulled
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -433,6 +452,15 @@ impl Store {
         })
     }
 
+    /// Another value than before if anything in the library was changed since, by this connection or another one.
+    pub fn state(&self) -> Result<(i64, i64)> {
+        Ok(self.db.query_row(
+            "SELECT data_version, total_changes() FROM pragma_data_version",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
     pub fn tx(&mut self) -> Result<Transaction<'_>> {
         Ok(self
             .db
@@ -453,6 +481,14 @@ impl Store {
     }
     pub fn flag(&self, key: &str, default: bool) -> bool {
         self.get(key).map_or(default, |v| v == "1")
+    }
+    /// All of them, for the screens, which must not wait for one.
+    pub fn all(&self) -> Result<HashMap<String, String>> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT key, value FROM meta")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?)
     }
 
     // ---- files ----
@@ -617,21 +653,20 @@ impl Store {
     fn where_sql(&self, f: &Filter, binds: &mut Vec<Box<dyn ToSql>>) -> String {
         let mut w = vec!["d.hidden = 0".to_string()];
         for t in &f.tags {
-            w.push("EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id AND x.tag = ?)".into());
+            w.push("d.id IN (SELECT doc FROM doc_tags WHERE tag = ?)".into());
             binds.push(Box::new(*t));
         }
         for t in &f.without {
-            w.push("NOT EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id AND x.tag = ?)".into());
+            w.push("d.id NOT IN (SELECT doc FROM doc_tags WHERE tag = ?)".into());
             binds.push(Box::new(*t));
         }
         if f.untagged {
             w.push("NOT EXISTS (SELECT 1 FROM doc_tags x WHERE x.doc = d.id)".into());
         }
-        let storage = format!("json_extract({NOW}, '$.storage_path')");
         for (col, v) in [
             ("d.correspondent", f.correspondent),
             ("d.document_type", f.document_type),
-            (&storage, f.storage_path),
+            ("d.storage_path", f.storage_path),
         ] {
             match v {
                 None => {}
@@ -652,7 +687,7 @@ impl Store {
             }
         }
         if f.inbox {
-            w.push("EXISTS (SELECT 1 FROM doc_tags x JOIN entities e ON e.kind = 'tags' AND e.id = x.tag WHERE x.doc = d.id AND json_extract(e.raw, '$.is_inbox_tag') = 1)".into());
+            w.push(IN_INBOX.into());
         }
         if f.on_phone {
             w.push("EXISTS (SELECT 1 FROM files x WHERE x.doc = d.id AND x.kind = 'view')".into());
@@ -796,45 +831,43 @@ impl Store {
         )?)
     }
 
-    pub fn list(&self, f: &Filter, limit: usize, offset: usize) -> Result<Vec<Doc>> {
-        let mut binds = vec![];
-        let w = self.where_sql(f, &mut binds);
+    fn order_sql(&self, f: &Filter) -> String {
         let view = f.view.and_then(|v| self.view(v).ok().flatten());
         let by_name = |kind: &str, id: &str| {
             format!(
-                "(SELECT name FROM entities WHERE kind = '{kind}' AND id = {id}) COLLATE names, d.id DESC"
+                "name_key((SELECT name FROM entities WHERE kind = '{kind}' AND id = {id})), d.id DESC"
             )
         };
-        let storage = format!("json_extract({NOW}, '$.storage_path')");
-        let order: &str = &match (f.order, &view) {
+        let order = match (f.order, &view) {
             (Order::Created | Order::Relevance, Some(v)) => views::order(v).to_string(),
             (Order::Created | Order::Relevance, _) => "d.created DESC, d.id DESC".into(),
             (Order::Added, _) => "d.added DESC, d.id DESC".into(),
-            (Order::Title, _) => "d.title COLLATE names, d.id DESC".into(),
+            (Order::Title, _) => "name_key(d.title), d.id DESC".into(),
             (Order::Modified, _) => "d.modified DESC, d.id DESC".into(),
             (Order::Correspondent, _) => by_name("correspondents", "d.correspondent"),
             (Order::Type, _) => by_name("document_types", "d.document_type"),
-            (Order::Storage, _) => by_name("storage_paths", &storage),
+            (Order::Storage, _) => by_name("storage_paths", "d.storage_path"),
             (Order::Asn, _) => "d.asn DESC, d.id DESC".into(),
-            (Order::Pages, _) => {
-                format!("json_extract({NOW}, '$.page_count') DESC, d.id DESC")
-            }
+            (Order::Pages, _) => "d.page_count DESC, d.id DESC".into(),
         };
+        if !f.reverse {
+            return order;
+        }
         // turned round as a whole, whatever a view sorts by
-        let turned;
-        let order = if f.reverse {
-            turned = parts(order)
-                .iter()
-                .map(|o| match o.strip_suffix(" DESC") {
-                    Some(o) => o.to_string(),
-                    None => format!("{} DESC", o.trim_end_matches(" ASC")),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            &turned
-        } else {
-            order
-        };
+        parts(&order)
+            .iter()
+            .map(|o| match o.strip_suffix(" DESC") {
+                Some(o) => o.to_string(),
+                None => format!("{} DESC", o.trim_end_matches(" ASC")),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub fn list(&self, f: &Filter, limit: usize, offset: usize) -> Result<Vec<Doc>> {
+        let mut binds = vec![];
+        let w = self.where_sql(f, &mut binds);
+        let order = self.order_sql(f);
         let searching = !f.text.trim().is_empty();
         let mut q = self.db.prepare(&format!(
             "SELECT {DOC_COLS} FROM docs d WHERE {w} ORDER BY {order} LIMIT {limit} OFFSET {offset}"
@@ -860,11 +893,31 @@ impl Store {
                 d.snippet = snippet(&content, &f.text);
             }
         }
-        for d in &mut out {
-            d.tags = self.doc_tags(d.id)?;
-        }
+        self.add_tags(&mut out)?;
         self.add_facts(&mut out)?;
         Ok(out)
+    }
+
+    fn add_tags(&self, docs: &mut [Doc]) -> Result<()> {
+        // for many documents all there are are read in one go, which is faster than asking for each
+        if docs.len() < 200 {
+            for d in docs {
+                d.tags = self.doc_tags(d.id)?;
+            }
+            return Ok(());
+        }
+        let mut of: HashMap<i64, Vec<i64>> = HashMap::with_capacity(docs.len());
+        let mut q = self
+            .db
+            .prepare_cached("SELECT doc, tag FROM doc_tags ORDER BY doc, tag")?;
+        let mut rows = q.query([])?;
+        while let Some(r) = rows.next()? {
+            of.entry(r.get(0)?).or_default().push(r.get(1)?);
+        }
+        for d in docs {
+            d.tags = of.remove(&d.id).unwrap_or_default();
+        }
+        Ok(())
     }
 
     /// What the lists show besides, if the user wants that.
@@ -1090,28 +1143,31 @@ impl Store {
     }
 
     pub fn entities(&self, kind: &str) -> Result<Vec<Entity>> {
-        let count = match kind {
+        // counted in one go: a question for each of them would go through all documents every time
+        let counted = match kind {
             "tags" => {
-                "(SELECT count(*) FROM doc_tags x JOIN docs d ON d.id = x.doc WHERE x.tag = e.id AND d.hidden = 0)"
+                "SELECT tag AS id, count(*) AS n FROM doc_tags WHERE doc NOT IN (SELECT id FROM docs WHERE hidden = 1) GROUP BY tag"
             }
             "correspondents" => {
-                "(SELECT count(*) FROM docs d WHERE d.correspondent = e.id AND d.hidden = 0)"
+                "SELECT correspondent AS id, count(*) AS n FROM docs WHERE hidden = 0 GROUP BY correspondent"
             }
             "document_types" => {
-                "(SELECT count(*) FROM docs d WHERE d.document_type = e.id AND d.hidden = 0)"
+                "SELECT document_type AS id, count(*) AS n FROM docs WHERE hidden = 0 GROUP BY document_type"
             }
             "storage_paths" => {
-                "(SELECT count(*) FROM docs d WHERE json_extract(coalesce(d.now, d.server), '$.storage_path') = e.id AND d.hidden = 0)"
+                "SELECT storage_path AS id, count(*) AS n FROM docs WHERE hidden = 0 GROUP BY storage_path"
             }
             "custom_fields" => {
-                "(SELECT count(*) FROM docs d WHERE d.hidden = 0 AND EXISTS (SELECT 1 FROM json_each(coalesce(d.now, d.server), '$.custom_fields') f WHERE json_extract(f.value, '$.field') = e.id))"
+                "SELECT json_extract(f.value, '$.field') AS id, count(DISTINCT d.id) AS n FROM docs d, json_each(coalesce(d.now, d.server), '$.custom_fields') f
+                 WHERE d.hidden = 0 AND d.field_count > 0 GROUP BY 1"
             }
-            _ => "0",
+            _ => "SELECT 0 AS id, 0 AS n",
         };
         Ok(self
             .db
             .prepare(&format!(
-                "SELECT e.id, e.name, coalesce(json_extract(e.raw, '$.color'), ''), {count}, coalesce(json_extract(e.raw, '$.is_inbox_tag'), 0) FROM entities e WHERE e.kind = ? ORDER BY e.name COLLATE names"
+                "SELECT e.id, e.name, coalesce(json_extract(e.raw, '$.color'), ''), coalesce(c.n, 0), coalesce(json_extract(e.raw, '$.is_inbox_tag'), 0)
+                 FROM entities e LEFT JOIN ({counted}) c ON c.id = e.id WHERE e.kind = ? ORDER BY e.name COLLATE names"
             ))?
             .query_map([kind], |r| {
                 Ok(Entity {
@@ -1907,9 +1963,26 @@ pub mod tests {
             db.execute_batch(SCHEMA).unwrap();
             db.pragma_update(None, "user_version", 1).unwrap();
             db.execute("INSERT INTO uploads (name, mime, path, size, sha256, queued) VALUES ('a.pdf', 'x', 'p', 1, 's', 'q')", []).unwrap();
+            for (id, path) in [(1, 4), (2, 5)] {
+                db.execute(
+                    "INSERT INTO docs (id, server, title) VALUES (?, ?, 'Old')",
+                    params![id, json!({"storage_path": path, "page_count": 3, "custom_fields": [{"field": 1, "value": 2}]}).to_string()],
+                )
+                .unwrap();
+            }
         }
         let s = Store::open(&d.0).unwrap();
         assert_eq!(s.uploads().unwrap()[0].about, About::default());
+        let in_path = Filter {
+            storage_path: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(s.list(&in_path, 9, 0).unwrap()[0].id, 1);
+        let with_field = Filter {
+            field: Some((1, "exact".into(), json!(2))),
+            ..Default::default()
+        };
+        assert_eq!(s.count(&with_field).unwrap(), 2);
         drop(s);
         Store::open(&d.0).unwrap();
     }
@@ -1971,6 +2044,118 @@ pub mod tests {
             ),
             (3, 0, 3)
         );
+    }
+
+    /// Each label with its number of documents, however many labels and documents there are.
+    #[test]
+    fn labels_are_counted_without_what_is_hidden() {
+        let (_d, mut s) = filled();
+        for i in 4..=300 {
+            let mut v = server_doc(i, &format!("Vertrag {i}"));
+            v["correspondent"] = json!((i % 2 == 0).then_some(1));
+            v["storage_path"] = json!((i % 3 == 0).then_some(7));
+            v["custom_fields"] = json!([{"field": 5, "value": i}, {"field": 5, "value": 0}]);
+            v["tags"] = json!([2, 1]);
+            put_doc(&s.db, &v).unwrap();
+        }
+        for (kind, id) in [
+            ("storage_paths", 7),
+            ("custom_fields", 5),
+            ("storage_paths", 8),
+        ] {
+            put_entity(
+                &s.db,
+                kind,
+                &json!({"id": id, "name": format!("{kind} {id}")}),
+            )
+            .unwrap();
+        }
+        let counts = |s: &Store, kind: &str| -> Vec<i64> {
+            s.entities(kind).unwrap().iter().map(|e| e.count).collect()
+        };
+        assert_eq!(counts(&s, "tags"), [300, 297]);
+        assert_eq!(counts(&s, "correspondents"), [3 + 149]);
+        assert_eq!(counts(&s, "storage_paths"), [99, 0]);
+        assert_eq!(counts(&s, "custom_fields"), [297], "each document once");
+        // hidden until the server confirms it, and with a change that was not sent yet
+        s.delete_doc(6).unwrap();
+        s.edit_fields(12, json!({"storage_path": 8}).as_object().unwrap().clone())
+            .unwrap();
+        assert_eq!(counts(&s, "tags"), [299, 296]);
+        assert_eq!(counts(&s, "correspondents"), [151]);
+        assert_eq!(counts(&s, "storage_paths"), [97, 1]);
+        assert_eq!(counts(&s, "custom_fields"), [296]);
+        // tags are the same, asked for one by one or all at once
+        let all = s.list(&Filter::default(), 1000, 0).unwrap();
+        assert_eq!(all.len(), 299);
+        for d in all {
+            assert_eq!(d.tags, s.doc_tags(d.id).unwrap());
+        }
+    }
+
+    /// Reading the documents themselves takes many times as long, because their text is in between.
+    #[test]
+    fn lists_are_read_from_the_index() {
+        let (_d, s) = filled();
+        let plan = |f: &Filter| -> String {
+            let mut binds = vec![];
+            let w = s.where_sql(f, &mut binds);
+            let order = s.order_sql(f);
+            s.db.prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT {DOC_COLS} FROM docs d WHERE {w} ORDER BY {order}"
+            ))
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .map(|l| l.unwrap() + "\n")
+            .collect()
+        };
+        for order in Order::ALL {
+            for f in [
+                Filter::default(),
+                Filter {
+                    tags: vec![1],
+                    without: vec![2],
+                    inbox: true,
+                    ..Default::default()
+                },
+                Filter {
+                    correspondent: Some(1),
+                    document_type: Some(0),
+                    storage_path: Some(3),
+                    from: "2024-01-01".into(),
+                    ..Default::default()
+                },
+            ] {
+                let p = plan(&Filter { order, ..f });
+                assert!(
+                    p.contains(" d USING") && p.contains("INDEX docs_list"),
+                    "{order:?}: {p}"
+                );
+            }
+        }
+        assert!(plan(&Filter::default()).contains("COVERING INDEX docs_list"));
+        assert!(
+            !plan(&Filter::default()).contains("TEMP B-TREE"),
+            "in order already"
+        );
+    }
+
+    #[test]
+    fn whoever_changes_something_is_noticed() {
+        let (d, mut s) = filled();
+        let (mine, before) = (Store::open(&d.0).unwrap(), s.state().unwrap());
+        assert_eq!(s.state().unwrap(), before);
+        mine.set("a", "1").unwrap();
+        let after = s.state().unwrap();
+        assert_ne!(after, before);
+        s.edit_tags(1, &[2]).unwrap();
+        assert_ne!(s.state().unwrap(), after);
+        let now = s.state().unwrap();
+        drop(s.list(&Filter::default(), 9, 0).unwrap());
+        assert_eq!(s.state().unwrap(), now, "reading changes nothing");
     }
 
     #[test]

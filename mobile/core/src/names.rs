@@ -84,9 +84,48 @@ pub fn compare(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// A text whose plain order is that of `compare`: for long lists, where each name is compared many times.
+#[allow(dead_code)] // the server has no use for it
+pub fn key(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut l = name.chars().flat_map(plain).flatten().peekable();
+    while let Some(c) = l.next() {
+        if !c.is_ascii_digit() {
+            out.push(c);
+            continue;
+        }
+        // among other characters a number stands where digits do; among numbers the longer one is higher
+        let mut number = String::new();
+        let mut next = Some(c);
+        while let Some(c) = next {
+            if !(number.is_empty() && c == '0') {
+                number.push(c);
+            }
+            next = l.next_if(char::is_ascii_digit);
+        }
+        out.push('0');
+        out.push(char::from_u32(number.len() as u32 + 1).unwrap_or(char::MAX));
+        out += &number;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_have_the_order_of_names() {
+        let l = "| |0|00|007|7|7a|07b|10|10 a|1.5|2|-1|a|A|ä|a1|a01|a2|a10|a10b|a9999999999999999999999|\
+             a10000000000000000000000|Ärzte|arzte 2|ß|ss|ssa|Æ|ae|aé|Invoice 2|Invoice 10|invoice 02 b|\
+             Österreich|Orange|Otto|#|~|日本|日本 2|日本 10|e\u{301}|é";
+        let l: Vec<&str> = l.split('|').collect();
+        for a in &l {
+            for b in &l {
+                assert_eq!(key(a).cmp(&key(b)), compare(a, b), "{a:?} and {b:?}");
+            }
+        }
+    }
 
     fn sorted(mut l: Vec<&str>) -> Vec<&str> {
         l.sort_by(|a, b| compare(a, b));

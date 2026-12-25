@@ -21,5 +21,6 @@ pub mod util;
 pub mod views;
 
 pub use reqwest::Url;
+pub use serde::{Serialize, de::DeserializeOwned};
 pub use store::Store;
 pub use sync::Engine;
