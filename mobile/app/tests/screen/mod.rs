@@ -535,6 +535,10 @@ impl Screen {
         self.press((p.x + s.width / 2.0, p.y + s.height / 2.0));
         self.turn();
     }
+    /// The next picture comes so many milliseconds later.
+    pub fn picture_after(&self, ms: u64) {
+        self.by_the_clock(|pass| pass(ms));
+    }
     pub fn touch_twice(&self, x: f32, y: f32) {
         for _ in 0..2 {
             self.press((x, y));

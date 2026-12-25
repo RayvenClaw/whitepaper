@@ -171,6 +171,14 @@ fn fingers() {
     s.until("as before", |_| {
         ui().get_view_zoom() == 1.0 && ui().get_view_parts().row_count() == 0
     });
+    // whenever its pictures come, it ends where it should, not only next to it
+    for ms in 0..30 {
+        s.touch_twice(150.0, middle);
+        s.picture_after(ms);
+        s.settle();
+        let goal = if ms % 2 == 0 { 2.5 } else { 1.0 };
+        assert_eq!(ui().get_view_zoom(), goal, "after {ms} ms");
+    }
     s.ctl.back();
     assert_eq!(ui().get_page(), Page::Inbox);
     // whoever is quicker than the library changes the one that is open, not the one before

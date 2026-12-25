@@ -1299,8 +1299,10 @@ component Viewer inherits Rectangle {
     }
     function move() {
         if (root.gliding) {
-            root.zoom-to(root.from + (root.to - root.from) * glide.at, root.px, root.py, root.at-x, root.at-y);
-            if (glide.at == 1) {
+            // numbers count as equal a moment before they are, and it stays where it is then
+            let there = glide.at == 1;
+            root.zoom-to(there ? root.to : root.from + (root.to - root.from) * glide.at, root.px, root.py, root.at-x, root.at-y);
+            if (there) {
                 root.gliding = false;
                 root.report();
             }
