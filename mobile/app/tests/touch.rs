@@ -155,6 +155,7 @@ fn fingers() {
     let top = || s.ctl.app.global::<Panel>().get_top();
     s.drag((200.0, 500.0), (200.0, 450.0));
     s.pump(1000);
+    s.settle();
     let seen = top();
     assert!(seen < 0.0, "there is something to scroll");
     s.tap("Similar documents");
@@ -194,13 +195,12 @@ fn fingers() {
     s.tap("Cancel");
     s.drag((200.0, 700.0), (200.0, 200.0));
     s.until("scrolled away", |s| s.find(&first).is_none());
-    // somewhere else and back: as it was left
-    s.pump(1500);
+    // somewhere else and back: as it was left, once it has come to rest
+    s.until("the handle is gone", |s| !s.has("Scroll quickly"));
     let seen = s.labels();
     s.tap("Home");
     s.tap("Documents");
-    s.pump(300);
-    assert_eq!(s.labels(), seen);
+    s.until("as it was left", |s| s.labels() == seen);
     s.tap("Documents");
     s.until("at the top", |s| {
         s.find(&first).is_some() && y(s, &first) == at
@@ -208,10 +208,10 @@ fn fingers() {
 
     // ---- with the handle to the other end ----
     s.drag((200.0, 700.0), (200.0, 500.0));
-    s.wait("Scroll quickly");
+    // it does not wait for anybody
+    let from = s.top_of("Scroll quickly").expect("a handle") + 28.0;
     let x = WIDTH as f32 - 12.0;
-    let from = y(&s, "Scroll quickly") + 28.0;
-    s.drag((x, from), (x, HEIGHT as f32));
+    s.slide((x, from), (x, HEIGHT as f32), 10, 60);
     let last = ui().get_docs().row_data(399).unwrap().title;
     s.until("at the end", |s| s.find(&last).is_some());
     assert_eq!(ui().get_page(), Page::Documents);

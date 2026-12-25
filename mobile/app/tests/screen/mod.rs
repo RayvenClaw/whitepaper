@@ -15,7 +15,7 @@ use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use whitepaper_app::{
@@ -24,7 +24,14 @@ use whitepaper_app::{
 };
 use whitepaper_mobile_core::{Engine, backup::Folder, door::PhoneKey, sync::Connection, util};
 
-type Queue = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
+/// What other threads have to tell the screen, and when it gets there.
+type Queue = Arc<Mutex<Vec<(Instant, Box<dyn FnOnce() + Send>)>>>;
+
+/// `LATE=300 cargo test`: every answer takes so many milliseconds longer, as on a busy machine. Finds what does not wait for it.
+static LATE: LazyLock<Duration> = LazyLock::new(|| {
+    let ms = std::env::var("LATE").map_or(0, |v| v.parse().unwrap());
+    Duration::from_millis(ms)
+});
 
 struct Proxy(Queue);
 impl EventLoopProxy for Proxy {
@@ -35,7 +42,7 @@ impl EventLoopProxy for Proxy {
         &self,
         f: Box<dyn FnOnce() + Send>,
     ) -> Result<(), slint::EventLoopError> {
-        self.0.lock().unwrap().push(f);
+        self.0.lock().unwrap().push((Instant::now() + *LATE, f));
         Ok(())
     }
 }
@@ -309,11 +316,19 @@ impl Screen {
     }
 
     fn turn(&self) {
-        let q: Vec<_> = std::mem::take(&mut *self.queue.lock().unwrap());
-        for f in q {
+        let there: Vec<_> = {
+            let mut q = self.queue.lock().unwrap();
+            let n = q.partition_point(|(at, _)| *at <= Instant::now());
+            q.drain(..n).collect()
+        };
+        for (_, f) in there {
             self.timed(f);
         }
         self.timed(slint::platform::update_timers_and_animations);
+    }
+    /// No answer is on its way to the screen.
+    pub fn quiet(&self) -> bool {
+        self.queue.lock().unwrap().is_empty()
     }
     fn timed(&self, f: impl FnOnce()) {
         let t = Instant::now();
@@ -339,7 +354,7 @@ impl Screen {
         }
     }
     pub fn until(&self, what: &str, f: impl Fn(&Screen) -> bool) {
-        let end = Instant::now() + Duration::from_secs(60);
+        let end = Instant::now() + Duration::from_secs(180);
         while !f(self) {
             if Instant::now() > end {
                 self.shot("failed");
@@ -489,21 +504,27 @@ impl Screen {
                 history: Default::default(),
             }));
     }
+    /// What other threads have to tell does not come between pressing and letting go: it may move what is pressed.
+    fn press(&self, at: (f32, f32)) {
+        self.finger(0, at, TouchPhase::Started);
+        self.timed(slint::platform::update_timers_and_animations);
+        self.finger(0, at, TouchPhase::Ended);
+    }
     pub fn tap_at(&self, x: f32, y: f32) {
         self.settle();
-        self.finger(0, (x, y), TouchPhase::Started);
-        self.turn();
-        self.finger(0, (x, y), TouchPhase::Ended);
+        self.press((x, y));
         self.pump(30);
     }
     pub fn double_tap(&self, x: f32, y: f32) {
         self.settle();
-        for _ in 0..2 {
-            self.finger(0, (x, y), TouchPhase::Started);
-            self.turn();
-            self.finger(0, (x, y), TouchPhase::Ended);
-            self.turn();
-        }
+        self.by_the_clock(|pass| {
+            for _ in 0..2 {
+                self.finger(0, (x, y), TouchPhase::Started);
+                pass(40);
+                self.finger(0, (x, y), TouchPhase::Ended);
+                pass(80);
+            }
+        });
         self.pump(30);
         self.settle();
     }
@@ -511,17 +532,12 @@ impl Screen {
     pub fn touch(&self, label: &str) {
         let e = self.find(label).expect(label);
         let (p, s) = (e.absolute_position(), e.size());
-        let at = (p.x + s.width / 2.0, p.y + s.height / 2.0);
-        self.finger(0, at, TouchPhase::Started);
-        self.turn();
-        self.finger(0, at, TouchPhase::Ended);
+        self.press((p.x + s.width / 2.0, p.y + s.height / 2.0));
         self.turn();
     }
     pub fn touch_twice(&self, x: f32, y: f32) {
         for _ in 0..2 {
-            self.finger(0, (x, y), TouchPhase::Started);
-            self.turn();
-            self.finger(0, (x, y), TouchPhase::Ended);
+            self.press((x, y));
             self.turn();
         }
     }
@@ -540,20 +556,44 @@ impl Screen {
         self.picture(name);
         self.finger(0, (from.0 + by, from.1), TouchPhase::Ended);
     }
+    /// While `f` runs, time passes on the screen only as `f` says: what a finger does takes as long there on a busy machine
+    /// as on an idle one.
+    fn by_the_clock(&self, f: impl FnOnce(&dyn Fn(u64))) {
+        let real = Instant::now();
+        let start = Duration::from(i_slint_core::animations::current_tick());
+        let ahead = CLOCK.get().1;
+        CLOCK.set((Some(start), ahead));
+        f(&|ms| {
+            let held = CLOCK.get().0.unwrap_or(start);
+            CLOCK.set((Some(held + Duration::from_millis(ms)), ahead));
+            self.turn();
+        });
+        // the clock never goes back
+        let passed = CLOCK.get().0.unwrap_or(start) - start;
+        let more = passed.saturating_sub(real.elapsed()) + Duration::from_millis(1);
+        CLOCK.set((None, ahead + more));
+    }
+    /// A finger goes from one place to another in so many steps of so many milliseconds, whatever moves there now.
+    pub fn slide(&self, from: (f32, f32), to: (f32, f32), steps: u16, ms: u64) {
+        self.by_the_clock(|pass| {
+            self.finger(0, from, TouchPhase::Started);
+            self.turn();
+            for i in 1..=steps {
+                pass(ms);
+                let t = i as f32 / steps as f32;
+                let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                self.finger(0, at, TouchPhase::Moved);
+                self.turn();
+                self.draw();
+            }
+            self.finger(0, to, TouchPhase::Ended);
+            self.turn();
+        });
+    }
     /// A quick thumb: down, along and up again within 50 ms.
     pub fn flick(&self, from: (f32, f32), to: (f32, f32)) {
         self.settle();
-        self.finger(0, from, TouchPhase::Started);
-        self.turn();
-        for i in 1..=6 {
-            std::thread::sleep(Duration::from_millis(8));
-            let t = i as f32 / 6.0;
-            let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-            self.finger(0, at, TouchPhase::Moved);
-            self.turn();
-        }
-        self.finger(0, to, TouchPhase::Ended);
-        self.turn();
+        self.slide(from, to, 6, 8);
     }
     /// A second finger comes, and the first one is lifted; then the second one.
     pub fn other_finger(&self, first: (f32, f32), second: (f32, f32)) {
@@ -587,9 +627,13 @@ impl Screen {
     /// A finger stays for a while.
     pub fn hold(&self, at: (f32, f32), ms: u64) {
         self.settle();
-        self.finger(0, at, TouchPhase::Started);
-        self.pump(ms);
-        self.finger(0, at, TouchPhase::Ended);
+        self.by_the_clock(|pass| {
+            self.finger(0, at, TouchPhase::Started);
+            for _ in 0..ms / 20 {
+                pass(20);
+            }
+            self.finger(0, at, TouchPhase::Ended);
+        });
         self.pump(50);
     }
     /// Two fingers around `c` moving apart from `from` to `to`.
@@ -619,21 +663,14 @@ impl Screen {
             return self.tap(label);
         };
         let (p, s) = (e.absolute_position(), e.size());
-        self.tap_at(p.x + s.width / 2.0, p.y + s.height / 2.0);
+        // at once: a moment later it may be somewhere else
+        self.press((p.x + s.width / 2.0, p.y + s.height / 2.0));
+        self.pump(30);
     }
+    /// A finger that takes its time.
     pub fn drag(&self, from: (f32, f32), to: (f32, f32)) {
         self.settle();
-        self.finger(0, from, TouchPhase::Started);
-        for i in 1..=10 {
-            let t = i as f32 / 10.0;
-            self.finger(
-                0,
-                (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t),
-                TouchPhase::Moved,
-            );
-            self.pump(12);
-        }
-        self.finger(0, to, TouchPhase::Ended);
+        self.slide(from, to, 10, 60);
         self.pump(50);
     }
     /// Pull the page down from its top, stopping for a look half way.
@@ -660,6 +697,7 @@ impl Screen {
             .context()
             .clone();
         let size = |w: f32, h: f32| PhysicalSize::new((w * SCALE) as u32, (h * SCALE) as u32);
+        self.settle();
         ctx.set_platform_default_font_size(Some(i_slint_core::lengths::LogicalLength::new(24.0)));
         self.window.set_size(size(360.0, 740.0));
         self.pump(80);
@@ -677,6 +715,7 @@ impl Screen {
         let size = |w: f32| PhysicalSize::new((w * SCALE) as u32, (HEIGHT as f32 * SCALE) as u32);
         self.window.set_size(size(width));
         self.pump(60);
+        self.settle();
         let mut wide = vec![];
         for e in self.all() {
             let (x, w) = (e.absolute_position().x, e.size().width);

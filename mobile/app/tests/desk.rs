@@ -105,7 +105,7 @@ fn everything_beside_the_library() {
     s.pump(300);
     s.shot("d02-templates");
     s.tap("Use Checklist");
-    assert!(desk().get_text().starts_with("- [ ]"));
+    s.until("the template", |_| desk().get_text().starts_with("- [ ]"));
     s.write("Title", "Holiday");
     s.write(
         "Text",
@@ -124,10 +124,12 @@ fn everything_beside_the_library() {
     s.ctl.back();
     s.tap("Add");
     s.tap("Write a memo");
-    assert_eq!(desk().get_title(), "Holiday");
+    s.until("the draft", |_| desk().get_title() == "Holiday");
     s.tap("Save as PDF");
     s.wait("Holiday: Waiting");
-    assert!(s.engine.store().unwrap().get("memo_draft").is_none());
+    s.until("no draft any more", |s| {
+        s.engine.store().unwrap().get("memo_draft").is_none()
+    });
     s.ctl.back();
 
     // ---- a letter; asked for details first ----
@@ -192,11 +194,15 @@ fn everything_beside_the_library() {
     // the next letter knows the sender and the address book
     s.tap("Add");
     s.tap("Write a letter");
-    assert!(desk().get_sender().starts_with("Eva Example"));
-    assert!(desk().get_place_date().starts_with("Vienna, "));
+    s.until("the sender", |_| {
+        desk().get_sender().starts_with("Eva Example")
+            && desk().get_place_date().starts_with("Vienna, ")
+    });
     s.tap("Address book");
     s.tap("Use Energy Company");
-    assert!(desk().get_recipient().contains("1020 Vienna"));
+    s.until("the address", |_| {
+        desk().get_recipient().contains("1020 Vienna")
+    });
     s.ctl.back();
     details(&s, false);
 
@@ -207,6 +213,8 @@ fn everything_beside_the_library() {
     s.pump(300);
     s.tap("Add files");
     s.wait("Before it is filed");
+    let kept = |s: &Screen| s.engine.store().unwrap().get("pending_files").is_some();
+    s.until("kept", kept);
     drop(s);
     let s = Screen::start(&queue, &dir);
     let ui = || s.ctl.app.global::<Ui>();
@@ -232,6 +240,7 @@ fn everything_beside_the_library() {
     s.pump(300);
     s.tap("Scan receipt");
     s.wait("Before it is filed");
+    s.until("kept", kept);
     drop(s);
     let s = Screen::start(&queue, &dir);
     let ui = || s.ctl.app.global::<Ui>();
@@ -265,6 +274,10 @@ fn everything_beside_the_library() {
     s.pump(100);
     s.tap("Notifications");
     page(&s, "d11-notify");
+    s.until("kept", |s| {
+        let s = s.engine.store().unwrap();
+        s.flag("notify", false) && s.get("deadline_field").is_some_and(|f| !f.is_empty())
+    });
     // the app is not in front: what comes in now is told
     whitepaper_app::ctl::event(Event::Paused);
     s.pump(50);
@@ -395,7 +408,7 @@ fn everything_beside_the_library() {
     s.scroll_tap("Security");
     *s.phone.finger.lock().unwrap() = false;
     s.tap("Lock the app");
-    s.pump(100);
+    s.until("answered", |s| s.quiet());
     assert!(
         !desk().get_lock(),
         "only somebody who can open it switches it on"
@@ -429,8 +442,10 @@ fn everything_beside_the_library() {
     s.wait("Add a server");
     page(&s, "d24-servers");
     s.tap("Add a server");
+    s.until("the other one", |_| {
+        places::active(&dir).ends_with("instances/1")
+    });
     let other = places::active(&dir);
-    assert!(other.ends_with("instances/1"));
     assert!(
         whitepaper_mobile_core::Store::open(&other)
             .unwrap()
@@ -453,8 +468,7 @@ fn everything_beside_the_library() {
     s.wait("Open now: Not signed in");
     let first = format!("Open {}", srv.url.split("://").nth(1).unwrap());
     s.tap(&first);
-    s.pump(50);
-    assert_eq!(places::active(&dir), dir);
+    s.until("the first one", |_| places::active(&dir) == dir);
 
     // ---- scheduled backups cover the servers that are not open, too ----
     for d in [&dir, &other] {

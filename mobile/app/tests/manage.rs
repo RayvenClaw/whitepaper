@@ -548,7 +548,7 @@ fn everything_the_web_page_manages() {
         ),
         (3, &json!(false))
     );
-    assert_eq!(ui().get_page(), Page::Documents);
+    s.until("back in the list", |_| ui().get_page() == Page::Documents);
 
     // ---- filters, orders and views ----
     s.tap("Filter");
@@ -670,6 +670,8 @@ fn everything_the_web_page_manages() {
             && !perms.contains(&"delete_tag"),
         "{perms:?}"
     );
+    let users = |_: &Screen| panel().get_title() == "Users and groups" && !panel().get_loading();
+    s.until("back at the users", users);
     s.scroll_tap("Family");
     s.write("Name", "Household");
     s.tap("Save");
@@ -677,6 +679,7 @@ fn everything_the_web_page_manages() {
         asked(&s, &srv, "PATCH /api/groups/2/"),
         json!({"name": "Household", "permissions": ["view_document"]})
     );
+    s.until("back at the users", users);
     s.ctl.back();
     // the server's backup
     s.tap("Server backup");
@@ -714,6 +717,7 @@ fn everything_the_web_page_manages() {
     );
     assert_eq!(b["settings"]["pbs"]["prune"]["keep_daily"], 7);
     assert_eq!(b["secrets"], json!({}));
+    s.until("back", |_| panel().get_title() == "Server backup");
     s.ctl.back();
     // its settings
     s.tap("Server settings");
@@ -800,6 +804,7 @@ fn everything_the_web_page_manages() {
     s.tap("Sign out");
     asked(&s, &srv, "DELETE /api/profile/sessions/s1/");
     s.ctl.back();
+    s.until("ready", |_| !panel().get_loading());
     s.tap("Phones");
     s.wait("Pixel");
     page(&s, "m41-phones");

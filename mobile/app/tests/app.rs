@@ -673,7 +673,7 @@ fn a_day_with_the_app() {
     s.stretched("22-backup");
     s.tap("Weekly");
     s.wait("Folder");
-    assert!(s.phone.scheduled.lock().unwrap().1);
+    s.until("scheduled", |s| s.phone.scheduled.lock().unwrap().1);
     let left = whitepaper_app::ctl::background(&s.engine, &*s.phone);
     assert!(!left);
     assert_eq!(std::fs::read_dir(base.join("auto")).unwrap().count(), 1);
