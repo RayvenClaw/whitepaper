@@ -97,7 +97,7 @@ pub(super) struct State {
     errand: Cell<bool>,
     ask_again: Cell<bool>,
     after: RefCell<Vec<Event>>,
-    widget: RefCell<String>,
+    pub widget: RefCell<String>,
 }
 
 fn on(v: &str) -> bool {
@@ -136,38 +136,34 @@ fn line(id: i64, text: &str, hint: &str) -> Line {
     }
 }
 
-fn look(s: &Store) -> compose::Look {
+/// How memos and letters look, by the settings that `get` knows.
+fn look(get: impl Fn(&str) -> Option<String>) -> compose::Look {
     compose::Look {
-        font: match s.get("write-font").as_deref() {
+        font: match get("write-font").as_deref() {
             Some("1") => Font::Serif,
             Some("2") => Font::Mono,
             _ => Font::Sans,
         },
-        size: s
-            .get("write-size")
+        size: get("write-size")
             .and_then(|v| v.parse().ok())
             .unwrap_or(11.0),
-        us_letter: s.flag("write-paper", false),
+        us_letter: get("write-paper").as_deref() == Some("1"),
     }
 }
 
 /// What the widget on the home screen shows.
-fn widget(s: &Store) -> Result<String> {
-    let c = s.counts()?;
-    let inbox = s.count(&Filter {
-        inbox: true,
-        ..Default::default()
-    })?;
+pub(super) fn widget(
+    total: i64,
+    inbox: i64,
+    recent: &[whitepaper_mobile_core::store::Doc],
+    locked: bool,
+) -> String {
     // what is locked in the app is not on the home screen either
-    let docs: Vec<Value> = if s.flag("lock", false) {
-        vec![]
-    } else {
-        s.recent(3)?
-            .iter()
-            .map(|d| json!({"id": d.id, "title": d.title}))
-            .collect()
-    };
-    Ok(json!({"total": c.docs, "inbox": inbox, "docs": docs}).to_string())
+    let docs: Vec<Value> = (recent.iter())
+        .take(if locked { 0 } else { 3 })
+        .map(|d| json!({"id": d.id, "title": d.title}))
+        .collect();
+    json!({"total": total, "inbox": inbox, "docs": docs}).to_string()
 }
 
 /// Tell about new documents and deadlines, and bring the widget up to date.
@@ -177,7 +173,14 @@ pub(super) fn tell(s: &Store, phone: &dyn Phone) {
     for (title, text, doc) in s.news(&util::today(), seen).unwrap_or_default() {
         phone.notify(&title, if hide { "" } else { &text }, doc);
     }
-    if let Ok(w) = widget(s) {
+    let w = || -> Result<String> {
+        let inbox = s.count(&Filter {
+            inbox: true,
+            ..Default::default()
+        })?;
+        Ok(widget(s.counts()?.docs, inbox, &s.recent(3)?, hide))
+    };
+    if let Ok(w) = w() {
         phone.widget(&w);
     }
 }
@@ -293,9 +296,9 @@ impl Ctl {
 
     // ---- settings ----
 
-    pub(super) fn load_desk_settings(&self, s: &Store) {
+    pub(super) fn load_desk_settings(&self) {
         let ui = self.desk_ui();
-        let number = |k: &str, d: i32| s.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (s, number) = (self, |k, d| self.number(k, d));
         ui.set_lock(s.flag("lock", false));
         ui.set_lock_after(match number("lock_after", 1) {
             0 => 0,
@@ -341,10 +344,10 @@ impl Ctl {
     }
 
     /// Tell the phone what it has to know of the settings, at the start.
-    pub(super) fn settle(self: &Rc<Self>, s: &Store) {
-        self.phone.secure(s.flag("secure", false));
-        self.scan_about.replace(s.upload_defaults());
-        if s.flag("lock", false) {
+    pub(super) fn settle(self: &Rc<Self>) {
+        self.phone.secure(self.flag("secure", false));
+        self.scan_about.replace(self.defaults());
+        if self.flag("lock", false) {
             self.lock_now();
         }
     }
@@ -352,10 +355,7 @@ impl Ctl {
     fn desk_set(self: &Rc<Self>, k: &str, v: &str) {
         // comes with every letter typed: nothing else depends on it
         if k == "emergency_note" {
-            if let Err(e) = self.engine.store().and_then(|s| s.set(k, v)) {
-                self.toast(&util::say(&e));
-            }
-            return;
+            return self.keep(k, Some(v));
         }
         self.setting(k, v);
         match k {
@@ -422,7 +422,7 @@ impl Ctl {
                     })
                     .collect())
             }),
-            Page::Log => self.with_store(
+            Page::Log => self.ask_store(
                 |s| Ok(s.json::<Vec<(String, String)>>("log")),
                 |c, r| {
                     let l = r.unwrap_or_default();
@@ -523,14 +523,13 @@ impl Ctl {
                 self.opened(page);
             }
             "dismiss-tasks" => self.dismiss_tasks(),
-            "open-doc" => {
-                let known = (self.engine.store()).is_ok_and(|s| matches!(s.detail(id), Ok(Some(_))));
-                if known {
-                    self.open_doc(id);
+            "open-doc" => self.ask_store(move |s| s.detail(id), move |c, r| {
+                if matches!(r, Ok(Some(_))) {
+                    c.open_doc(id);
                 } else {
-                    self.toast("This document is not on the phone. It comes with the next sync.");
+                    c.toast("This document is not on the phone. It comes with the next sync.");
                 }
-            }
+            }),
             "restore" => self.trash(vec![id], "restore"),
             "delete" => self.ask(
                 "Delete for good?",
@@ -563,25 +562,27 @@ impl Ctl {
                         title: ui.get_title().to_string(),
                         text: ui.get_text().to_string(),
                     };
-                    let r = c.engine.store().and_then(|s| s.save_template(page == Page::Letter, t));
-                    c.toast(&r.map_or_else(|e| util::say(&e), |_| "The template was saved.".into()));
+                    c.with_store(move |s| s.save_template(page == Page::Letter, t), |c, r| {
+                        c.toast(&r.map_or_else(|e| util::say(&e), |_| "The template was saved.".into()));
+                    });
                 });
             }
             "remove-template" => {
                 let v = v.to_string();
                 self.ask(&format!("Delete the template “{v}”?"), "", "Delete", true, move |c| {
-                    let r = c.engine.store().and_then(|s| s.remove_template(page == Page::Letter, &v));
-                    if let Err(e) = r {
-                        c.toast(&util::say(&e));
-                    }
-                    c.show_templates(page == Page::Letter);
+                    c.with_store(move |s| s.remove_template(page == Page::Letter, &v), move |c, r| {
+                        if let Err(e) = r {
+                            c.toast(&util::say(&e));
+                        }
+                        c.show_templates(page == Page::Letter);
+                    });
                 });
             }
-            "addresses" => {
-                let l = self.engine.store().map(|s| s.contacts()).unwrap_or_default();
-                ui.set_choices(model(l.iter().map(contact_line).collect()));
+            "addresses" => self.ask_store(|s| Ok(s.contacts()), |c, r| {
+                let ui = c.desk_ui();
+                ui.set_choices(model(r.unwrap_or_default().iter().map(contact_line).collect()));
                 ui.set_choosing(2);
-            }
+            }),
             "use-address" => {
                 ui.set_recipient(v.into());
                 ui.set_choosing(0);
@@ -589,8 +590,9 @@ impl Ctl {
             }
             "remember-address" => {
                 let a = ui.get_recipient().to_string();
-                let r = self.engine.store().and_then(|s| s.change_contact("", &a));
-                self.toast(&r.map_or_else(|e| util::say(&e), |_| "Kept in the address book.".into()));
+                self.with_store(move |s| s.change_contact("", &a), |c, r| {
+                    c.toast(&r.map_or_else(|e| util::say(&e), |_| "Kept in the address book.".into()));
+                });
             }
             "edit-address" => {
                 self.desk.address.replace(v.to_string());
@@ -634,9 +636,7 @@ impl Ctl {
 
             // emergency folder, export
             "emergency-zip" => {
-                let s = self.engine.store();
-                let tag = s.as_ref().ok().and_then(|s| s.get("emergency_tag")?.parse().ok());
-                if let Some(tag) = tag {
+                if let Some(tag) = self.get("emergency_tag").and_then(|t| t.parse().ok()) {
                     self.start_save(SaveJob::Emergency(tag, ui.get_note().to_string()), "Emergency folder.zip");
                 }
             }
@@ -741,7 +741,7 @@ impl Ctl {
             title: ui.get_title().trim().to_string(),
             line: util::nice_date(&util::today()),
             text: ui.get_text().to_string(),
-            look: self.engine.store().map(|s| look(&s)).unwrap_or_default(),
+            look: look(|k| self.get(k)),
         }
     }
     fn written_letter(&self) -> Letter {
@@ -753,14 +753,13 @@ impl Ctl {
             place_date: ui.get_place_date().to_string(),
             subject: ui.get_title().trim().to_string(),
             text: ui.get_text().to_string(),
-            look: self.engine.store().map(|s| look(&s)).unwrap_or_default(),
+            look: look(|k| self.get(k)),
         }
     }
 
     fn load_draft(&self, p: Page) {
-        let ui = self.desk_ui();
+        let (ui, s) = (self.desk_ui(), self);
         ui.set_choosing(0);
-        let Ok(s) = self.engine.store() else { return };
         if p == Page::Memo {
             let m: Memo = s.json("memo_draft");
             ui.set_title(m.title.into());
@@ -792,26 +791,16 @@ impl Ctl {
     /// Nothing written is lost when Android ends the app.
     pub(super) fn keep_draft(&self) {
         self.desk.draft.stop();
-        let r = match self.ui().get_page() {
-            Page::Memo => self
-                .engine
-                .store()
-                .and_then(|s| s.set_json("memo_draft", &self.written_memo())),
-            Page::Letter => self
-                .engine
-                .store()
-                .and_then(|s| s.set_json("letter_draft", &self.written_letter())),
-            _ => Ok(()),
-        };
-        if let Err(e) = r {
-            self.toast(&util::say(&e));
+        match self.ui().get_page() {
+            Page::Memo => self.keep_json("memo_draft", &self.written_memo()),
+            Page::Letter => self.keep_json("letter_draft", &self.written_letter()),
+            _ => {}
         }
     }
 
     fn forget_draft(&self, letter: bool) {
         self.desk.draft.stop();
-        let key = if letter { "letter_draft" } else { "memo_draft" };
-        let _ = self.engine.store().and_then(|s| s.unset(key));
+        self.keep(if letter { "letter_draft" } else { "memo_draft" }, None);
     }
 
     fn show_lost(&self) {
@@ -830,53 +819,50 @@ impl Ctl {
     }
 
     fn show_templates(&self, letter: bool) {
-        let ui = self.desk_ui();
-        let l = self
-            .engine
-            .store()
-            .map(|s| s.templates(letter))
-            .unwrap_or_default();
-        ui.set_choices(model(
-            l.iter()
-                .map(|t| Line {
-                    key: t.name.as_str().into(),
-                    ..line(0, &t.name, &t.title.replace("{date}", "…"))
-                })
-                .collect(),
-        ));
-        ui.set_choosing(1);
+        self.ask_store(
+            move |s| Ok(s.templates(letter)),
+            |c, r| {
+                let l = (r.unwrap_or_default().iter())
+                    .map(|t| Line {
+                        key: t.name.as_str().into(),
+                        ..line(0, &t.name, &t.title.replace("{date}", "…"))
+                    })
+                    .collect();
+                let ui = c.desk_ui();
+                ui.set_choices(fresh(ui.get_choices(), l));
+                ui.set_choosing(1);
+            },
+        );
     }
 
     fn use_template(self: &Rc<Self>, letter: bool, name: &str) {
-        let ui = self.desk_ui();
-        ui.set_choosing(0);
-        let l = self
-            .engine
-            .store()
-            .map(|s| s.templates(letter))
-            .unwrap_or_default();
-        let Some(t) = l.into_iter().find(|t| t.name == name) else {
-            return;
-        };
-        let fill = move |c: &Rc<Ctl>| {
-            let today = util::nice_date(&util::today());
-            let ui = c.desk_ui();
-            ui.set_title(t.title.replace("{date}", &today).into());
-            ui.set_text(t.text.replace("{date}", &today).into());
-            c.show_lost();
-            c.keep_draft();
-        };
-        if ui.get_text().trim().is_empty() {
-            fill(self);
-        } else {
-            self.ask(
-                "Replace what you wrote?",
-                "The template takes its place.",
-                "Replace",
-                true,
-                fill,
-            );
-        }
+        self.desk_ui().set_choosing(0);
+        let name = name.to_string();
+        self.ask_store(
+            move |s| Ok(s.templates(letter).into_iter().find(|t| t.name == name)),
+            |c, r| {
+                let Ok(Some(t)) = r else { return };
+                let fill = move |c: &Rc<Ctl>| {
+                    let today = util::nice_date(&util::today());
+                    let ui = c.desk_ui();
+                    ui.set_title(t.title.replace("{date}", &today).into());
+                    ui.set_text(t.text.replace("{date}", &today).into());
+                    c.show_lost();
+                    c.keep_draft();
+                };
+                if c.desk_ui().get_text().trim().is_empty() {
+                    fill(c);
+                } else {
+                    c.ask(
+                        "Replace what you wrote?",
+                        "The template takes its place.",
+                        "Replace",
+                        true,
+                        fill,
+                    );
+                }
+            },
+        );
     }
 
     fn preview(self: &Rc<Self>, letter: bool) {
@@ -908,12 +894,10 @@ impl Ctl {
             if let Err(e) = compose::letter(&l) {
                 return self.toast(&util::say(&e));
             }
-            if let Ok(s) = self.engine.store() {
-                let _ = s.set("letter_sender", &l.sender);
-                let _ = s.set("letter_contact", &l.contact);
-                let place = l.place_date.split_once(',').map_or("", |p| p.0.trim());
-                let _ = s.set("letter_place", place);
-            }
+            let place = l.place_date.split_once(',').map_or("", |p| p.0.trim());
+            self.keep("letter_sender", Some(&l.sender));
+            self.keep("letter_contact", Some(&l.contact));
+            self.keep("letter_place", Some(place));
             Pending::Letter(l)
         } else {
             let m = self.written_memo();
@@ -929,11 +913,9 @@ impl Ctl {
         self.file(what, about);
     }
 
-    fn defaults(&self) -> About {
-        self.engine
-            .store()
-            .map(|s| s.upload_defaults())
-            .unwrap_or_default()
+    /// What new documents get unless said otherwise.
+    pub(super) fn defaults(&self) -> About {
+        self.json("upload_about")
     }
 
     // ---- filing ----
@@ -945,10 +927,7 @@ impl Ctl {
     /// Put it into the queue, or ask for details first if the user wants that.
     fn file(self: &Rc<Self>, what: Pending, about: About) {
         let ui = self.desk_ui();
-        let ask = self
-            .engine
-            .store()
-            .is_ok_and(|s| s.flag("upload_details", false));
+        let ask = self.flag("upload_details", false);
         let name = match &what {
             Pending::Files(l, _) => l
                 .iter()
@@ -988,19 +967,15 @@ impl Ctl {
             )),
             _ => None,
         };
-        let _ = self.engine.store().and_then(|s| match kept {
-            Some(k) => s.set_json("pending_files", &k),
-            None => s.unset("pending_files"),
-        });
+        match kept {
+            Some(k) => self.keep_json("pending_files", &k),
+            None => self.keep("pending_files", None),
+        }
     }
 
     /// Those of the last time: ask again.
     pub(super) fn take_up_pending(self: &Rc<Self>) {
-        let (l, title, about): Kept = self
-            .engine
-            .store()
-            .map(|s| s.json("pending_files"))
-            .unwrap_or_default();
+        let (l, title, about): Kept = self.json("pending_files");
         let l: Vec<Incoming> = l
             .into_iter()
             .map(|[path, name, mime]| Incoming {
@@ -1132,10 +1107,7 @@ impl Ctl {
     }
 
     pub(super) fn receipt_tags(&self) -> Vec<i64> {
-        self.engine
-            .store()
-            .map(|s| s.json("receipt_tags"))
-            .unwrap_or_default()
+        self.json("receipt_tags")
     }
 
     pub(super) fn change_defaults(&self, f: impl FnOnce(&mut About, &mut Vec<i64>)) {
@@ -1146,37 +1118,28 @@ impl Ctl {
         if *self.scan_about.borrow() == before {
             self.scan_about.replace(a.clone());
         }
-        let done = self.engine.store().and_then(|s| {
-            s.set_json("upload_about", &a)?;
-            s.set_json("receipt_tags", &r)
-        });
-        if let Err(e) = done {
-            self.toast(&util::say(&e));
-        }
+        self.keep_json("upload_about", &a);
+        self.keep_json("receipt_tags", &r);
         self.show_defaults();
         self.show_scan_about();
-    }
-
-    pub(super) fn default_about(&self) -> About {
-        self.defaults()
     }
 
     // ---- receipts ----
 
     pub(super) fn photograph_receipt(self: &Rc<Self>) {
         self.desk.errand.set(true);
-        let r = self
-            .engine
-            .store()
-            .and_then(|s| {
+        self.with_store(
+            |s| {
                 let p = s.start_capture(None)?;
                 s.set("capture_receipt", "1")?;
                 Ok(p)
-            })
-            .and_then(|p| self.phone.take_photo(&p, Shot::Code));
-        if let Err(e) = r {
-            self.toast(&util::say(&e));
-        }
+            },
+            |c, r| {
+                if let Err(e) = r.and_then(|p| c.phone.take_photo(&p, Shot::Code)) {
+                    c.toast(&util::say(&e));
+                }
+            },
+        );
     }
 
     pub(super) fn take_receipt(self: &Rc<Self>) {
@@ -1186,7 +1149,7 @@ impl Ctl {
             move || {
                 let s = e.store()?;
                 let code = s.finish_receipt()?;
-                Ok(code.map(|c| desk::understand(&c, look(&s))))
+                Ok(code.map(|c| desk::understand(&c, look(|k| s.get(k)))))
             },
             |c, r: Result<Option<Receipt>>| {
                 c.ui().set_toast("".into());
@@ -1295,7 +1258,7 @@ impl Ctl {
     pub(super) fn import_notes(self: &Rc<Self>, l: Vec<Incoming>) {
         self.with_store(
             move |s| {
-                let (look, about) = (look(s), s.upload_defaults());
+                let (look, about) = (look(|k| s.get(k)), s.upload_defaults());
                 let (mut n, mut problem) = (0, None);
                 for f in l {
                     let r = std::fs::read(&f.path)
@@ -1340,24 +1303,23 @@ impl Ctl {
     // ---- address book ----
 
     fn fill_contacts(&self) {
-        let l = self
-            .engine
-            .store()
-            .map(|s| s.contacts())
-            .unwrap_or_default();
-        self.desk_ui()
-            .set_lines(model(l.iter().map(contact_line).collect()));
+        self.ask_store(
+            |s| Ok(s.contacts()),
+            |c, r| {
+                let l = r.unwrap_or_default().iter().map(contact_line).collect();
+                c.desk_ui().set_lines(model(l));
+            },
+        );
     }
     fn change_address(self: &Rc<Self>, new: String) {
         let old = self.desk.address.take();
-        match self
-            .engine
-            .store()
-            .and_then(|s| s.change_contact(&old, &new))
-        {
-            Ok(()) => self.go(Page::Contacts),
-            Err(e) => self.toast(&util::say(&e)),
-        }
+        self.with_store(
+            move |s| s.change_contact(&old, &new),
+            |c, r| match r {
+                Ok(()) => c.go(Page::Contacts),
+                Err(e) => c.toast(&util::say(&e)),
+            },
+        );
     }
     pub(super) fn leave_contacts(self: &Rc<Self>) {
         self.go(self.desk.from.take().unwrap_or(Page::Writing));
@@ -1366,28 +1328,26 @@ impl Ctl {
     // ---- emergency folder and export ----
 
     fn fill_emergency(self: &Rc<Self>) {
-        self.with_store(
-            |s| {
-                let tag: Option<i64> = s.get("emergency_tag").and_then(|t| t.parse().ok());
-                let docs = match tag {
-                    Some(t) => s.list(
-                        &Filter {
-                            tags: vec![t],
-                            order: Order::Title,
-                            ..Default::default()
-                        },
-                        10_000,
-                        0,
-                    )?,
-                    None => vec![],
-                };
-                Ok((tag, s.get("emergency_note").unwrap_or_default(), docs))
+        let tag: Option<i64> = self.get("emergency_tag").and_then(|t| t.parse().ok());
+        let ui = self.desk_ui();
+        ui.set_emergency_tag(tag.map(|t| self.tag_names(&[t], "")).unwrap_or_default());
+        ui.set_note(self.get("emergency_note").unwrap_or_default().into());
+        self.ask_store(
+            move |s| match tag {
+                Some(t) => s.list(
+                    &Filter {
+                        tags: vec![t],
+                        order: Order::Title,
+                        ..Default::default()
+                    },
+                    10_000,
+                    0,
+                ),
+                None => Ok(vec![]),
             },
             |c, r| {
-                let Ok((tag, note, docs)) = r else { return };
+                let Ok(docs) = r else { return };
                 let ui = c.desk_ui();
-                ui.set_emergency_tag(tag.map(|t| c.tag_names(&[t], "")).unwrap_or_default());
-                ui.set_note(note.into());
                 let l = docs.iter().map(|d| Line {
                     bad: !d.on_phone,
                     ..line(
@@ -1601,18 +1561,15 @@ impl Ctl {
         match places::choose(&places::base(&self.engine.dir), id) {
             Ok(()) => {
                 self.engine.stop();
-                self.phone.restart();
+                // after everything that is still to be written into this one
+                self.with_store(|_| Ok(()), |c, _| c.phone.restart());
             }
             Err(e) => self.toast(&util::say(&e)),
         }
     }
 
     fn fill_headers(&self) {
-        let l: Vec<(String, String)> = self
-            .engine
-            .store()
-            .map(|s| s.json("headers"))
-            .unwrap_or_default();
+        let l: Vec<(String, String)> = self.json("headers");
         let l = l.iter().map(|(n, v)| {
             // enough to recognise it, not enough to use it
             let start: String = v.chars().take(3).collect();
@@ -1624,29 +1581,21 @@ impl Ctl {
         self.desk_ui().set_lines(model(l.collect()));
     }
     fn change_headers(&self, f: impl FnOnce(&mut Vec<(String, String)>)) {
-        let r = self.engine.store().and_then(|s| {
-            let mut l = s.json("headers");
-            f(&mut l);
-            s.set_json("headers", &l)
-        });
-        if let Err(e) = r {
-            self.toast(&util::say(&e));
-        }
+        let mut l = self.json("headers");
+        f(&mut l);
+        self.keep_json("headers", &l);
         self.fill_headers();
     }
 
     // ---- notifications ----
 
     fn fill_notify(&self) {
-        let Ok(s) = self.engine.store() else { return };
-        let chosen = s.get("deadline_field").unwrap_or_default();
-        let mut l: Vec<Line> = s
-            .date_fields()
-            .unwrap_or_default()
-            .iter()
-            .map(|(id, n)| Line {
+        let chosen = self.get("deadline_field").unwrap_or_default();
+        let mut l: Vec<Line> = (self.raw("custom_fields").iter())
+            .filter(|(_, f)| f["data_type"] == "date")
+            .map(|(id, f)| Line {
                 on: id.to_string() == chosen,
-                ..line(*id, n, "")
+                ..line(*id, f["name"].as_str().unwrap_or(""), "")
             })
             .collect();
         if !l.is_empty() {
@@ -1659,14 +1608,15 @@ impl Ctl {
         self.desk_ui().set_lines(model(l));
     }
 
-    /// Fill the start page's own lists and the widget.
+    /// Fill the start page's own lists.
     pub(super) fn show_desk(
         &self,
         deadlines: &[(i64, String, String)],
         recent: &[whitepaper_mobile_core::store::Doc],
     ) {
         let (ui, today) = (self.desk_ui(), util::today());
-        ui.set_deadlines(model(
+        ui.set_deadlines(fresh(
+            ui.get_deadlines(),
             deadlines
                 .iter()
                 .map(|(id, title, day)| {
@@ -1683,7 +1633,8 @@ impl Ctl {
                 })
                 .collect(),
         ));
-        ui.set_recent(model(
+        ui.set_recent(fresh(
+            ui.get_recent(),
             recent
                 .iter()
                 .map(|d| {
@@ -1701,12 +1652,6 @@ impl Ctl {
                 })
                 .collect(),
         ));
-        if let Ok(w) = self.engine.store().and_then(|s| widget(&s))
-            && *self.desk.widget.borrow() != w
-        {
-            self.phone.widget(&w);
-            self.desk.widget.replace(w);
-        }
     }
 
     // ---- the lock ----
@@ -1722,7 +1667,7 @@ impl Ctl {
     fn lock_now(self: &Rc<Self>) {
         if !self.phone.can_unlock() {
             // nothing to ask for: whoever removed the phone's own lock could open it
-            let _ = self.engine.store().and_then(|s| s.set("lock", "0"));
+            self.keep("lock", Some("0"));
             self.desk_ui().set_lock(false);
             return self.toast(
                 "The app lock was switched off, because the phone has no PIN, pattern or password itself any more.",
@@ -1746,15 +1691,10 @@ impl Ctl {
         let Some(since) = self.desk.away.take() else {
             return;
         };
-        let Ok(s) = self.engine.store() else { return };
-        if !s.flag("lock", false) || self.locked() {
+        if !self.flag("lock", false) || self.locked() {
             return;
         }
-        let after = s
-            .get("lock_after")
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(1)
-            * 60;
+        let after = self.number("lock_after", 1) as i64 * 60;
         // a photo or a choice of files takes a moment and was asked for here
         let after = if errand { after.max(300) } else { after };
         let gone = util::unix_now() - since;

@@ -1,4 +1,5 @@
 //! The app as a user meets it: real screens, real library, a server that comes and goes.
+#[allow(dead_code)]
 mod screen;
 #[allow(dead_code)]
 #[path = "../../core/tests/server/mod.rs"]

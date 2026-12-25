@@ -222,8 +222,7 @@ impl Ctl {
             .act(move |c, _, k, v| match k {
                 "add" => c.open_entity(at, Value::Null),
                 "edit" => {
-                    let e = c.raw(kind).into_iter().find(|(id, _)| id.to_string() == v);
-                    if let Some((_, e)) = e {
+                    if let Some(e) = v.parse().ok().and_then(|id| c.raw_one(kind, id)) {
                         c.open_entity(at, e);
                     }
                 }
@@ -233,12 +232,6 @@ impl Ctl {
             b = b.add(&format!("New {one}"));
         }
         self.open_board(b);
-    }
-
-    fn raw(&self, kind: &str) -> Vec<(i64, Value)> {
-        (self.engine.store())
-            .and_then(|s| s.raw_entities(kind))
-            .unwrap_or_default()
     }
 
     fn open_entity(self: &Rc<Self>, at: usize, e: Value) {
@@ -442,8 +435,7 @@ impl Ctl {
             .act(|c, _, k, v| match k {
                 "add" => c.open_field(Value::Null),
                 "edit" => {
-                    let f = c.raw("custom_fields").into_iter().find(|(id, _)| id.to_string() == v);
-                    if let Some((_, f)) = f {
+                    if let Some(f) = v.parse().ok().and_then(|id| c.raw_one("custom_fields", id)) {
                         c.open_field(f);
                     }
                 }
@@ -609,9 +601,7 @@ impl Ctl {
             Board::new("Saved views")
                 .search()
                 .view(|c, o| {
-                    let all = (c.engine.store())
-                        .and_then(|s| s.views())
-                        .unwrap_or_default();
+                    let all = c.views();
                     let mut l: Vec<Cell> = all
                         .iter()
                         .filter(|v| o.wanted(&v.name))
@@ -641,19 +631,14 @@ impl Ctl {
     }
 
     fn open_view(self: &Rc<Self>, id: i64) {
-        let view = move |c: &Ctl| {
-            (c.raw("saved_views").into_iter())
-                .find(|(v, _)| *v == id)
-                .map(|v| v.1)
+        let Some(v) = self.raw_one("saved_views", id) else {
+            return;
         };
-        let Some(v) = view(self) else { return };
         let mine = v["user_can_change"] != false;
         self.open_board(
             Board::new(s(&v, "name"))
                 .view(move |c, _| {
-                    let front = (c.engine.store())
-                        .and_then(|s| s.views())
-                        .is_ok_and(|l| l.iter().any(|v| v.id == id && v.front));
+                    let front = c.views().iter().any(|v| v.id == id && v.front);
                     let mut l = vec![
                         primary("open", "Show its documents"),
                         switch(
@@ -754,10 +739,10 @@ impl Ctl {
             if name.is_empty() {
                 return c.toast("The view needs a name.");
             }
-            let base = f.view.and_then(|id| c.raw("saved_views").into_iter().find(|v| v.0 == id));
+            let base = f.view.and_then(|id| c.raw_one("saved_views", id));
             let (field, down) = f.order.field();
             let b = json!({"name": name, "sort_field": field, "sort_reverse": down != f.reverse,
-                "filter_rules": views::rules(&f, base.as_ref().map(|b| &b.1)), "show_in_sidebar": true, "show_on_dashboard": false});
+                "filter_rules": views::rules(&f, base.as_ref()), "show_in_sidebar": true, "show_on_dashboard": false});
             c.ask_server(move |c| c.call("POST", "/api/saved_views/", Some(&b)), |c, v| {
                 c.learn("saved_views", v);
                 c.ui().set_sheet(Sheet::None);
@@ -870,22 +855,14 @@ impl Ctl {
 
     /// The address links begin with.
     fn server_address(&self) -> String {
-        (self.engine.store().ok())
-            .and_then(|s| s.get("server"))
-            .unwrap_or_default()
+        self.get("server").unwrap_or_default()
     }
 
     /// What a new link has chosen already: the place in `SHARE_DAYS`, and whether the original.
     pub(super) fn share_habits(&self) -> (i64, i64) {
-        let s = self.engine.store().ok();
-        let of = |k: &str, d: i64| {
-            (s.as_ref())
-                .and_then(|s| s.get(k)?.parse().ok())
-                .unwrap_or(d)
-        };
         (
-            of("share_days", 1).clamp(0, 4),
-            of("share_version", 0).clamp(0, 1),
+            self.number("share_days", 1).clamp(0, 4) as i64,
+            self.number("share_version", 0).clamp(0, 1) as i64,
         )
     }
 

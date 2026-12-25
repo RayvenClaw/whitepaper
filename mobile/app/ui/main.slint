@@ -23,7 +23,7 @@ export struct PickItem { id: int, name: string, count: int, color: color, has-co
 export struct ScanPage { id: int, picture: image, ready: bool }
 export struct ViewPage { picture: image, ready: bool, ratio: float, top: float }
 export struct Pair { name: string, value: string, id: int }
-export struct ViewChip { id: int, name: string, active: bool, usable: bool, count: int }
+export struct ViewChip { id: int, name: string, usable: bool, count: int }
 export struct Corner { x: float, y: float }
 
 export global Ui {
@@ -84,7 +84,10 @@ export global Ui {
 
     // documents
     in property <[DocRow]> docs;
-    in property <int> doc-count;
+    // -1: not known yet
+    in property <int> doc-count: -1;
+    // counts the lists that are new, so that each is seen from its top
+    in property <int> list-top;
     in-out property <string> query;
     in property <int> filters;
     // counts requests to type into the search field
@@ -98,6 +101,8 @@ export global Ui {
     // those on the start page
     in property <[ViewChip]> front-views;
     in property <string> view-name;
+    // the view chosen; 0: none
+    in property <int> view-id;
     in property <string> order-name;
 
     // home, labels, inbox
@@ -819,7 +824,7 @@ component ConnectPage inherits VerticalLayout {
 
 
 component DocumentsPage inherits VerticalLayout {
-    MainBar { title: "Documents"; note: Ui.doc-count; with-search: false; with-ticks: Ui.doc-count > 0; }
+    MainBar { title: "Documents"; note: Ui.doc-count < 0 ? "" : Ui.doc-count; with-search: false; with-ticks: Ui.doc-count > 0; }
     head := Rectangle {
         property <bool> wide: self.width > 640px;
         height: self.wide ? 56px : 108px;
@@ -884,7 +889,7 @@ component DocumentsPage inherits VerticalLayout {
     SyncLine { }
     if Ui.banner != "" && Ui.banner-danger: TopBanner { }
     // for screen readers and tests: what the number beside the title means
-    Rectangle { height: 1px; vertical-stretch: 0; accessible-role: text; accessible-label: Ui.doc-count == 1 ? "1 document" : Ui.doc-count + " documents"; }
+    Rectangle { height: 1px; vertical-stretch: 0; accessible-role: text; accessible-label: Ui.doc-count == 1 ? "1 document" : max(0, Ui.doc-count) + " documents"; }
     if Ui.doc-count == 0: Rectangle {
         vertical-stretch: 1;
         VerticalLayout {
@@ -910,6 +915,8 @@ component DocumentsPage inherits VerticalLayout {
                 height: parent.height + 12px;
                 vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+                property <int> top: Ui.list-top;
+                changed top => { self.content-y = 0; }
                 for d in Ui.docs: DocItem { doc: d; width: host.width; ticking: Ui.ticking; clicked => { Ui.open-doc(d.id); } }
             }
         }
@@ -1062,7 +1069,7 @@ component ViewsSheet inherits BottomSheet {
         VerticalLayout {
             alignment: start;
             SheetRow { icon: Icons.doc; text: "All documents"; label: "View all documents"; selected: Ui.view-name == "All documents"; clicked => { Ui.toggle-view(0); Ui.sheet = Sheet.none; } }
-            for v in Ui.views: SheetRow { icon: Icons.filter; text: v.name; label: "View " + v.name; hint: v.usable ? "" : "Comes with the next sync"; faint: !v.usable; selected: v.active; clicked => { Ui.toggle-view(v.id); Ui.sheet = Sheet.none; } }
+            for v in Ui.views: SheetRow { icon: Icons.filter; text: v.name; label: "View " + v.name; hint: v.usable ? "" : "Comes with the next sync"; faint: !v.usable; selected: v.id == Ui.view-id; clicked => { Ui.toggle-view(v.id); Ui.sheet = Sheet.none; } }
         }
     }
 }

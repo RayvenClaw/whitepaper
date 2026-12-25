@@ -348,9 +348,7 @@ impl Ctl {
     // ---- taste ----
 
     fn setting_of(&self, key: &str) -> String {
-        (self.engine.store().ok())
-            .and_then(|s| s.get(key))
-            .unwrap_or_default()
+        self.get(key).unwrap_or_default()
     }
 
     /// The first page: nothing, "documents", "labels", "inbox" or "view:3".
@@ -363,10 +361,7 @@ impl Ctl {
         ]
         .map(|(k, n)| (k.to_string(), n.to_string()))
         .to_vec();
-        for v in (self.engine.store())
-            .and_then(|s| s.views())
-            .unwrap_or_default()
-        {
+        for v in self.views() {
             l.push((format!("view:{}", v.id), format!("View: {}", v.name)));
         }
         l
@@ -495,15 +490,8 @@ impl Ctl {
                     let l = (FACTS.iter())
                         .map(|(k, n)| switch(k, n, "", c.setting_of(k) == "1"))
                         .collect();
-                    let on: Vec<i64> = c
-                        .engine
-                        .store()
-                        .map(|s| s.json("row-fields"))
-                        .unwrap_or_default();
-                    let mut f: Vec<Cell> = (c.engine.store())
-                        .and_then(|s| s.raw_entities("custom_fields"))
-                        .unwrap_or_default()
-                        .iter()
+                    let on: Vec<i64> = c.json("row-fields");
+                    let mut f: Vec<Cell> = (c.raw("custom_fields").iter())
                         .map(|(id, f)| {
                             switch(&format!("field{id}"), s(f, "name"), "", on.contains(id))
                         })
@@ -521,11 +509,7 @@ impl Ctl {
                     else {
                         return c.habit(k, if v == "1" { "1" } else { "0" });
                     };
-                    let mut l: Vec<i64> = c
-                        .engine
-                        .store()
-                        .map(|s| s.json("row-fields"))
-                        .unwrap_or_default();
+                    let mut l: Vec<i64> = c.json("row-fields");
                     l.retain(|x| *x != id);
                     if v == "1" {
                         l.push(id);
@@ -537,11 +521,7 @@ impl Ctl {
 
     /// The parts of the start page in the order chosen.
     pub(super) fn home_order(&self) -> Vec<i32> {
-        let mut l: Vec<i32> = self
-            .engine
-            .store()
-            .map(|s| s.json("home-order"))
-            .unwrap_or_default();
+        let mut l: Vec<i32> = self.json("home-order");
         l.retain(|p| (0..4).contains(p));
         l.dedup();
         for p in 0..4 {

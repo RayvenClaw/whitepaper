@@ -368,10 +368,6 @@ impl Ctl {
         let a = self.account();
         a.is_null() || a["user"]["is_superuser"] == true
     }
-    pub(super) fn account(&self) -> Value {
-        self.engine.store().map(|s| s.account()).unwrap_or_default()
-    }
-
     pub(super) fn connect_panel(self: &Rc<Self>) {
         let ui = self.app.global::<Panel>();
         let w = Rc::downgrade(self);

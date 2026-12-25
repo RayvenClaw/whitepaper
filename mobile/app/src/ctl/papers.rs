@@ -246,8 +246,6 @@ impl Ctl {
                 }
                 drop(w);
                 c.show_working();
-                c.docs.forget_thumbs();
-                c.inbox.forget_thumbs();
                 c.refresh();
                 match r {
                     Ok(true) if c.shown.get() == Shown::Doc(id) => {
@@ -271,24 +269,26 @@ impl Ctl {
     }
 
     fn save_file(self: &Rc<Self>, id: i64, original: bool) {
-        let name = (self.engine.store()).and_then(|s| {
-            let d = s.detail(id)?.context("This document is gone.")?;
-            Ok(if original {
-                d.file_name
-            } else {
-                s.outside_name(id)?.0
-            })
-        });
-        match name {
-            Ok(n) => {
-                let path = format!(
-                    "/api/documents/{id}/download/{}",
-                    if original { "?original=true" } else { "" }
-                );
-                self.save_from_server(path, None, &n);
-            }
-            Err(e) => self.toast(&util::say(&e)),
-        }
+        self.ask_store(
+            move |s| {
+                let d = s.detail(id)?.context("This document is gone.")?;
+                Ok(if original {
+                    d.file_name
+                } else {
+                    s.outside_name(id)?.0
+                })
+            },
+            move |c, r| match r {
+                Ok(n) => {
+                    let path = format!(
+                        "/api/documents/{id}/download/{}",
+                        if original { "?original=true" } else { "" }
+                    );
+                    c.save_from_server(path, None, &n);
+                }
+                Err(e) => c.toast(&util::say(&e)),
+            },
+        );
     }
 
     // ---- similar ones, neighbours, suggestions ----
@@ -433,7 +433,7 @@ impl Ctl {
                     "tag" => d.doc.tags.contains(&id),
                     f => d.raw[f].as_i64() == Some(id),
                 };
-                let known = self.names.borrow().get(&(kind, id)).map(|e| e.name.clone());
+                let known = self.entity(kind, id).map(|e| e.name);
                 if let (false, Some(n)) = (has, known) {
                     out.push((format!("{what}: {n}"), field, id.into()));
                 }
@@ -1178,13 +1178,9 @@ impl Ctl {
     }
 
     fn open_merge(self: &Rc<Self>, ids: Vec<i64>) {
-        let names: Vec<(i64, String)> = (self.engine.store())
-            .map(|s| {
-                (ids.iter())
-                    .filter_map(|id| Some((*id, s.detail(*id).ok()??.doc.title)))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let names: Vec<(i64, String)> = (ids.iter())
+            .filter_map(|id| Some((*id, self.docs.find(*id)?.title)))
+            .collect();
         self.open_board(
             Board::new("Merge documents")
                 .form(move |_| json!({"order": names.iter().map(|n| n.0).collect::<Vec<_>>(), "names": names.iter().map(|n| n.1.clone()).collect::<Vec<_>>(), "trash": false}))
@@ -1280,9 +1276,7 @@ impl Ctl {
         ops: fn(&str) -> Vec<(&'static str, &'static str, bool)>,
         done: impl Fn(&Rc<Ctl>, i64, &'static str, Value, usize) + 'static,
     ) {
-        let fields: Vec<(i64, Value)> = (self.engine.store())
-            .and_then(|s| s.raw_entities("custom_fields"))
-            .unwrap_or_default();
+        let fields = self.raw("custom_fields");
         if fields.is_empty() {
             return self.toast("There are no custom fields. Make one under Settings, Manage.");
         }
@@ -1461,12 +1455,7 @@ impl Ctl {
         let Some((id, op, v)) = &f.field else {
             return "Any".into();
         };
-        let raw = (self.engine.store())
-            .and_then(|s| s.raw_entities("custom_fields"))
-            .unwrap_or_default()
-            .into_iter()
-            .find(|r| r.0 == *id)
-            .map_or(Value::Null, |r| r.1);
+        let raw = self.raw_one("custom_fields", *id).unwrap_or_default();
         let name = match s(&raw, "name") {
             "" => format!("Field #{id}"),
             n => n.to_string(),
@@ -1481,12 +1470,6 @@ impl Ctl {
     }
 
     // ---- more fields on the page for editing ----
-
-    fn field_defs(&self) -> Vec<(i64, Value)> {
-        (self.engine.store())
-            .and_then(|s| s.raw_entities("custom_fields"))
-            .unwrap_or_default()
-    }
 
     /// The archive serial number, the storage path and the custom fields.
     pub(super) fn show_edit_more(&self) {
@@ -1509,7 +1492,7 @@ impl Ctl {
         if e.1.asn.trim().is_empty() {
             l.push(button("edit-next-asn", "Next free serial number"));
         }
-        let defs = self.field_defs();
+        let defs = self.raw("custom_fields");
         for (id, v) in &e.1.fields {
             let f = defs
                 .iter()
@@ -1542,8 +1525,8 @@ impl Ctl {
         if k == "storage" {
             self.edit.borrow_mut().1.storage_path = None;
         } else if let Some(id) = field_of(k) {
-            let yes_no =
-                (self.field_defs().iter()).any(|d| d.0 == id && s(&d.1, "data_type") == "boolean");
+            let yes_no = (self.raw_one("custom_fields", id))
+                .is_some_and(|f| s(&f, "data_type") == "boolean");
             let v = match (yes_no, v) {
                 (true, "1") => "true",
                 (true, _) => "false",
@@ -1554,7 +1537,7 @@ impl Ctl {
         self.show_edit_more();
     }
     pub(super) fn edit_act(self: &Rc<Self>, k: &str) {
-        let defs = self.field_defs();
+        let defs = self.raw("custom_fields");
         let have: Vec<i64> = self.edit.borrow().1.fields.iter().map(|f| f.0).collect();
         match k {
             "storage" => {
@@ -1606,7 +1589,7 @@ impl Ctl {
                 });
             }
             k => {
-                let Some(f) = field_of(k).and_then(|id| defs.into_iter().find(|d| d.0 == id))
+                let Some(f) = field_of(k).and_then(|id| defs.iter().find(|d| d.0 == id).cloned())
                 else {
                     return;
                 };
@@ -1624,7 +1607,7 @@ impl Ctl {
 
     /// The custom fields as they stand on the page, for the server; an error names the field.
     pub(super) fn edited_fields(&self, l: &[(i64, String)]) -> std::result::Result<Value, String> {
-        let defs = self.field_defs();
+        let defs = self.raw("custom_fields");
         let mut out = vec![];
         for (id, t) in l {
             let f = defs
@@ -1685,7 +1668,7 @@ impl Ctl {
         if start.chars().count() < 2 {
             return self.ui().set_words(Default::default());
         }
-        self.with_store(
+        self.ask_store(
             move |s| {
                 let l = s.complete(&start)?;
                 Ok((

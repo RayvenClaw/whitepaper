@@ -1,16 +1,14 @@
 //! What the screens do. Lives on the screen's thread; everything slow runs on others.
 use crate::{
-    App, Corner, Day, Page, Pair, Palette, PickItem, ScanPage, Sheet, Tag, Theme, ThemeChoice,
-    Typing, Ui, UploadRow, UploadState, ViewChip,
-    docs::{DocModel, to_buffer},
+    App, Corner, Day, Page, Pair, Palette, PickItem, ScanPage, Sheet, Theme, ThemeChoice, Typing,
+    Ui, UploadRow, UploadState, ViewChip,
+    docs::{DocModel, Names, Thumbs, hex_color, tag, to_buffer},
     phone::{Event, Incoming, Phone, Shot},
     viewer::Pages,
 };
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Map, Value, json};
-use slint::{
-    Color, ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel,
-};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use std::{
     any::Any,
     cell::{Cell, RefCell},
@@ -36,6 +34,7 @@ use whitepaper_mobile_core::{
 
 mod account;
 mod desk;
+mod library;
 mod manage;
 mod panel;
 mod papers;
@@ -209,10 +208,22 @@ pub struct Ctl {
     pub app: App,
     engine: Arc<Engine>,
     phone: Arc<dyn Phone>,
+    /// Reads the library, and writes into it: see library.rs.
     db: Worker,
+    ink: Worker,
     pictures: Worker,
+    pub thumbs: Rc<Thumbs>,
     pub docs: Rc<DocModel>,
     pub inbox: Rc<DocModel>,
+    /// What the screens know of the library, see library.rs.
+    kept: library::Kept,
+    rest: RefCell<Arc<library::Rest>>,
+    names: RefCell<Arc<Names>>,
+    known_account: RefCell<(String, Rc<Value>)>,
+    /// How dates and times are written.
+    dates: Cell<(usize, bool)>,
+    /// The question the list of documents answers now.
+    listed: RefCell<Filter>,
     /// The main page to go back to.
     tab: Cell<Page>,
     pub pages: Pages,
@@ -229,7 +240,6 @@ pub struct Ctl {
     corner_job: Cell<u64>,
     /// The library could be read; until then the window only says why not.
     open: Cell<bool>,
-    names: RefCell<HashMap<(&'static str, i64), Entity>>,
     banner: Cell<Banner>,
     stop_backup: Arc<AtomicBool>,
     toast_timer: Timer,
@@ -238,7 +248,10 @@ pub struct Ctl {
     month: RefCell<(String, i16, i8)>,
     search_timer: Timer,
     tick: Timer,
-    refresh_queued: Cell<bool>,
+    /// The library is being read; and somebody asked for that again meanwhile.
+    reading: Cell<bool>,
+    read_again: Cell<bool>,
+    later: Timer,
     /// What the running sync was doing when the list was last read.
     step: RefCell<(String, usize)>,
     soon: Timer,
@@ -281,35 +294,40 @@ fn ids(v: &[i64]) -> Value {
     json!(v)
 }
 
-fn hex_color(s: &str) -> Option<Color> {
-    let n = u32::from_str_radix(s.strip_prefix('#')?, 16).ok()?;
-    (s.len() == 7).then(|| Color::from_argb_encoded(0xff00_0000 | n))
-}
-
-fn tag(e: &Entity) -> Tag {
-    let bg = hex_color(&e.color).unwrap_or(Color::from_rgb_u8(0xa6, 0xce, 0xe3));
-    let light = 0.299 * bg.red() as f32 + 0.587 * bg.green() as f32 + 0.114 * bg.blue() as f32;
-    Tag {
-        id: e.id as i32,
-        name: e.name.as_str().into(),
-        bg,
-        fg: if light > 140.0 {
-            Color::from_rgb_u8(0x1c, 0x1b, 0x19)
-        } else {
-            Color::from_rgb_u8(255, 255, 255)
-        },
-    }
-}
-
 fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::from(v)))
 }
 
-/// The list there is if nothing in it changed: a new one would be drawn anew, and a finger that is just
-/// touching an entry would touch nothing.
+/// The list there is, with these entries. Those that stay the same are not touched: drawn anew, an entry would no longer
+/// be the one a finger is just touching, and whatever moves on it would begin again.
 fn fresh<T: Clone + PartialEq + 'static>(old: ModelRc<T>, new: Vec<T>) -> ModelRc<T> {
-    let same = old.row_count() == new.len() && old.iter().zip(&new).all(|(a, b)| a == *b);
-    if same { old } else { model(new) }
+    let Some(l) = old.as_any().downcast_ref::<VecModel<T>>() else {
+        return model(new);
+    };
+    let is: Vec<T> = l.iter().collect();
+    let head = is.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let tail = (is[head..].iter().rev())
+        .zip(new[head..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let (gone, come) = (is.len() - head - tail, new.len() - head - tail);
+    // as many as before: they were changed. Else a few came or went, or it is another list
+    if gone != come && (gone.min(come) > 0 || gone + come > 20) {
+        return model(new);
+    }
+    for (i, v) in new.into_iter().enumerate().skip(head).take(come) {
+        if gone == come {
+            l.set_row_data(i, v);
+        } else {
+            l.insert(i, v);
+        }
+    }
+    if come == 0 {
+        for _ in 0..gone {
+            l.remove(head);
+        }
+    }
+    old
 }
 
 /// Text in pieces of whole lines, about a screenful each.
@@ -409,14 +427,23 @@ impl Ctl {
     /// Build the window and fill it. Call on the thread that runs the event loop.
     pub fn start(engine: Arc<Engine>, phone: Arc<dyn Phone>) -> Result<Rc<Ctl>> {
         let app = App::new()?;
+        let thumbs = Rc::new(Thumbs::new());
         let c = Rc::new(Ctl {
             app,
             engine,
             phone,
             db: Worker::new("library"),
+            ink: Worker::new("ink"),
             pictures: Worker::new("pictures"),
-            docs: Rc::new(DocModel::new(false)),
-            inbox: Rc::new(DocModel::new(true)),
+            docs: Rc::new(DocModel::new(false, thumbs.clone())),
+            inbox: Rc::new(DocModel::new(true, thumbs.clone())),
+            thumbs,
+            kept: Default::default(),
+            rest: Default::default(),
+            known_account: Default::default(),
+            dates: Default::default(),
+            listed: Default::default(),
+            later: Default::default(),
             tab: Cell::new(Page::Home),
             pages: Pages::new(),
             filter: Default::default(),
@@ -437,7 +464,8 @@ impl Ctl {
             month: Default::default(),
             search_timer: Default::default(),
             tick: Default::default(),
-            refresh_queued: Default::default(),
+            reading: Default::default(),
+            read_again: Default::default(),
             step: Default::default(),
             soon: Default::default(),
             pause: Default::default(),
@@ -493,28 +521,28 @@ impl Ctl {
 
     fn try_open_library(self: &Rc<Self>) -> Result<()> {
         let (c, ui) = (self, self.ui());
-        let s = c.engine.store()?;
-        c.load_settings(&s);
-        if s.flag("filter_remember", false)
-            && let Some(f) = s.get("filter").and_then(|f| serde_json::from_str(&f).ok())
-        {
+        let look = c.first_look()?;
+        c.load_settings();
+        let remembered = (c.get("filter"))
+            .filter(|_| c.flag("filter_remember", false))
+            .and_then(|f| serde_json::from_str(&f).ok());
+        if let Some(f) = remembered {
             c.filter.replace(f);
         } else {
             // the order is a matter of taste, not a filter
-            let (order, reverse) = s.json("order");
+            let (order, reverse) = c.json("order");
             let f = &mut *c.filter.borrow_mut();
             (f.order, f.reverse) = (order, reverse);
         }
         ui.set_filter_reverse(c.filter.borrow().reverse);
-        c.settle(&s);
-        let known = s.get("token").is_some() || s.counts()?.docs > 0 || s.get("root").is_some();
+        c.settle();
+        let known = c.get("token").is_some() || look.has_documents() || c.get("root").is_some();
         let tab = *TAB.lock().unwrap_or_else(|e| e.into_inner());
         c.tab.set(tab);
         ui.set_page(if known { tab } else { Page::Connect });
         ui.set_has_library(known);
         ui.set_more_servers(c.several_servers());
-        // the database in the first frame, not a moment later
-        c.refresh_now()?;
+        c.show_look(look);
         ui.set_trouble("".into());
         c.open.set(true);
         if known && tab == Page::Home {
@@ -565,7 +593,7 @@ impl Ctl {
             // while typing, not for every letter
             c.search_timer.start(
                 TimerMode::SingleShot,
-                Duration::from_millis(150),
+                Duration::from_millis(80),
                 move || {
                     if let Some(c) = w.upgrade() {
                         c.filter.borrow_mut().text = c.ui().get_query().trim().to_string();
@@ -823,16 +851,6 @@ impl Ctl {
     }
 
     // ---- basics ----
-
-    fn with_store<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
-        done: impl FnOnce(&Rc<Ctl>, Result<T>) + 'static,
-    ) {
-        let e = self.engine.clone();
-        self.db
-            .run(move || e.store().and_then(|mut s| work(&mut s)), done);
-    }
 
     fn report<T>(self: &Rc<Self>, r: Result<T>) -> Option<T> {
         match r {
@@ -1111,257 +1129,7 @@ impl Ctl {
         }
     }
 
-    // ---- showing the library ----
-
-    /// Read everything again soon; many calls in a row become one.
-    pub fn refresh(self: &Rc<Self>) {
-        if self.refresh_queued.replace(true) {
-            return;
-        }
-        let f = self.filter.borrow().clone();
-        self.with_store(
-            move |s| Snapshot::read(s, &f),
-            |c, r| {
-                c.refresh_queued.set(false);
-                match r {
-                    Ok(v) => c.show(v),
-                    Err(e) => c.toast(&util::say(&e)),
-                }
-            },
-        );
-    }
-
-    fn refresh_now(self: &Rc<Self>) -> Result<()> {
-        let v = Snapshot::read(&mut self.engine.store()?, &self.filter.borrow())?;
-        self.show(v);
-        Ok(())
-    }
-
-    fn show(self: &Rc<Self>, v: Snapshot) {
-        // typed on while this was being read
-        if v.filter != *self.filter.borrow() {
-            self.refresh();
-        }
-        let ui = self.ui();
-        {
-            let mut names = self.names.borrow_mut();
-            names.clear();
-            for (k, l) in &v.entities {
-                for e in l {
-                    names.insert((k, e.id), e.clone());
-                }
-            }
-        }
-        let revs = v.inbox.iter().map(|d| (d.id, d.thumb.clone())).collect();
-        // that these are in the inbox is clear from the page they are on
-        let marks: Vec<i64> = (self.names.borrow().iter())
-            .filter(|((k, _), e)| *k == "tags" && e.inbox)
-            .map(|((_, id), _)| *id)
-            .collect();
-        let rows = (v.inbox.iter())
-            .map(|d| {
-                let mut d = d.clone();
-                d.tags.retain(|t| !marks.contains(t));
-                self.doc_row(&d)
-            })
-            .collect();
-        self.inbox.set(rows, revs, &v.root);
-        ui.set_inbox_count(v.inbox.len() as i32);
-        ui.set_total(v.counts.docs as i32);
-        self.show_labels();
-        let mut types: Vec<Entity> = self
-            .kind("document_types")
-            .into_iter()
-            .filter(|e| e.count > 0)
-            .collect();
-        types.sort_by_key(|e| std::cmp::Reverse(e.count));
-        ui.set_types(model(
-            types
-                .iter()
-                .take(self.home_length())
-                .map(|e| pick_item(e, false))
-                .collect(),
-        ));
-        let rows = v.docs.iter().map(|d| self.doc_row(d)).collect::<Vec<_>>();
-        ui.set_doc_count(rows.len() as i32);
-        let revs = v.docs.iter().map(|d| (d.id, d.thumb.clone())).collect();
-        self.docs.set(rows, revs, &v.root);
-        self.show_ticked();
-        let chips: Vec<ViewChip> = v
-            .views
-            .iter()
-            .map(|(w, count)| ViewChip {
-                id: w.id as i32,
-                name: w.name.as_str().into(),
-                active: v.filter.view == Some(w.id),
-                usable: count.is_some(),
-                count: count.unwrap_or(0) as i32,
-            })
-            .collect();
-        // the start page shows those marked for it in the web interface, or the first few
-        let marked = v.views.iter().any(|w| w.0.front);
-        let front = chips
-            .iter()
-            .zip(&v.views)
-            .filter(|(c, w)| c.usable && (w.0.front || !marked))
-            .map(|(c, _)| c.clone());
-        ui.set_front_views(model(front.take(self.home_length()).collect()));
-        ui.set_views(model(chips));
-        self.show_desk(&v.deadlines, &v.recent);
-        let desk = self.desk_ui();
-        let has = [
-            desk.get_home_deadlines() && !v.deadlines.is_empty(),
-            desk.get_home_views() && !v.views.is_empty(),
-            desk.get_home_types() && ui.get_types().row_count() > 0,
-            desk.get_home_recent() && !v.recent.is_empty(),
-        ];
-        desk.set_home_parts(model(
-            (self.home_order().into_iter())
-                .filter(|p| has[*p as usize])
-                .collect(),
-        ));
-        ui.set_library_empty(v.counts.docs == 0);
-        self.show_filter();
-
-        ui.set_uploads(model(v.uploads.iter().rev().map(upload_row).collect()));
-        ui.set_uploads_open((v.counts.uploads + v.counts.failed_uploads) as i32);
-        self.show_progress(&self.engine.progress());
-
-        // the open document may have changed
-        if let Shown::Doc(id) = self.shown.get() {
-            self.load_detail(id);
-        }
-
-        let c = &v.counts;
-        ui.set_storage(
-            format!(
-                "{} of {} documents are on this phone, {}.{}",
-                c.files,
-                c.docs,
-                util::human_size(c.bytes as u64),
-                if v.storage_full {
-                    " Downloads are paused: less than 500 MB of storage is free."
-                } else {
-                    ""
-                }
-            )
-            .into(),
-        );
-        ui.set_account(match (&v.server, &v.user) {
-            (Some(s), Some(u)) => format!("{u} on {}", s.trim_start_matches("https://")).into(),
-            _ => "Not connected to a server".into(),
-        });
-        self.desk_ui().set_paired(v.door.is_some());
-        ui.set_door(
-            match (&v.door, &v.door_key) {
-                (Some(_), _) if v.pairing => "Pairing is not finished.".into(),
-                (Some(d), _) => format!(
-                    "Paired: connects without VPN through {}, with a key that only this phone has.",
-                    d.trim_start_matches("https://").trim_start_matches("mtls://")
-                ),
-                (None, Some(k)) => format!(
-                    "Protected from end to end: only this phone and the server have the keys to this connection. The server's key is {}.",
-                    door::code_of(k)
-                ),
-                // it could be, but something is in the way
-                (None, None) => v.door_note.clone().unwrap_or_default(),
-            }
-            .into(),
-        );
-        let last = v.synced.as_deref().map(util::nice_time);
-        let line = match (&v.sync_error, &last, &v.server) {
-            (_, _, None) => "Not connected to a server".to_string(),
-            (Some(e), Some(t), _) => format!("{e} Last synced {t}."),
-            (Some(e), None, _) => e.clone(),
-            (None, Some(t), _) => format!("Synced {t}"),
-            _ => String::new(),
-        };
-        ui.set_last_sync(line.as_str().into());
-        if !ui.get_syncing() {
-            ui.set_sync_line(line.into());
-        }
-
-        let b = if v.server.is_none() || v.signed_out {
-            Banner::SignIn
-        } else if v.pairing {
-            Banner::Pair
-        } else if v.held.is_some() {
-            Banner::Held
-        } else if let Some((id, _)) = v.notices.first() {
-            Banner::Notice(*id)
-        } else if v.storage_full {
-            Banner::Storage
-        } else {
-            Banner::None
-        };
-        self.banner.set(b);
-        let (text, action, second) = match b {
-            Banner::None => (String::new(), "", ""),
-            Banner::SignIn if v.server.is_none() => ("This phone is not connected to a server. Your documents can be read; new ones are kept here.".into(), "Sign in", ""),
-            Banner::SignIn => ("The server no longer accepts this phone's sign-in. Everything on the phone is kept.".into(), "Sign in again", ""),
-            Banner::Pair => ("This phone is not paired completely. Until then nothing is sent or fetched.".into(), "Finish pairing", ""),
-            Banner::Held => {
-                let (gone, all) = v.held.unwrap_or_default();
-                (
-                    format!("{gone} of the {all} documents on this phone are no longer on the server. Nothing was removed here, and the library is not updated until you decide."),
-                    "Back up",
-                    "Follow server",
-                )
-            }
-            Banner::Notice(_) => (v.notices[0].1.clone(), "OK", ""),
-            Banner::Storage => ("Less than 500 MB of storage is free, so no more files are downloaded.".into(), "Settings", ""),
-        };
-        ui.set_banner(text.into());
-        ui.set_banner_action(action.into());
-        ui.set_banner_second(second.into());
-        ui.set_banner_danger(matches!(b, Banner::Held | Banner::Notice(_)));
-
-        // backup page
-        ui.set_backup_ok(v.backup_ok.as_str().into());
-        ui.set_backup_error(
-            v.backup_error
-                .map(|e| format!("The last backup failed: {e}"))
-                .unwrap_or_default()
-                .into(),
-        );
-        ui.set_backup_line(if v.backup_ok.is_empty() {
-            "None yet".into()
-        } else {
-            v.backup_ok.lines().next().unwrap_or("").into()
-        });
-    }
-
-    fn doc_row(&self, d: &whitepaper_mobile_core::store::Doc) -> crate::DocRow {
-        let names = self.names.borrow();
-        let name = |kind: &'static str, id: Option<i64>| -> SharedString {
-            id.and_then(|i| names.get(&(kind, i)))
-                .map(|e| e.name.as_str().into())
-                .unwrap_or_default()
-        };
-        crate::DocRow {
-            id: d.id as i32,
-            title: d.title.as_str().into(),
-            who: name("correspondents", d.correspondent),
-            date: util::nice_date(&d.created).into(),
-            kind: name("document_types", d.document_type),
-            snippet: d.snippet.as_str().into(),
-            tags: model(
-                d.tags
-                    .iter()
-                    .filter_map(|t| names.get(&("tags", *t)))
-                    .take(4)
-                    .map(tag)
-                    .collect(),
-            ),
-            thumb: Image::default(),
-            has_thumb: false,
-            on_phone: d.on_phone,
-            keep: d.keep,
-            pending: d.pending,
-            more: d.more.as_str().into(),
-            ticked: false,
-        }
-    }
+    // ---- the list of documents ----
 
     fn name(&self, kind: &'static str, id: Option<i64>, none: &str) -> String {
         match id {
@@ -1371,7 +1139,7 @@ impl Ctl {
             Some(i) => self
                 .names
                 .borrow()
-                .get(&(kind, i))
+                .get(kind, i)
                 .map_or(format!("#{i}"), |e| e.name.clone()),
         }
     }
@@ -1397,7 +1165,7 @@ impl Ctl {
     fn keep_filter(&self) {
         self.ui().set_filter_reverse(self.filter.borrow().reverse);
         let order = (self.filter.borrow().order, self.filter.borrow().reverse);
-        let _ = (self.engine.store()).and_then(|s| s.set_json("order", &order));
+        self.keep_json("order", &order);
         if !self.ui().get_filter_remember() {
             return;
         }
@@ -1406,9 +1174,7 @@ impl Ctl {
             found: None,
             ..self.filter.borrow().clone()
         };
-        if let Ok(f) = serde_json::to_string(&f) {
-            let _ = self.engine.store().and_then(|s| s.set("filter", &f));
-        }
+        self.keep_json("filter", &f);
     }
 
     /// Forget all other conditions, set this one and show the documents.
@@ -1448,12 +1214,10 @@ impl Ctl {
         let (ui, f) = (self.ui(), self.filter.borrow());
         // the view has its own chip
         ui.set_filters((f.active() - f.view.is_some() as usize) as i32);
-        let view = f
-            .view
-            .and_then(|id| ui.get_views().iter().find(|v| v.id as i64 == id));
-        ui.set_view_name(match (view, f.view) {
-            (Some(v), _) => v.name,
-            (None, Some(_)) => "View".into(),
+        ui.set_view_id(f.view.unwrap_or(0) as i32);
+        ui.set_view_name(match f.view {
+            Some(id) => (self.views().iter().find(|v| v.id == id))
+                .map_or("View".into(), |v| v.name.as_str().into()),
             _ => "All documents".into(),
         });
         ui.set_order_name(
@@ -1496,19 +1260,6 @@ impl Ctl {
         self.ui().set_filter_to(f.to.as_str().into());
     }
 
-    /// All of a kind, by name.
-    fn kind(&self, kind: &str) -> Vec<Entity> {
-        let mut l: Vec<Entity> = self
-            .names
-            .borrow()
-            .iter()
-            .filter(|(k, _)| k.0 == kind)
-            .map(|(_, e)| e.clone())
-            .collect();
-        l.sort_by(|a, b| names::compare(&a.name, &b.name));
-        l
-    }
-
     // ---- the calendar ----
 
     fn day_of(&self, what: &str) -> String {
@@ -1547,7 +1298,7 @@ impl Ctl {
             selected: iso == chosen,
             iso: iso.into(),
         });
-        ui.set_calendar_days(model(days.collect()));
+        ui.set_calendar_days(fresh(ui.get_calendar_days(), days.collect()));
     }
 
     /// A day was tapped, or `clear-…` a field emptied.
@@ -1585,7 +1336,8 @@ impl Ctl {
         if self.app.global::<crate::Desk>().get_label_count() {
             l.sort_by_key(|e| std::cmp::Reverse(e.count));
         }
-        ui.set_labels(model(l.iter().map(|e| pick_item(e, false)).collect()));
+        let l = l.iter().map(|e| pick_item(e, false)).collect();
+        ui.set_labels(fresh(ui.get_labels(), l));
     }
 
     fn show_scan_about(&self) {
@@ -1598,7 +1350,7 @@ impl Ctl {
     fn open_pick(self: &Rc<Self>, what: &str) {
         let one = |o: Option<i64>| o.into_iter().collect::<Vec<_>>();
         let (what, title, kind, chosen) = {
-            let (n, up) = (self.desk.about.borrow(), self.default_about());
+            let (n, up) = (self.desk.about.borrow(), self.defaults());
             let (f, e, a) = (
                 self.filter.borrow(),
                 self.edit.borrow(),
@@ -1700,38 +1452,25 @@ impl Ctl {
         );
         ui.set_pick_many(many);
         ui.set_pick_query("".into());
-        self.with_store(
-            move |s| s.entities(kind),
-            move |c, r| {
-                let Some(mut all) = c.report(r) else { return };
-                // choosing nothing is a choice where a document or filter has at most one
-                if !many {
-                    all.insert(
-                        0,
-                        Entity {
-                            id: 0,
-                            name: if filter { "Without one" } else { "None" }.into(),
-                            color: String::new(),
-                            count: 0,
-                            inbox: false,
-                        },
-                    );
-                }
-                *c.pick.borrow_mut() = Some(Pick { what, all, chosen });
-                c.show_pick();
-                c.ui().set_pick_open(true);
-            },
-        );
+        let mut all = self.kind(kind);
+        // choosing nothing is a choice where a document or filter has at most one
+        if !many {
+            let none = if filter { "Without one" } else { "None" };
+            all.insert(0, panel::plain_entity(0, none));
+        }
+        *self.pick.borrow_mut() = Some(Pick { what, all, chosen });
+        self.show_pick();
+        ui.set_pick_open(true);
     }
 
     fn show_pick(&self) {
         let ui = self.ui();
-        let q = ui.get_pick_query().to_lowercase();
+        let q = names::fold(ui.get_pick_query().trim());
         if let Some(p) = &*self.pick.borrow() {
             let items = p
                 .all
                 .iter()
-                .filter(|e| e.name.to_lowercase().contains(q.trim()))
+                .filter(|e| names::fold(&e.name).contains(&q))
                 .map(|e| {
                     let none = e.id == 0
                         && p.chosen.is_empty()
@@ -1745,7 +1484,7 @@ impl Ctl {
                     pick_item(e, p.chosen.contains(&e.id) || none)
                 })
                 .collect();
-            ui.set_pick_items(model(items));
+            ui.set_pick_items(fresh(ui.get_pick_items(), items));
             // not for filters, where a new one would match nothing, and not for storage paths
             let creates = !matches!(
                 p.what,
@@ -1805,15 +1544,10 @@ impl Ctl {
                 ui.set_pick_busy(false);
                 match r {
                     Ok((id, name)) => {
-                        let e = Entity {
-                            id,
-                            name,
-                            color: String::new(),
-                            count: 0,
-                            inbox: false,
-                        };
+                        let e = panel::plain_entity(id, &name);
                         // known by name at once, not only after the next look into the database
-                        c.names.borrow_mut().insert((kind, id), e.clone());
+                        Arc::make_mut(&mut *c.names.borrow_mut()).add(kind, e.clone());
+                        c.refresh();
                         if let Some(p) = &mut *c.pick.borrow_mut() {
                             p.all.push(e);
                         }
@@ -1946,7 +1680,7 @@ impl Ctl {
     }
 
     fn load_detail(self: &Rc<Self>, id: i64) {
-        self.with_store(
+        self.ask_store(
             move |s| s.detail(id),
             move |c, r| {
                 if c.shown.get() != Shown::Doc(id) {
@@ -1985,14 +1719,14 @@ impl Ctl {
             .doc
             .tags
             .iter()
-            .any(|t| names.get(&("tags", *t)).is_some_and(|e| e.inbox));
+            .any(|t| names.get("tags", *t).is_some_and(|e| e.inbox));
         ui.set_doc_in_inbox(inbox && d.can_change);
         ui.set_doc_tags(fresh(
             ui.get_doc_tags(),
             d.doc
                 .tags
                 .iter()
-                .filter_map(|t| names.get(&("tags", *t)))
+                .filter_map(|t| names.get("tags", *t))
                 .map(tag)
                 .collect(),
         ));
@@ -2163,7 +1897,7 @@ impl Ctl {
             c.go(c.tab.get());
             c.with_store(move |s| s.delete_doc(id), |c, r| c.after_edit(r));
         };
-        if (self.engine.store()).is_ok_and(|s| !s.flag("ask_trash", true)) {
+        if !self.flag("ask_trash", true) {
             remove(self);
             return self.toast("Moved to the trash.");
         }
@@ -2350,35 +2084,35 @@ impl Ctl {
 
     fn photograph(self: &Rc<Self>, replace: Option<i64>) {
         self.errand();
-        let r = self
-            .engine
-            .store()
-            .and_then(|s| s.start_capture(replace))
-            .and_then(|p| {
-                let what = if replace.is_some() {
-                    Shot::Page
-                } else {
-                    Shot::Pages
-                };
-                self.phone.take_photo(&p, what)
-            });
-        if let Err(e) = r {
-            self.toast(&util::say(&e));
-        }
+        let what = if replace.is_some() {
+            Shot::Page
+        } else {
+            Shot::Pages
+        };
+        self.with_store(
+            move |s| s.start_capture(replace),
+            move |c, r| {
+                if let Err(e) = r.and_then(|p| c.phone.take_photo(&p, what)) {
+                    c.toast(&util::say(&e));
+                }
+            },
+        );
     }
 
     fn take_over_photo(self: &Rc<Self>) {
-        let e = self.engine.clone();
-        // before the thread is done: the button must not be pressed again meanwhile
-        let pending = e.store().is_ok_and(|s| s.get("capture").is_some());
-        if !pending {
-            return;
-        }
-        if e.store().is_ok_and(|s| s.flag("capture_receipt", false)) {
-            return self.take_receipt();
-        }
+        // at once: a second photo begun now would remove the first, which was not taken over yet
         self.ui().set_scan_busy(true);
-        self.next_photo(true);
+        self.ask_store(
+            |s| Ok((s.get("capture").is_some(), s.flag("capture_receipt", false))),
+            |c, r| match r {
+                Ok((true, false)) => c.next_photo(true),
+                Ok((true, true)) => {
+                    c.ui().set_scan_busy(false);
+                    c.take_receipt();
+                }
+                _ => c.ui().set_scan_busy(false),
+            },
+        );
     }
 
     /// The scanner may have taken several: one after the other, so that each page shows at once.
@@ -2416,7 +2150,7 @@ impl Ctl {
     }
 
     fn load_scan(self: &Rc<Self>) {
-        self.with_store(
+        self.ask_store(
             |s| s.scan_pages(),
             |c, r| {
                 let Ok(pages) = r else { return };
@@ -2482,7 +2216,7 @@ impl Ctl {
                 match r {
                     Ok(_) => {
                         ui.set_scan_title(default_scan_title().into());
-                        c.scan_about.replace(c.default_about());
+                        c.scan_about.replace(c.defaults());
                         ui.set_scan_date("".into());
                         ui.set_page(Page::Uploads);
                         if c.phone.network().is_none() {
@@ -2617,18 +2351,23 @@ impl Ctl {
     // ---- uploads ----
 
     fn open_upload(self: &Rc<Self>, id: i64) {
-        self.with_store(
-            move |s| s.upload(id),
+        self.ask_store(
+            move |s| {
+                let Some(mut u) = s.upload(id)? else {
+                    return Ok(None);
+                };
+                // it may not have come back with a sync yet
+                if let Some(doc) = u.doc
+                    && s.detail(doc)?.is_none()
+                {
+                    u.doc = None;
+                }
+                Ok(Some(u))
+            },
             move |c, r| {
                 let Some(Some(u)) = c.report(r) else { return };
                 match (u.state.as_str(), u.doc) {
-                    ("done", Some(doc))
-                        if c.engine
-                            .store()
-                            .is_ok_and(|s| s.detail(doc).is_ok_and(|d| d.is_some())) =>
-                    {
-                        c.open_doc(doc)
-                    }
+                    ("done", Some(doc)) => c.open_doc(doc),
                     ("done", _) => {
                         c.toast("The document is on the server and comes with the next sync.")
                     }
@@ -2649,7 +2388,7 @@ impl Ctl {
     }
 
     fn remove_upload(self: &Rc<Self>, id: i64) {
-        self.with_store(move |s| s.upload(id), move |c, r| {
+        self.ask_store(move |s| s.upload(id), move |c, r| {
             let Some(Some(u)) = c.report(r) else { return };
             let remove = move |c: &Rc<Ctl>| {
                 c.with_store(move |s| s.remove_upload(id), |c, r| {
@@ -2667,33 +2406,30 @@ impl Ctl {
 
     // ---- sync ----
 
-    fn waiting(&self) -> bool {
-        self.engine
-            .store()
-            .and_then(|s| s.counts())
-            .is_ok_and(|n| n.uploads + n.edits > 0)
-    }
-
     fn reschedule(&self) {
-        let backups = places::dirs(&places::base(&self.engine.dir))
-            .iter()
-            .any(|d| {
-                Store::open(d).is_ok_and(|s| s.get("backup_every").is_some_and(|e| e != "off"))
-            });
-        self.phone.schedule(self.waiting(), backups);
-        let hours = self
-            .engine
-            .store()
-            .ok()
-            .and_then(|s| s.get("sync_every")?.parse().ok())
-            .unwrap_or(6);
-        self.phone.refresh_every(hours);
+        let (e, phone) = (self.engine.clone(), self.phone.clone());
+        self.with_store(
+            move |s| {
+                let n = s.counts()?;
+                let backups = places::dirs(&places::base(&e.dir)).iter().any(|d| {
+                    Store::open(d).is_ok_and(|s| s.get("backup_every").is_some_and(|e| e != "off"))
+                });
+                phone.schedule(n.uploads + n.edits > 0, backups);
+                phone.refresh_every(
+                    s.get("sync_every")
+                        .and_then(|h| h.parse().ok())
+                        .unwrap_or(6),
+                );
+                Ok(())
+            },
+            |_, _| {},
+        );
     }
 
     /// What was done here is always sent; whether to look for news by itself is a setting.
     fn sync_if_wanted(self: &Rc<Self>) {
-        let wanted = (self.engine.store()).is_ok_and(|s| s.flag("sync_start", true));
-        if wanted || self.waiting() {
+        let n = self.counts();
+        if self.flag("sync_start", true) || n.uploads + n.edits > 0 {
             self.sync_soon();
         }
     }
@@ -2717,18 +2453,18 @@ impl Ctl {
     /// The network says nothing when only the server was away, so look now and then, but only for
     /// work that is due, and less and less often while it fails.
     fn on_tick(self: &Rc<Self>) {
-        let due = self
-            .engine
-            .store()
-            .and_then(|s| s.work_due())
-            .unwrap_or(false);
-        if due
-            && util::unix_now() >= self.pause.get().1
-            && self.phone.network().is_some()
-            && !self.engine.progress().running
-        {
-            self.sync(false);
-        }
+        self.ask_store(
+            |s| s.work_due(),
+            |c, r| {
+                if r.unwrap_or(false)
+                    && util::unix_now() >= c.pause.get().1
+                    && c.phone.network().is_some()
+                    && !c.engine.progress().running
+                {
+                    c.sync(false);
+                }
+            },
+        );
     }
 
     pub fn sync(self: &Rc<Self>, asked: bool) {
@@ -2744,9 +2480,14 @@ impl Ctl {
             move |c, r| {
                 c.refresh();
                 c.reschedule();
-                if let Ok(s) = c.engine.store() {
-                    desk::tell(&s, &*c.phone);
-                }
+                let phone = c.phone.clone();
+                c.with_store(
+                    move |s| {
+                        desk::tell(s, &*phone);
+                        Ok(())
+                    },
+                    |_, _| {},
+                );
                 match &r {
                     Some(Outcome::Failed(_)) => {
                         let n = c.pause.get().0;
@@ -2778,11 +2519,13 @@ impl Ctl {
         let was = ui.get_syncing();
         ui.set_syncing(p.running);
         if p.running {
-            // a first sync takes long: show what is there after each step and every few files
+            // a first sync takes long: show what is there after each step, and now and then
             let step = (p.what.clone(), p.done / 25);
-            if *self.step.borrow() != step {
-                self.step.replace(step);
+            let last = self.step.replace(step.clone());
+            if last.0 != step.0 {
                 self.refresh();
+            } else if last.1 != step.1 {
+                self.refresh_soon();
             }
             let n = if p.total > 0 {
                 format!("{} {} of {}", p.what, p.done.min(p.total), p.total)
@@ -2838,15 +2581,9 @@ impl Ctl {
 
     fn show_connect(&self) {
         let ui = self.ui();
-        if let Ok(s) = self.engine.store() {
-            ui.set_server(
-                s.get("server")
-                    .or(s.get("last_server"))
-                    .unwrap_or_default()
-                    .into(),
-            );
-            ui.set_user(s.get("user").unwrap_or_default().into());
-        }
+        let server = self.get("server").or(self.get("last_server"));
+        ui.set_server(server.unwrap_or_default().into());
+        ui.set_user(self.get("user").unwrap_or_default().into());
         ui.set_password("".into());
         ui.set_code("".into());
         ui.set_code_needed(false);
@@ -2984,45 +2721,48 @@ impl Ctl {
     }
 
     /// What signing out would lose, as a sentence to add; empty if nothing.
-    fn unsent(&self) -> String {
-        let store = self.engine.store();
-        let n = store
-            .as_ref()
-            .map(|s| s.counts().unwrap_or_default())
-            .unwrap_or_default();
-        let pages = store
-            .and_then(|s| s.scan_pages())
-            .map_or(0, |p| p.len() as i64);
-        let count = |n: i64, one: &str, many: &str| match n {
-            0 => None,
-            1 => Some(format!("1 {one}")),
-            n => Some(format!("{n} {many}")),
-        };
-        let parts: Vec<String> = [
-            count(n.uploads + n.failed_uploads, "upload", "uploads"),
-            count(n.edits, "change", "changes"),
-            count(pages, "scanned page", "scanned pages"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        if parts.is_empty() {
-            return String::new();
-        }
-        format!(
-            " Not on the server yet and lost for good: {}.",
-            parts.join(", ")
-        )
+    fn with_unsent(self: &Rc<Self>, then: impl FnOnce(&Rc<Ctl>, String) + 'static) {
+        self.with_store(
+            |s| Ok((s.counts()?, s.scan_pages()?.len() as i64)),
+            |c, r| {
+                let (n, pages) = match r {
+                    Ok(x) => x,
+                    Err(e) => return c.toast(&util::say(&e)),
+                };
+                let count = |n: i64, one: &str, many: &str| match n {
+                    0 => None,
+                    1 => Some(format!("1 {one}")),
+                    n => Some(format!("{n} {many}")),
+                };
+                let parts: Vec<String> = [
+                    count(n.uploads + n.failed_uploads, "upload", "uploads"),
+                    count(n.edits, "change", "changes"),
+                    count(pages, "scanned page", "scanned pages"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let lost = if parts.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Not on the server yet and lost for good: {}.",
+                        parts.join(", ")
+                    )
+                };
+                then(c, lost);
+            },
+        );
     }
 
     fn confirm_replace(self: &Rc<Self>, trust: Trust) {
-        self.ask(
+        self.with_unsent(|c, lost| c.ask(
             "Replace the documents on this phone?",
-            &format!("They belong to another account or server.{} The documents on that server are not touched.", self.unsent()),
+            &format!("They belong to another account or server.{lost} The documents on that server are not touched."),
             "Replace",
             true,
             |c| c.erase(|c| c.sign_in(trust)),
-        );
+        ));
     }
 
     fn erase(self: &Rc<Self>, then: impl FnOnce(&Rc<Ctl>) + 'static) {
@@ -3035,71 +2775,73 @@ impl Ctl {
                 if let Err(e) = r {
                     return c.toast(&util::say(&e));
                 }
-                c.docs.forget_thumbs();
-                c.inbox.forget_thumbs();
+                c.thumbs.forget();
                 c.filter.take();
                 c.ui().set_query("".into());
                 c.ui().set_has_library(false);
-                if let Ok(s) = c.engine.store() {
-                    c.load_settings(&s);
-                }
                 // their labels are gone
                 c.scan_about.take();
                 c.load_scan();
-                c.refresh();
-                c.reschedule();
-                then(c);
+                c.look_anew(|c| {
+                    c.load_settings();
+                    c.reschedule();
+                    then(c);
+                });
             },
         ));
     }
 
     fn sign_out(self: &Rc<Self>) {
-        self.ask(
-            "Sign out?",
-            &format!(
-                "All documents are erased from this phone. They stay on the server.{}",
-                self.unsent()
-            ),
-            "Sign out",
-            true,
-            |c| c.erase(|c| c.show_connect()),
-        );
+        self.with_unsent(|c, lost| {
+            c.ask(
+                "Sign out?",
+                &format!(
+                    "All documents are erased from this phone. They stay on the server.{lost}"
+                ),
+                "Sign out",
+                true,
+                |c| c.erase(|c| c.show_connect()),
+            )
+        });
     }
 
     // ---- settings ----
 
-    fn load_settings(&self, s: &Store) {
+    fn load_settings(&self) {
         let ui = self.ui();
-        ui.set_filter_remember(s.flag("filter_remember", false));
-        ui.set_keep_all(s.get("keep").as_deref() != Some("opened"));
-        ui.set_metered(s.flag("metered_files", false));
-        ui.set_theme(match s.get("theme").as_deref() {
+        ui.set_filter_remember(self.flag("filter_remember", false));
+        ui.set_keep_all(self.get("keep").as_deref() != Some("opened"));
+        ui.set_metered(self.flag("metered_files", false));
+        ui.set_theme(match self.get("theme").as_deref() {
             Some("light") => ThemeChoice::Light,
             Some("dark") => ThemeChoice::Dark,
             _ => ThemeChoice::System,
         });
-        ui.set_passphrase(s.get("backup_passphrase").unwrap_or_default().into());
-        ui.set_backup_every(match s.get("backup_every").as_deref() {
+        ui.set_passphrase(self.get("backup_passphrase").unwrap_or_default().into());
+        ui.set_backup_every(match self.get("backup_every").as_deref() {
             Some("daily") => 1,
             Some("weekly") => 2,
             _ => 0,
         });
-        ui.set_backup_keep(
-            s.get("backup_keep")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(5),
-        );
+        ui.set_backup_keep(self.number("backup_keep", 5));
         ui.set_backup_folder(
-            s.get("backup_folder")
+            self.get("backup_folder")
                 .unwrap_or_else(|| "Choose a folder".into())
                 .into(),
         );
-        self.load_desk_settings(s);
-        let n = |k: &str| s.get(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-        util::write_dates(n("date_format"), n("time_format") == 1);
+        self.load_desk_settings();
+        let dates = (
+            self.number("date_format", 0) as usize,
+            self.number("time_format", 0) == 1,
+        );
+        util::write_dates(dates.0, dates.1);
+        if self.dates.replace(dates) != dates {
+            self.docs.redraw_all();
+            self.inbox.redraw_all();
+        }
         self.app
             .global::<Theme>()
-            .set_hue(n("accent").min(8) as i32);
+            .set_hue(self.number("accent", 0).clamp(0, 8));
         self.apply_theme();
     }
 
@@ -3118,14 +2860,10 @@ impl Ctl {
     }
 
     fn setting(&self, key: &str, value: &str) {
-        match self.engine.store().and_then(|s| {
-            s.set(key, value)?;
-            self.load_settings(&s);
-            Ok(())
-        }) {
-            Ok(()) => self.reschedule(),
-            Err(e) => self.toast(&util::say(&e)),
-        }
+        // some decide what the library is asked for
+        self.keep_and(key, Some(value), |c| c.refresh());
+        self.load_settings();
+        self.reschedule();
     }
 
     fn set_keep_all(self: &Rc<Self>, all: bool) {
@@ -3202,11 +2940,7 @@ impl Ctl {
     }
 
     fn restore_from(self: &Rc<Self>, handle: String, pass: Option<String>) {
-        let have = self
-            .engine
-            .store()
-            .and_then(|s| s.counts())
-            .unwrap_or_default();
+        let have = self.counts();
         if pass.is_none() && have.docs > 0 {
             let edits = if have.edits > 0 {
                 " Changes that were not sent yet are lost."
@@ -3236,8 +2970,7 @@ impl Ctl {
                 ui.set_backup_busy(false);
                 match r {
                     Ok(s) => {
-                        c.docs.forget_thumbs();
-                        c.inbox.forget_thumbs();
+                        c.thumbs.forget();
                         c.shown.set(Shown::Nothing);
                         ui.set_has_library(true);
                         c.go(Page::Home);
@@ -3359,123 +3092,6 @@ fn upload_row(u: &whitepaper_mobile_core::store::Upload) -> UploadRow {
         detail: detail.into(),
         state,
         progress: 0.0,
-    }
-}
-
-/// Everything the main screens show, read in one go off the screen's thread.
-struct Snapshot {
-    filter: Filter,
-    /// With the number of documents, if the phone can tell.
-    views: Vec<(SavedView, Option<i64>)>,
-    inbox: Vec<whitepaper_mobile_core::store::Doc>,
-    root: PathBuf,
-    docs: Vec<whitepaper_mobile_core::store::Doc>,
-    entities: Vec<(&'static str, Vec<Entity>)>,
-    counts: whitepaper_mobile_core::store::Counts,
-    uploads: Vec<whitepaper_mobile_core::store::Upload>,
-    server: Option<String>,
-    /// The port for paired phones, if this is one.
-    door: Option<String>,
-    /// The server's key, if this phone signed in with its own.
-    door_key: Option<String>,
-    /// Why it did not, though the server could.
-    door_note: Option<String>,
-    user: Option<String>,
-    synced: Option<String>,
-    sync_error: Option<String>,
-    signed_out: bool,
-    pairing: bool,
-    held: Option<(usize, usize)>,
-    notices: Vec<(i64, String)>,
-    storage_full: bool,
-    backup_ok: String,
-    backup_error: Option<String>,
-    deadlines: Vec<(i64, String, String)>,
-    recent: Vec<whitepaper_mobile_core::store::Doc>,
-}
-
-impl Snapshot {
-    fn read(s: &mut Store, f: &Filter) -> Result<Snapshot> {
-        let mut entities = vec![];
-        for k in ["tags", "correspondents", "document_types", "storage_paths"] {
-            entities.push((k, s.entities(k)?));
-        }
-        let sum: Option<backup::Summary> = s
-            .get("backup_summary")
-            .and_then(|v| serde_json::from_str(&v).ok());
-        let backup_ok = match (s.get("backup_ok"), sum) {
-            (Some(t), Some(b)) => {
-                let mut m = format!(
-                    "Last backup {}\n{} documents, {}",
-                    util::nice_time(&t),
-                    b.documents,
-                    util::human_size(b.size)
-                );
-                if b.without_file > 0 {
-                    m += &format!(
-                        ". {} of them without their file, because it was not on this phone",
-                        b.without_file
-                    );
-                }
-                m
-            }
-            _ => String::new(),
-        };
-        Ok(Snapshot {
-            filter: f.clone(),
-            views: s
-                .views()?
-                .into_iter()
-                .map(|v| {
-                    let f = Filter {
-                        view: Some(v.id),
-                        ..Default::default()
-                    };
-                    let n = if v.usable { Some(s.count(&f)?) } else { None };
-                    Ok((v, n))
-                })
-                .collect::<Result<_>>()?,
-            inbox: s.list(
-                &Filter {
-                    inbox: true,
-                    ..Default::default()
-                },
-                1_000_000,
-                0,
-            )?,
-            root: s.root(),
-            docs: s.list(f, 1_000_000, 0)?,
-            entities,
-            counts: s.counts()?,
-            uploads: s.uploads()?,
-            server: s.get("server"),
-            door: s.get("door"),
-            door_key: s.get("door_key"),
-            door_note: s.get("door_note"),
-            user: s.get("user"),
-            synced: s.get("synced"),
-            sync_error: s.get("sync_error"),
-            signed_out: s.flag("signed_out", false),
-            pairing: s.get("door_code").is_some(),
-            held: Engine::held(s),
-            notices: s.notices()?,
-            storage_full: s.flag("storage_full", false),
-            backup_ok,
-            backup_error: s.get("backup_error"),
-            // those just missed are the most urgent
-            deadlines: {
-                let n = |k: &str, d: i32| s.get(k).and_then(|v| v.parse().ok()).unwrap_or(d);
-                let mut l =
-                    s.deadlines(&util::add_days(&util::today(), -n("deadline-missed", 14)))?;
-                l.truncate(n("home-length", 5) as usize);
-                l
-            },
-            recent: s.recent(
-                s.get("home-length")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(5),
-            )?,
-        })
     }
 }
 

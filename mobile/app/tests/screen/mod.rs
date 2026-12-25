@@ -10,7 +10,7 @@ use slint::{
     },
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -236,6 +236,9 @@ pub struct Screen {
     pub engine: Arc<Engine>,
     queue: Queue,
     window: Rc<MinimalSoftwareWindow>,
+    /// How long the screen's thread was busy with one thing at most, and with all of them, without drawing.
+    pub longest: Cell<Duration>,
+    pub busy: Cell<Duration>,
 }
 
 pub const SCALE: f32 = 2.0;
@@ -279,6 +282,8 @@ impl Screen {
             engine,
             queue: queue.clone(),
             window,
+            longest: Default::default(),
+            busy: Default::default(),
         };
         // its camera hole and gesture bar
         i_slint_core::window::WindowInner::from_pub(s.ctl.app.window()).set_window_item_safe_area(
@@ -291,9 +296,24 @@ impl Screen {
     fn turn(&self) {
         let q: Vec<_> = std::mem::take(&mut *self.queue.lock().unwrap());
         for f in q {
-            f();
+            self.timed(f);
         }
-        slint::platform::update_timers_and_animations();
+        self.timed(slint::platform::update_timers_and_animations);
+    }
+    fn timed(&self, f: impl FnOnce()) {
+        let t = Instant::now();
+        f();
+        let d = t.elapsed();
+        self.longest.set(self.longest.get().max(d));
+        self.busy.set(self.busy.get() + d);
+    }
+    /// Like `pump`, but draws nothing: the build machine draws without a graphics chip.
+    pub fn pump_quietly(&self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            self.turn();
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     pub fn pump(&self, ms: u64) {
         let end = Instant::now() + Duration::from_millis(ms);
