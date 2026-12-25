@@ -635,7 +635,7 @@ impl Ctl {
         on!(on_open_filter_field, |c| c.open_filter_field());
         on!(on_save_view, |c| c.save_view());
         on!(on_remove_note, |c, id| c.remove_note(id as i64));
-        on!(on_doc_more, |c| c.open_doc_more());
+        on!(on_doc_more, |c| c.with_shown(|c, d| c.open_doc_more(d)));
         on!(on_doc_step, |c, by| c.step_doc(by));
         on!(on_doc_suggestion, |c, i| c.take_suggestion(i as usize));
         on!(on_open_proposal, |c| c.open_proposal());
@@ -770,7 +770,7 @@ impl Ctl {
         on!(on_toggle_keep, |c| c.toggle_keep());
         on!(on_share_doc, |c| c.hand_over(true));
         on!(on_open_elsewhere, |c| c.hand_over(false));
-        on!(on_edit_doc, |c| c.start_edit());
+        on!(on_edit_doc, |c| c.with_shown(|c, d| c.start_edit(d)));
         on!(on_delete_doc, |c| c.delete_doc());
         on!(on_add_note, |c, t| c.add_note(t.to_string()));
         on!(on_save_edit, |c| c.save_edit(false));
@@ -1981,12 +1981,8 @@ impl Ctl {
         }
     }
 
-    fn start_edit(self: &Rc<Self>) {
-        let Some((d, raw)) =
-            (self.detail.borrow().as_ref()).map(|d| (d.doc.clone(), d.raw.clone()))
-        else {
-            return;
-        };
+    fn start_edit(self: &Rc<Self>, d: DocDetail) {
+        let (d, raw) = (d.doc, d.raw);
         let e = Edit {
             storage_path: raw["storage_path"].as_i64(),
             asn: d.asn.map(|n| n.to_string()).unwrap_or_default(),

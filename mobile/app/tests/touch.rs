@@ -173,6 +173,16 @@ fn fingers() {
     });
     s.ctl.back();
     assert_eq!(ui().get_page(), Page::Inbox);
+    // whoever is quicker than the library changes the one that is open, not the one before
+    let quick = ui().get_inbox_docs().row_data(0).unwrap();
+    assert_eq!(quick.title, docs[0]);
+    ui().invoke_open_doc(quick.id);
+    ui().invoke_edit_doc();
+    s.until("to be changed", |_| ui().get_page() == Page::Edit);
+    assert_eq!(ui().get_edit_title(), docs[0]);
+    s.ctl.back();
+    s.ctl.back();
+    assert_eq!(ui().get_page(), Page::Inbox);
 
     // ---- all documents: even the quickest thumb moves the list, and opens nothing ----
     s.tap("Documents");

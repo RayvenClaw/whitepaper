@@ -109,11 +109,29 @@ impl Ctl {
         };
         self.detail.borrow().clone().filter(|d| d.doc.id == id)
     }
+    /// Do something with the document that is open. If it was opened just now, as soon as it was read: what is known until
+    /// then is the one before it.
+    pub(super) fn with_shown(self: &Rc<Self>, f: impl FnOnce(&Rc<Ctl>, DocDetail) + 'static) {
+        if let Some(d) = self.shown_doc() {
+            return f(self, d);
+        }
+        let Shown::Doc(id) = self.shown.get() else {
+            return;
+        };
+        self.ask_store(
+            move |s| s.detail(id),
+            move |c, r| {
+                let open = c.ui().get_page() == Page::Document && c.shown.get() == Shown::Doc(id);
+                if let (Ok(Some(d)), true) = (r, open) {
+                    f(c, d);
+                }
+            },
+        );
+    }
 
     // ---- everything else about one document ----
 
-    pub(super) fn open_doc_more(self: &Rc<Self>) {
-        let Some(d) = self.shown_doc() else { return };
+    pub(super) fn open_doc_more(self: &Rc<Self>, d: DocDetail) {
         let (id, n) = (d.doc.id, d.pages.unwrap_or(1));
         let change = d.can_change && self.can("change_document");
         let pdf = d.mime == "application/pdf";
@@ -1158,9 +1176,11 @@ impl Ctl {
     }
 
     fn done_with_ticked(self: &Rc<Self>, what: &str) {
-        self.close_boards();
-        self.stop_ticking();
-        self.go(Page::Documents);
+        if !self.boards.late.get() {
+            self.close_boards();
+            self.stop_ticking();
+            self.go(Page::Documents);
+        }
         self.toast(what);
         self.sync_often();
     }

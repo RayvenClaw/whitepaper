@@ -56,3 +56,18 @@ When something begun on one page is finished, the app SHALL NOT leave the page t
 #### Scenario: Files filed late
 - **WHEN** files are being put into the queue and the user opens a memo
 - **THEN** the memo stays open
+
+#### Scenario: Saved late
+- **WHEN** the user saves something in the administration, does not wait for a slow server, and goes elsewhere
+- **THEN** a message says that it was saved, and the user stays where they are
+
+### Requirement: Taps count
+A tap SHALL count also while a page is read again. What the user does with a document SHALL concern the one that is open, however quickly it follows on opening it.
+
+#### Scenario: Slow server
+- **WHEN** the user goes back to a page of the administration that is being read again, and taps an entry of it
+- **THEN** that entry opens at once
+
+#### Scenario: Edited right after opening
+- **WHEN** the user opens a document after another one and taps "Edit" before its details were read
+- **THEN** its own details are offered for editing, not those of the other one

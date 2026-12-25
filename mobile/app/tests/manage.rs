@@ -680,7 +680,37 @@ fn everything_the_web_page_manages() {
         json!({"name": "Household", "permissions": ["view_document"]})
     );
     s.until("back at the users", users);
+    // whoever does not wait for a slow server is not taken anywhere by its answer
+    for way in ["about to leave", "left", "elsewhere"] {
+        s.scroll_tap("Family");
+        s.write("Name", "Relatives");
+        let slow = srv.state();
+        s.tap("Save");
+        s.ctl.back();
+        s.wait("Discard your changes?");
+        if way != "about to leave" {
+            s.tap("Discard");
+        }
+        if way == "elsewhere" {
+            for _ in 0..3 {
+                s.ctl.back();
+            }
+            assert_eq!(ui().get_page(), Page::Home);
+            s.tap("Add");
+            s.tap("Write a memo");
+        }
+        drop(slow);
+        s.until("saved all the same", |_| ui().get_toast() == "Saved.");
+        s.until("answered", |s| s.quiet());
+        assert!(!ui().get_dialog_open(), "{way}: nothing to decide any more");
+        if way != "elsewhere" {
+            s.until("at the users", users);
+        }
+    }
+    assert_eq!(ui().get_page(), Page::Memo);
     s.ctl.back();
+    s.tap("Settings");
+    s.tap("Administration");
     // the server's backup
     s.tap("Server backup");
     s.wait("Back up now");
@@ -803,9 +833,13 @@ fn everything_the_web_page_manages() {
     page(&s, "m40-browsers");
     s.tap("Sign out");
     asked(&s, &srv, "DELETE /api/profile/sessions/s1/");
-    s.ctl.back();
+    // a page that is read again leads on meanwhile
     s.until("ready", |_| !panel().get_loading());
+    let slow = srv.state();
+    s.ctl.back();
     s.tap("Phones");
+    assert_eq!(panel().get_title(), "Phones");
+    drop(slow);
     s.wait("Pixel");
     page(&s, "m41-phones");
     s.ctl.back();

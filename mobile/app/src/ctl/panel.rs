@@ -92,7 +92,11 @@ pub(super) struct Open {
     pub form: RefCell<Value>,
     first: RefCell<Value>,
     loaded: std::cell::Cell<bool>,
+    /// Answers on their way, and how many of them belong to something the server was told to do.
     waiting: std::cell::Cell<usize>,
+    doing: std::cell::Cell<usize>,
+    /// Counts how often it was read; only the last answer is shown.
+    read: std::cell::Cell<u64>,
     problem: RefCell<String>,
     /// Something was typed since the page was drawn, so its fields show more than the cells say.
     typed: std::cell::Cell<bool>,
@@ -136,6 +140,9 @@ impl Open {
     }
 }
 
+/// Asked before a page with changes is left.
+const DISCARD: &str = "Discard your changes?";
+
 #[derive(Default)]
 pub(super) struct Boards {
     stack: RefCell<Vec<Rc<Open>>>,
@@ -143,6 +150,8 @@ pub(super) struct Boards {
     from: std::cell::Cell<Option<Page>>,
     /// What to do with what is chosen from a list.
     pub chosen: RefCell<Option<Chosen>>,
+    /// The answer that is dealt with now came after its page was left: it leads nowhere any more.
+    pub late: std::cell::Cell<bool>,
 }
 
 // ---- what stands on a page ----
@@ -386,7 +395,7 @@ impl Ctl {
             }
             let Some(o) = c.board() else { return };
             // one thing at a time: a second tap would do it twice
-            if o.waiting.get() > 0 {
+            if o.doing.get() > 0 {
                 return;
             }
             match k.as_str() {
@@ -442,6 +451,8 @@ impl Ctl {
             board,
             data: Default::default(),
             waiting: Default::default(),
+            doing: Default::default(),
+            read: Default::default(),
             problem: Default::default(),
             typed: Default::default(),
             query: Default::default(),
@@ -485,9 +496,14 @@ impl Ctl {
         let Some(load) = o.board.load.clone() else {
             return self.draw_board();
         };
-        self.work(&o, move |c| load(c), {
+        let n = o.read.get() + 1;
+        o.read.set(n);
+        self.ask_for(&o, false, move |c| load(c), {
             let o = o.clone();
             move |c, v| {
+                if o.read.get() != n {
+                    return;
+                }
                 // what was typed meanwhile stays
                 if !o.changed() {
                     *o.form.borrow_mut() = (o.board.form)(&v);
@@ -524,25 +540,37 @@ impl Ctl {
         f: impl FnOnce(&Client) -> Net<T> + Send + 'static,
         done: impl FnOnce(&Rc<Ctl>, T) + 'static,
     ) {
+        self.ask_for(o, true, f, done);
+    }
+
+    /// `order`: it changes something, and until the answer is there the page takes no other one.
+    fn ask_for<T: Send + 'static>(
+        self: &Rc<Self>,
+        o: &Rc<Open>,
+        order: bool,
+        f: impl FnOnce(&Client) -> Net<T> + Send + 'static,
+        done: impl FnOnce(&Rc<Ctl>, T) + 'static,
+    ) {
         o.waiting.set(o.waiting.get() + 1);
+        o.doing.set(o.doing.get() + usize::from(order));
         o.problem.borrow_mut().clear();
         self.draw_board();
         let (e, o) = (self.engine.clone(), o.clone());
         std::thread::spawn(wrap(
             move || e.ask_home(f),
             move |c, r| {
-                o.waiting.set(o.waiting.get().saturating_sub(1));
+                o.waiting.set(o.waiting.get() - 1);
+                o.doing.set(o.doing.get() - usize::from(order));
+                let here = c.ui().get_page() == Page::Panel
+                    && c.board().is_some_and(|t| Rc::ptr_eq(&t, &o));
                 match r {
-                    Ok(v) => done(c, v),
-                    Err(e) => {
-                        let here = c.ui().get_page() == Page::Panel
-                            && c.board().is_some_and(|t| Rc::ptr_eq(&t, &o));
-                        if here {
-                            *o.problem.borrow_mut() = e.to_string();
-                        } else {
-                            c.toast(&e.to_string());
-                        }
+                    Ok(v) => {
+                        c.boards.late.set(!here);
+                        done(c, v);
+                        c.boards.late.set(false);
                     }
+                    Err(e) if here => *o.problem.borrow_mut() = e.to_string(),
+                    Err(e) => c.toast(&e.to_string()),
                 }
                 c.draw_board();
             },
@@ -599,6 +627,18 @@ impl Ctl {
 
     /// Leave the page on top without asking, e.g. after it was saved.
     pub(super) fn close_board(self: &Rc<Self>) {
+        if self.boards.late.get() {
+            // the user has left it already; the page they are on may show what was saved
+            if self.ui().get_page() == Page::Panel {
+                self.reload_board();
+            }
+            return;
+        }
+        // it was saved while the app asked whether to leave it
+        let ui = self.ui();
+        if ui.get_dialog_open() && ui.get_dialog_title() == DISCARD {
+            self.answer(false);
+        }
         self.boards.stack.borrow_mut().pop();
         if self.board().is_some() {
             self.new_board();
@@ -624,9 +664,7 @@ impl Ctl {
 
     pub(super) fn leave_board(self: &Rc<Self>) {
         match self.board() {
-            Some(o) if o.changed() => self.ask("Discard your changes?", "", "Discard", true, |c| {
-                c.close_board()
-            }),
+            Some(o) if o.changed() => self.ask(DISCARD, "", "Discard", true, |c| c.close_board()),
             _ => self.close_board(),
         }
     }

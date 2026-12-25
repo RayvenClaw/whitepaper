@@ -58,6 +58,10 @@ phone can still go lower to save power.
 
 The tests drive the real screens with touch events. `tests/touch.rs` has every gesture and what it must not be taken for, `tests/smooth.rs` a sync that writes while things are tapped; both fail
 with the old code. Time in the tests can be moved on, so waiting for what moves takes no time, and pictures of any moment of a movement can be taken (`film` in `tests/smooth.rs`).
+While a finger moves, time passes only as the test says, so a flick is as quick on a busy machine as on an idle one.
+
+Everything beside the screen answers when it likes. With `LATE=300` each answer takes 300 ms longer: whatever does not wait for it, in the tests or in the app, shows. That is how
+two old faults were found: "Edit" right after opening a document offered the one opened before it, and a page that was saved slowly closed the one the user had gone to.
 
 ## Measured
 
