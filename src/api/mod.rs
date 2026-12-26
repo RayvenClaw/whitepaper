@@ -6,6 +6,7 @@ pub mod compose;
 pub mod docs_query;
 pub mod documents;
 pub mod entities;
+pub mod extract;
 pub mod import;
 pub mod misc;
 pub mod util;
@@ -16,13 +17,14 @@ use crate::{
     state::AppState,
 };
 use axum::{
-    Json, Router,
-    extract::{DefaultBodyLimit, Multipart, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    Router,
+    extract::{DefaultBodyLimit, Multipart, Request, State, multipart::MultipartRejection},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::Response,
     routing::{any, delete, get, post, put},
 };
+use extract::{Json, Path};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +64,10 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    // answers are about somebody's documents and change at any time: neither the browser nor anything in between keeps them.
+    // Files say themselves for how long they are good.
+    h.entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-store"));
     if let Ok(v) = HeaderValue::from_str(&st.cfg.compat_version) {
         h.insert("x-version", v);
     }
@@ -84,9 +90,10 @@ impl Drop for Upload {
 async fn post_document(
     State(st): State<AppState>,
     u: AuthUser,
-    mut mp: Multipart,
+    mp: Result<Multipart, MultipartRejection>,
 ) -> ApiResult<Json<Value>> {
     u.require("add_document")?;
+    let mut mp = mp.map_err(|e| ApiError::Detail(e.status(), e.body_text()))?;
     let dir = st.cfg.data_dir.join("tmp");
     tokio::fs::create_dir_all(&dir).await?;
     let mut file: Option<(std::path::PathBuf, String, Upload)> = None;
@@ -217,7 +224,7 @@ async fn api_root(_u: AuthUser) -> Json<Value> {
 async fn doc_root(
     u: AuthUser,
     State(st): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<i64>,
+    Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     documents::load_row(&st, &u, id, false).await?;
     Ok(Json(json!({"root_id": id})))
@@ -534,8 +541,14 @@ pub fn router(st: AppState) -> Router {
     stub!(r, "ocr_templates", ocr_templates);
     stub!(r, "workflow_triggers", workflow_triggers);
     stub!(r, "workflow_actions", workflow_actions);
-    r.layer(middleware::from_fn_with_state(st.clone(), version_layer))
-        .with_state(st)
+    r.method_not_allowed_fallback(async |m: Method| {
+        ApiError::Detail(
+            StatusCode::METHOD_NOT_ALLOWED,
+            format!("Method \"{m}\" not allowed."),
+        )
+    })
+    .layer(middleware::from_fn_with_state(st.clone(), version_layer))
+    .with_state(st)
 }
 
 #[cfg(test)]
@@ -1725,6 +1738,167 @@ mod tests {
         let (s, _, j) = call(app, "GET", &u, Some(t), None, None).await;
         assert_eq!(s, StatusCode::OK, "{j}");
         j["count"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_error_is_json_and_a_form_signs_in() {
+        let (app, _st, _d) = app().await;
+        let t = login(&app).await;
+        let send = async |method: &str, uri: &str, kind: &str, body: &str| {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("authorization", format!("Token {t}"))
+                .header("content-type", kind)
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let r = app.clone().oneshot(req).await.unwrap();
+            let (s, h) = (r.status(), r.headers().clone());
+            let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            let j: Value = serde_json::from_slice(&b)
+                .unwrap_or_else(|_| panic!("{method} {uri}: {}", String::from_utf8_lossy(&b)));
+            (s, h, j)
+        };
+        // as `curl -d` and `curl -F` send it, see the documentation of paperless-ngx
+        let form = "application/x-www-form-urlencoded";
+        let (s, h, j) = send("POST", "/api/token/", form, "username=admin&password=p%77").await;
+        assert_eq!((s, j["token"].is_string()), (StatusCode::OK, true));
+        assert_eq!(h["cache-control"], "no-store");
+        let parts = "--x\r\nContent-Disposition: form-data; name=\"username\"\r\n\r\nadmin\r\n--x\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\npw\r\n--x--\r\n";
+        let (s, _, j) = send(
+            "POST",
+            "/api/token/",
+            "multipart/form-data; boundary=x",
+            parts,
+        )
+        .await;
+        assert_eq!((s, j["token"].is_string()), (StatusCode::OK, true));
+        let (s, _, j) = send("POST", "/api/token/", form, "username=admin").await;
+        assert_eq!(
+            (s, j["password"].is_array()),
+            (StatusCode::BAD_REQUEST, true)
+        );
+        // a browser's form on another page must not be able to sign in here
+        let (s, _, _) = send(
+            "POST",
+            "/api/auth/login/",
+            form,
+            "username=admin&password=pw",
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let json = "application/json";
+        for (method, uri, kind, body, status) in [
+            (
+                "POST",
+                "/api/tags/",
+                json,
+                "{broken",
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "POST",
+                "/api/tags/",
+                "text/plain",
+                "x",
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            ),
+            (
+                "DELETE",
+                "/api/tags/",
+                json,
+                "",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            ("GET", "/api/tags/abc/", json, "", StatusCode::NOT_FOUND),
+            (
+                "POST",
+                "/api/documents/post_document/",
+                json,
+                "{}",
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let (s, _, j) = send(method, uri, kind, body).await;
+            assert_eq!(
+                (s, j["detail"].is_string()),
+                (status, true),
+                "{method} {uri}: {j}"
+            );
+        }
+        // these answered strangers
+        for uri in ["/api/processed_mail/", "/api/mail_accounts/test/"] {
+            let method = if uri.ends_with("test/") {
+                "POST"
+            } else {
+                "GET"
+            };
+            let (s, _, _) = call(&app, method, uri, None, None, None).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn files_are_kept_by_version_and_download_together() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        for (id, name, text) in [
+            (1, "Bill.txt", "one"),
+            (2, "bill.txt", "two"),
+            (3, "gone.txt", "three"),
+        ] {
+            document(&st, id, None, "text/plain", text).await;
+            std::fs::write(st.cfg.originals_dir().join(format!("{id}.txt")), text).unwrap();
+            crate::sql::query(
+                "UPDATE documents SET filename = ?, original_filename = ? WHERE id = ?",
+            )
+            .bind(format!("{id}.txt"))
+            .bind(name)
+            .bind(id)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        }
+        let file = async |uri: &str| {
+            call(&app, "GET", uri, Some(&t), None, None).await.1["cache-control"].clone()
+        };
+        assert_eq!(
+            file("/api/documents/1/preview/").await,
+            "private, max-age=0, must-revalidate"
+        );
+        assert_eq!(
+            file("/api/documents/1/preview/?v=2026").await,
+            "private, max-age=31536000, immutable"
+        );
+
+        let zip = async |b: Value| {
+            let req = Request::post("/api/documents/bulk_download/")
+                .header("authorization", format!("Token {t}"))
+                .header("content-type", "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap();
+            let r = app.clone().oneshot(req).await.unwrap();
+            (
+                r.status(),
+                axum::body::to_bytes(r.into_body(), 1 << 20).await,
+            )
+        };
+        let (s, b) = zip(json!({"documents": [1, 2], "compression": "deflated"})).await;
+        assert_eq!(s, StatusCode::OK);
+        let (f, out) = (st.cfg.data_dir.join("a.zip"), st.cfg.data_dir.join("out"));
+        std::fs::write(&f, b.unwrap()).unwrap();
+        crate::unzip::extract(&f, &out, &|_, _| {}).unwrap();
+        let read = |n: &str| std::fs::read_to_string(out.join(n)).unwrap();
+        // names that differ in upper and lower case only would be one file on Windows
+        assert_eq!(
+            (read("Bill.txt"), read("2_bill.txt")),
+            ("one".into(), "two".into())
+        );
+        std::fs::remove_file(st.cfg.originals_dir().join("3.txt")).unwrap();
+        let (s, b) = zip(json!({"documents": [1, 3]})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&b.unwrap()).contains("gone.txt"));
     }
 
     #[tokio::test]

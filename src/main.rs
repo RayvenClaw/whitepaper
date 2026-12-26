@@ -47,11 +47,16 @@ mod version;
 mod zipw;
 
 use anyhow::Result;
-use axum::{Router, extract::Request};
+use axum::{
+    Router,
+    extract::Request,
+    http::{Extensions, HeaderMap, HeaderValue, StatusCode, Version, header},
+};
 use clap::{Parser, Subcommand};
 use state::AppState;
 use std::sync::Arc;
 use tower::Layer;
+use tower_http::compression::CompressionLayer;
 
 #[derive(Parser)]
 #[command(
@@ -217,6 +222,20 @@ async fn state_from_env() -> Result<AppState> {
     Ok(st)
 }
 
+/// What gets smaller by compressing it: text. Documents, pictures and archives are compressed already, and without it the
+/// browser knows how much of a download is still to come.
+fn shrinks(_: StatusCode, _: Version, h: &HeaderMap, _: &Extensions) -> bool {
+    let header = |n| h.get(n).and_then(|v: &HeaderValue| v.to_str().ok());
+    let kind = header(header::CONTENT_TYPE).unwrap_or("");
+    let small = header(header::CONTENT_LENGTH)
+        .and_then(|n| n.parse::<u64>().ok())
+        .is_some_and(|n| n < 512);
+    !small
+        && (kind.starts_with("text/")
+            || kind.starts_with("application/json")
+            || kind.starts_with("image/svg"))
+}
+
 fn rewrite_slash(mut req: Request) -> Request {
     let path = req.uri().path();
     if path.starts_with("/api/") && !path.ends_with('/') {
@@ -252,7 +271,7 @@ async fn main() -> Result<()> {
             backup::spawn_scheduler(st.clone());
             phone::ensure_key(&st.pool, &st.cfg).await?;
             let layers = |app: Router| {
-                app.layer(tower_http::compression::CompressionLayer::new())
+                app.layer(CompressionLayer::new().compress_when(shrinks))
                     .layer(tower_http::trace::TraceLayer::new_for_http())
             };
             let to_phones = |app: Router| {

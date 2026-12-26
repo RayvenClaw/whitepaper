@@ -1,5 +1,6 @@
 //! Cleaning up scanned pages on request (`clean`): which page is to look how, and the API to choose, compare
 //! and undo it. As with cuts (`crops`), only the archive version changes.
+use crate::api::extract::{Json, Path};
 use crate::{
     api::documents,
     auth::AuthUser,
@@ -11,10 +12,7 @@ use crate::{
     state::AppState,
 };
 use anyhow::Result;
-use axum::{
-    Json,
-    extract::{Path, State},
-};
+use axum::extract::State;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 

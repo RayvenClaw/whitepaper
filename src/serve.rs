@@ -68,7 +68,8 @@ fn secs(t: SystemTime) -> u64 {
 }
 
 /// Serve `path`. `etag` (without quotes) enables `If-None-Match`/`If-Range` by entity tag; the file's
-/// modification time always enables `If-Modified-Since`/`If-Range` by date.
+/// modification time always enables `If-Modified-Since`/`If-Range` by date. `keep`: the address has the file's version in
+/// it, so a browser need not ask again.
 pub async fn file(
     method: &Method,
     req_headers: &HeaderMap,
@@ -76,6 +77,7 @@ pub async fn file(
     content_type: &str,
     disposition: &str,
     etag: Option<&str>,
+    keep: bool,
 ) -> std::io::Result<Response> {
     let mut f = tokio::fs::File::open(path).await?;
     let meta = f.metadata().await?;
@@ -90,7 +92,13 @@ pub async fn file(
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::LAST_MODIFIED, http_date(modified))
-        .header(header::CACHE_CONTROL, "private, max-age=0, must-revalidate");
+        .header(
+            header::CACHE_CONTROL,
+            match keep {
+                true => "private, max-age=31536000, immutable",
+                false => "private, max-age=0, must-revalidate",
+            },
+        );
     if let Ok(v) = HeaderValue::from_str(disposition) {
         base.headers_mut()
             .unwrap()
@@ -218,6 +226,7 @@ mod tests {
             "application/octet-stream",
             "inline",
             Some("abc"),
+            false,
         )
         .await
         .unwrap();
@@ -232,7 +241,7 @@ mod tests {
         assert_eq!(body(r).await.len(), 256);
 
         hm.insert(header::RANGE, "bytes=10-19".parse().unwrap());
-        let r = file(&Method::GET, &hm, &p, "x/y", "inline", Some("abc"))
+        let r = file(&Method::GET, &hm, &p, "x/y", "inline", Some("abc"), false)
             .await
             .unwrap();
         assert_eq!(
@@ -250,7 +259,7 @@ mod tests {
         // a stale If-Range validator means: send the whole file
         hm.insert(header::IF_RANGE, "\"other\"".parse().unwrap());
         assert_eq!(
-            file(&Method::GET, &hm, &p, "x/y", "inline", Some("abc"))
+            file(&Method::GET, &hm, &p, "x/y", "inline", Some("abc"), false)
                 .await
                 .unwrap()
                 .status(),
@@ -259,7 +268,7 @@ mod tests {
         hm.remove(header::IF_RANGE);
 
         hm.insert(header::RANGE, "bytes=999-".parse().unwrap());
-        let r = file(&Method::GET, &hm, &p, "x/y", "inline", None)
+        let r = file(&Method::GET, &hm, &p, "x/y", "inline", None, false)
             .await
             .unwrap();
         assert_eq!(
@@ -273,7 +282,7 @@ mod tests {
 
         hm.insert(header::IF_NONE_MATCH, "\"abc\"".parse().unwrap());
         assert_eq!(
-            file(&Method::GET, &hm, &p, "x/y", "inline", Some("abc"))
+            file(&Method::GET, &hm, &p, "x/y", "inline", Some("abc"), false)
                 .await
                 .unwrap()
                 .status(),
@@ -281,7 +290,7 @@ mod tests {
         );
         hm.remove(header::IF_NONE_MATCH);
 
-        let r = file(&Method::HEAD, &hm, &p, "x/y", "inline", None)
+        let r = file(&Method::HEAD, &hm, &p, "x/y", "inline", None, false)
             .await
             .unwrap();
         assert_eq!(
@@ -296,7 +305,7 @@ mod tests {
         let last = http_date(SystemTime::now() + std::time::Duration::from_secs(3600));
         hm.insert(header::IF_MODIFIED_SINCE, last.parse().unwrap());
         assert_eq!(
-            file(&Method::GET, &hm, &p, "x/y", "inline", None)
+            file(&Method::GET, &hm, &p, "x/y", "inline", None, false)
                 .await
                 .unwrap()
                 .status(),
@@ -310,7 +319,8 @@ mod tests {
                 &dir.join("missing"),
                 "x/y",
                 "inline",
-                None
+                None,
+                false
             )
             .await
             .unwrap_err()

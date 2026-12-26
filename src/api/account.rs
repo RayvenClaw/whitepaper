@@ -1,4 +1,5 @@
 //! Browser sessions, two-factor authentication (TOTP), password rules.
+use crate::api::extract::{Json, Path};
 use crate::{
     auth::{self, AuthUser},
     error::{ApiError, ApiResult},
@@ -6,8 +7,7 @@ use crate::{
     state::AppState,
 };
 use axum::{
-    Json,
-    extract::{Path, State},
+    extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };

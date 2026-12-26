@@ -1,4 +1,5 @@
 use super::{ApiVersion, docs_query, util::*};
+use crate::api::extract::{Json, Path};
 use crate::sql::Row;
 use crate::{
     auth::AuthUser,
@@ -6,8 +7,8 @@ use crate::{
     state::AppState,
 };
 use axum::{
-    Extension, Json,
-    extract::{Path, Query, Request, State},
+    Extension,
+    extract::{Query, Request, State},
     http::{HeaderMap, StatusCode, Uri},
     response::Response,
 };
@@ -269,7 +270,15 @@ pub async fn list(
     }
     // sorting only the ids and then reading the documents of this page is many times faster than sorting whole
     // documents with their text
-    let rows = rows_in_order(&st, &ids).await?;
+    let fields: Option<Vec<&str>> = p
+        .get1("fields")
+        .map(|f| f.split(',').map(str::trim).collect());
+    let text = match &fields {
+        Some(f) if !f.contains(&"content") => Text::None,
+        _ if p.flag("truncate_content") => Text::Start,
+        _ => Text::All,
+    };
+    let rows = rows_in_order(&st, &ids, text).await?;
     let mut hits = HashMap::new();
     if let (Some(q), false) = (&dq.fts, rows.is_empty()) {
         let sql = format!(
@@ -295,18 +304,7 @@ pub async fn list(
     }
     let mut results =
         docs_to_json(&st, &u, &rows, ver.0, p.flag("full_perms"), &hits, false).await?;
-    let truncate = p
-        .get1("truncate_content")
-        .is_some_and(|v| matches!(v, "true" | "1" | "True"));
-    if truncate {
-        for r in &mut results {
-            if let Some(c) = r["content"].as_str() {
-                r["content"] = Value::String(c.chars().take(100).collect());
-            }
-        }
-    }
-    if let Some(f) = p.get1("fields") {
-        let keep: Vec<&str> = f.split(',').map(str::trim).collect();
+    if let Some(keep) = fields {
         for r in &mut results {
             if let Some(o) = r.as_object_mut() {
                 o.retain(|k, _| keep.contains(&k.as_str()) || k == "__search_hit__");
@@ -327,9 +325,21 @@ pub async fn list(
     Ok(Json(env))
 }
 
+/// How much of the text of documents is wanted: it is far larger than all the rest.
+pub enum Text {
+    All,
+    Start,
+    None,
+}
+
 /// The documents with these ids, in the order of the ids.
-pub async fn rows_in_order(st: &AppState, ids: &[i64]) -> ApiResult<Vec<Row>> {
-    let rows = crate::sql::query(format!("SELECT * FROM documents WHERE id {IN_IDS}"))
+pub async fn rows_in_order(st: &AppState, ids: &[i64], text: Text) -> ApiResult<Vec<Row>> {
+    let content = match text {
+        Text::All => "content",
+        Text::Start => "substr(content, 1, 100) AS content",
+        Text::None => "'' AS content",
+    };
+    let rows = crate::sql::query(format!("SELECT id, title, {content}, mime_type, checksum, created, modified, added, archive_filename, original_filename, archive_serial_number, correspondent_id, document_type_id, storage_path_id, owner_id, page_count, deleted_at FROM documents WHERE id {IN_IDS}"))
         .bind(id_list(ids))
         .fetch_all(&st.pool)
         .await?;
@@ -707,6 +717,11 @@ async fn serve_file(
     disposition: String,
     etag: Option<String>,
 ) -> ApiResult<Response> {
+    // our web page puts the time of the document's last change there, which comes with its new files
+    let keep = req
+        .uri()
+        .query()
+        .is_some_and(|q| url_pairs(q).iter().any(|(k, v)| k == "v" && !v.is_empty()));
     let r = crate::serve::file(
         req.method(),
         req.headers(),
@@ -714,6 +729,7 @@ async fn serve_file(
         content_type.unwrap_or("application/octet-stream"),
         &disposition,
         etag.as_deref(),
+        keep,
     )
     .await;
     match r {
@@ -722,7 +738,7 @@ async fn serve_file(
     }
 }
 
-fn disposition(kind: &str, name: &str) -> String {
+pub fn disposition(kind: &str, name: &str) -> String {
     let ascii: String = name
         .chars()
         .map(|c| {

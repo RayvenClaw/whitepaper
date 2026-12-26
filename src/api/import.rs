@@ -1,5 +1,6 @@
 //! Administrator API that imports a paperless-ngx export: upload the ZIP file in parts, look at what it contains,
 //! import it. One import at a time; a restart of the server discards an unfinished one.
+use crate::api::extract::Json;
 use crate::{
     auth::AuthUser,
     config::Config,
@@ -10,7 +11,6 @@ use crate::{
 };
 use anyhow::Context;
 use axum::{
-    Json,
     body::{Body, HttpBody},
     extract::{Query, State},
     http::StatusCode,
@@ -249,7 +249,7 @@ pub async fn run(
     body: Option<Json<Options>>,
 ) -> ApiResult<StatusCode> {
     admin(&u)?;
-    let force = body.is_some_and(|b| b.force);
+    let force = body.is_some_and(|b| b.0.force);
     let checked = st.import.with(|j| {
         let Some(c) = j.checked.clone().filter(|_| j.state == Phase::Ready) else {
             return Err(conflict("There is nothing to import."));

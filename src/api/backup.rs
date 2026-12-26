@@ -1,4 +1,5 @@
 //! Administrator API for backups (superuser only).
+use crate::api::extract::{Json, Path};
 use crate::{
     auth::AuthUser,
     backup,
@@ -6,9 +7,8 @@ use crate::{
     state::AppState,
 };
 use axum::{
-    Json,
     body::Body,
-    extract::{Path, State},
+    extract::State,
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -84,7 +84,7 @@ pub async fn run(
         )
             .into_response());
     }
-    let target = body.and_then(|b| b["target"].as_str().map(str::to_string));
+    let target = body.and_then(|b| b.0["target"].as_str().map(str::to_string));
     if let Some(t) = &target
         && t != "local"
         && t != "pbs"

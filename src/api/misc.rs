@@ -1,14 +1,15 @@
 //! Auth, status, statistics, ui settings, profile, users/groups, custom fields, saved views, share links, tasks, trash, stubs.
 use super::{ApiVersion, documents, util::*};
+use crate::api::extract::{Fields, Json, Path};
 use crate::{
     auth::{self, AuthUser},
     error::{ApiError, ApiResult},
     state::AppState,
 };
 use axum::{
-    Extension, Json,
-    extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode, Uri},
+    Extension,
+    extract::{Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -18,9 +19,8 @@ pub async fn token(
     State(st): State<AppState>,
     inside: Option<Extension<crate::phone::PhoneKey>>,
     headers: HeaderMap,
-    body: Option<Json<Value>>,
+    Fields(b): Fields,
 ) -> ApiResult<Json<Value>> {
-    let b = body.map(|j| j.0).unwrap_or(Value::Null);
     // The app signs in over mutual TLS where it can (src/phone.rs), and its token is then good for its key alone.
     // Otherwise it sends its public key along, which is of use if there is a phone port. Everyone else, and
     // apps that know nothing of this, get an ordinary token.
@@ -68,7 +68,7 @@ pub async fn phones_list(State(st): State<AppState>, u: AuthUser) -> ApiResult<J
 pub async fn phone_remove(
     State(st): State<AppState>,
     u: AuthUser,
-    axum::extract::Path(id): axum::extract::Path<String>,
+    Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
     match crate::phone::remove(&st.pool, Some(u.id), Some(&id)).await? {
         0 => Err(ApiError::not_found()),
@@ -1277,7 +1277,7 @@ pub async fn share_public(
         false,
     )
     .await?;
-    let disposition = format!("attachment; filename=\"{}\"", f.name.replace('"', ""));
+    let disposition = documents::disposition("attachment", &f.name);
     let r = crate::serve::file(
         req.method(),
         req.headers(),
@@ -1285,12 +1285,24 @@ pub async fn share_public(
         &f.mime,
         &disposition,
         Some(&f.etag),
+        false,
     )
     .await;
-    match r {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(ApiError::not_found()),
-        other => Ok(other?),
-    }
+    let mut r = match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ApiError::not_found()),
+        other => other?,
+    };
+    // meant for whoever has the link: a search engine that comes across it must not keep it
+    let h = r.headers_mut();
+    h.insert(
+        "x-robots-tag",
+        HeaderValue::from_static("noindex, nofollow"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    Ok(r)
 }
 
 // ---- tasks (API v10 shape; v9 keeps the legacy field names and an unpaginated list) ----------------
@@ -1742,7 +1754,11 @@ pub async fn trash_list(
     let all: Vec<i64> = crate::sql::scalar(format!("SELECT d.id FROM documents d WHERE d.deleted_at IS NOT NULL AND {vis} ORDER BY d.deleted_at DESC")).fetch_all(&st.pool).await?;
     let page = all.iter().skip(pg.skip() as usize).take(pg.size as usize);
     let page: Vec<i64> = page.copied().collect();
-    let page_rows = documents::rows_in_order(&st, &page).await?;
+    let text = match p.flag("truncate_content") {
+        true => documents::Text::Start,
+        false => documents::Text::All,
+    };
+    let page_rows = documents::rows_in_order(&st, &page, text).await?;
     let res = documents::docs_to_json(
         &st,
         &u,
@@ -2016,10 +2032,10 @@ pub async fn social_providers(_u: AuthUser) -> Json<Value> {
     Json(json!([]))
 }
 
-pub async fn processed_mail() -> Json<Value> {
+pub async fn processed_mail(_u: AuthUser) -> Json<Value> {
     Json(simple_envelope(vec![]))
 }
-pub async fn mail_test() -> Json<Value> {
+pub async fn mail_test(_u: AuthUser) -> Json<Value> {
     Json(json!({"success": false}))
 }
 

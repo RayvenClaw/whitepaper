@@ -1,17 +1,23 @@
 use super::{documents, util::*};
+use crate::api::extract::Json;
 use crate::{
     auth::AuthUser,
     error::{ApiError, ApiResult},
     state::AppState,
 };
 use axum::{
-    Json,
-    body::Body,
+    body::{Body, Bytes, HttpBody},
     extract::State,
     http::header,
     response::{IntoResponse, Response},
 };
+use hyper::body::Frame;
 use serde_json::{Value, json};
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::sync::mpsc;
 
 fn ints(v: &Value) -> Vec<i64> {
     match v {
@@ -409,6 +415,31 @@ async fn exist(tx: &mut crate::sql::Conn, table: &str, ids: &[i64]) -> ApiResult
     }
 }
 
+/// Hands on what is written to it as the body of an answer. It waits for whoever downloads, so that only little is in memory.
+struct ToClient(mpsc::Sender<std::io::Result<Bytes>>);
+impl std::io::Write for ToClient {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .blocking_send(Ok(Bytes::copy_from_slice(b)))
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+struct FromWriter(mpsc::Receiver<std::io::Result<Bytes>>);
+impl HttpBody for FromWriter {
+    type Data = Bytes;
+    type Error = std::io::Error;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::io::Result<Frame<Bytes>>>> {
+        self.0.poll_recv(cx).map(|b| b.map(|b| b.map(Frame::data)))
+    }
+}
+
 pub async fn bulk_download(
     State(st): State<AppState>,
     u: AuthUser,
@@ -416,76 +447,54 @@ pub async fn bulk_download(
 ) -> ApiResult<Response> {
     u.require("view_document")?;
     let docs = ints(&b["documents"]);
-    let content = b["content"].as_str().unwrap_or("archive").to_string();
-    let compression = b["compression"].as_str().unwrap_or("none").to_string();
+    let content = b["content"].as_str().unwrap_or("archive");
+    let deflate = b["compression"] == "deflated";
     let follow = b["follow_formatting"].as_bool().unwrap_or(false);
+    let (want_arch, want_orig) = match content {
+        "originals" => (false, true),
+        "both" => (true, true),
+        _ => (true, false),
+    };
     let mut files: Vec<(String, std::path::PathBuf)> = vec![];
     for id in docs {
         let r = documents::load_row(&st, &u, id, false).await?;
+        let stored: String = r.get("filename");
         let orig_name: String = r
             .get::<Option<String>, _>("original_filename")
             .unwrap_or_else(|| format!("{id:07}"));
         let arch: Option<String> = r.get("archive_filename");
-        let (want_arch, want_orig) = match content.as_str() {
-            "originals" => (false, true),
-            "both" => (true, true),
-            _ => (true, false),
+        let original = || {
+            let name = if follow { &stored } else { &orig_name };
+            (name.clone(), st.cfg.originals_dir().join(&stored))
         };
-        if want_arch {
-            if let Some(a) = &arch {
-                files.push((
-                    (if follow {
-                        a.clone()
-                    } else {
-                        documents::archive_name(&orig_name)
-                    })
-                    .to_string(),
-                    st.cfg.archive_dir().join(a),
-                ));
-            } else if !want_orig {
-                files.push((
-                    orig_name.clone(),
-                    st.cfg.originals_dir().join(r.get::<String, _>("filename")),
-                ));
+        match &arch {
+            Some(a) if want_arch => {
+                let name = match follow {
+                    true => a.clone(),
+                    false => documents::archive_name(&orig_name),
+                };
+                files.push((name, st.cfg.archive_dir().join(a)));
+                if want_orig {
+                    let (name, path) = original();
+                    files.push((format!("originals/{name}"), path));
+                }
             }
-        }
-        if want_orig {
-            let n = if want_arch && arch.is_some() {
-                format!("originals/{orig_name}")
-            } else {
-                orig_name.clone()
-            };
-            files.push((
-                n,
-                st.cfg.originals_dir().join(r.get::<String, _>("filename")),
-            ));
+            _ => files.push(original()),
         }
     }
-    let data = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-        let deflate = compression == "deflated";
-        let mut zip = crate::zipw::ZipWriter::new(Vec::new());
-        let mut used = std::collections::HashSet::new();
-        for (name, path) in files {
-            // entries must stay inside the archive: keep only the last path component(s) without `..`
-            let mut name: String = name
-                .split(['/', '\\'])
-                .filter(|c| !c.is_empty() && *c != ".." && *c != ".")
-                .collect::<Vec<_>>()
-                .join("/");
-            if name.is_empty() {
-                name = "document".into();
-            }
-            let mut n = 1;
-            while !used.insert(name.clone()) {
-                n += 1;
-                name = format!("{n}_{name}");
-            }
-            zip.add_file(&name, &std::fs::read(path)?, deflate)?;
+    // once it has begun, a failure could only break the download off
+    if let Some((name, _)) = files.iter().find(|(_, p)| !p.is_file()) {
+        return Err(ApiError::bad(format!("The file of {name:?} is missing.")));
+    }
+    let (tx, rx) = mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        let failed = tx.clone();
+        if let Err(e) = write_zip(files, deflate, ToClient(tx)) {
+            tracing::warn!("a ZIP download ended early: {e:#}");
+            // so that it does not look complete
+            let _ = failed.blocking_send(Err(std::io::Error::other("the ZIP file is incomplete")));
         }
-        zip.finish()
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("{e}"))??;
+    });
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip"),
@@ -494,7 +503,45 @@ pub async fn bulk_download(
                 "attachment; filename=\"documents.zip\"",
             ),
         ],
-        Body::from(data),
+        Body::new(FromWriter(rx)),
     )
         .into_response())
+}
+
+fn write_zip(
+    files: Vec<(String, std::path::PathBuf)>,
+    deflate: bool,
+    out: ToClient,
+) -> anyhow::Result<()> {
+    let mut zip = crate::zipw::ZipWriter::new(std::io::BufWriter::with_capacity(1 << 17, out));
+    let mut used = std::collections::HashSet::new();
+    for (name, path) in files {
+        // entries must stay inside the archive: keep only the last path component(s) without `..`
+        let mut name: String = name
+            .split(['/', '\\'])
+            .filter(|c| !c.is_empty() && *c != ".." && *c != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        if name.is_empty() {
+            name = "document".into();
+        }
+        let (dir, file) = match name.rsplit_once('/') {
+            Some((d, f)) => (format!("{d}/"), f.to_string()),
+            None => (String::new(), name.clone()),
+        };
+        let mut n = 1;
+        while !used.insert(name.to_lowercase()) {
+            n += 1;
+            name = format!("{dir}{n}_{file}");
+        }
+        // PDF files and pictures are compressed already
+        let mime = crate::mime::from_path(&name);
+        if deflate && !mime.starts_with("image/") && mime != "application/pdf" {
+            zip.add_file(&name, &std::fs::read(path)?, true)?;
+        } else {
+            zip.add_path(&name, &path)?;
+        }
+    }
+    zip.finish()?;
+    Ok(())
 }

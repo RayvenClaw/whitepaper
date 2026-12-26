@@ -1,11 +1,11 @@
 //! Memos and letters as PDF. Nothing is stored here: the web interface shows the file and uploads it like any other.
+use crate::api::extract::Json;
 use crate::{
     auth::AuthUser,
     compose::{self, Letter, Memo},
     error::{ApiError, ApiResult},
 };
 use axum::{
-    Json,
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };

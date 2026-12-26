@@ -1,13 +1,13 @@
 //! Tags, correspondents, document types, storage paths: one generic CRUD implementation.
 use super::util::*;
+use crate::api::extract::{Json, Path};
 use crate::{
     auth::AuthUser,
     error::{ApiError, ApiResult},
     state::AppState,
 };
 use axum::{
-    Json,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::{HeaderMap, StatusCode, Uri},
 };
 use serde_json::{Map, Value, json};

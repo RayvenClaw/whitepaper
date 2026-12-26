@@ -2,6 +2,7 @@
 //! and the API to accept, change or undo a proposal (found by `sheet`).
 //!
 //! Only the archive version is cut. The original stays as it was sent, so everything here can be undone.
+use crate::api::extract::{Json, Path};
 use crate::{
     api::{documents, util::*},
     auth::AuthUser,
@@ -15,8 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use axum::{
-    Json,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::header,
     response::{IntoResponse, Response},
 };
