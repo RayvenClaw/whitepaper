@@ -292,6 +292,7 @@ fn ext_for(mime: &str, name: &str) -> String {
         _ => Path::new(name)
             .extension()
             .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()))
             .map(|e| format!(".{}", e.to_lowercase()))
             .unwrap_or_else(|| ".txt".into()),
     }
@@ -895,81 +896,98 @@ pub fn extract(
 }
 
 // ---- date detection ----------------------------------------------------------------------------------------------------
+/// The month a name stands for, in English and German; Austrian ones ("Jänner", "Feber"), too. The beginning is enough.
+fn month_of(name: &str) -> Option<u32> {
+    let start: String = name
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'ä' { 'a' } else { c })
+        .take(3)
+        .collect();
+    Some(match start.as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" | "mai" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" | "okt" => 10,
+        "nov" => 11,
+        "dec" | "dez" => 12,
+        _ => return None,
+    })
+}
+
+/// Whether a number is part of a longer one, such as a version or an address in a network.
+fn goes_on(mut beside: impl Iterator<Item = char>) -> bool {
+    beside.next() == Some('.') && beside.next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// The dates in a text, in the order they stand there. Those with only two digits for the year count if there are no others:
+/// they are easily taken for something else.
 pub fn find_dates(text: &str) -> Vec<chrono::NaiveDate> {
-    use regex::Regex;
-    static RES: OnceLock<Vec<Regex>> = OnceLock::new();
-    let res = RES.get_or_init(|| vec![
-        Regex::new(r"\b(\d{4})-(\d{2})-(\d{2})\b").unwrap(),
-        Regex::new(r"\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b").unwrap(),
-        Regex::new(r"(?i)\b(\d{1,2})\.?\s+(jan|feb|m[aä]r|apr|may|mai|jun|jul|aug|sep|o[ck]t|nov|de[cz])[a-zä]*\.?,?\s+(\d{4})\b").unwrap(),
-        Regex::new(r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b").unwrap(),
-    ]);
-    let month = |s: &str| -> Option<u32> {
-        let s = s.to_lowercase();
+    use chrono::{Datelike, NaiveDate};
+    use regex::{Captures, Regex};
+    static RES: OnceLock<[Regex; 5]> = OnceLock::new();
+    let [iso, numbers, day_first, month_first, short] = RES.get_or_init(|| {
         [
-            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+            r"\b(\d{4})-(\d{2})-(\d{2})\b",
+            r"\b(\d{1,2})[./](\d{1,2})[./](\d{4})\b",
+            r"(?i)\b(\d{1,2})\.?\s+(j[aä]n|feb|m[aä]r|apr|may|mai|jun|jul|aug|sep|o[ck]t|nov|de[cz])[a-zä]*\.?,?\s+(\d{4})\b",
+            r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b",
+            r"\b(\d{2})\.(\d{2})\.(\d{2})\b",
         ]
-        .iter()
-        .position(|m| s.starts_with(m))
-        .map(|i| i as u32 + 1)
-        .or(match &s[..3.min(s.len())] {
-            "mär" => Some(3),
-            "mai" => Some(5),
-            "okt" => Some(10),
-            "dez" => Some(12),
-            _ => None,
-        })
+        .map(|r| Regex::new(r).unwrap())
+    });
+    let latest = chrono::Utc::now().date_naive() + chrono::Duration::days(366);
+    // where they stand, and what they say
+    let look = |re: &Regex,
+                read: &dyn Fn(&Captures) -> Option<NaiveDate>|
+     -> Vec<(usize, NaiveDate)> {
+        re.captures_iter(text)
+            .filter_map(|c| {
+                let at = c.get(0)?;
+                if goes_on(text[..at.start()].chars().rev()) || goes_on(text[at.end()..].chars()) {
+                    return None;
+                }
+                let d = read(&c).filter(|d| d.year() >= 1970 && *d <= latest)?;
+                Some((at.start(), d))
+            })
+            .collect()
     };
-    let today = chrono::Utc::now().date_naive();
-    let mut found: Vec<(usize, chrono::NaiveDate)> = vec![];
-    for (i, re) in res.iter().enumerate() {
-        for c in re.captures_iter(text) {
-            let pos = c.get(0).unwrap().start();
-            let d = match i {
-                0 => chrono::NaiveDate::from_ymd_opt(
-                    c[1].parse().unwrap_or(0),
-                    c[2].parse().unwrap_or(0),
-                    c[3].parse().unwrap_or(0),
-                ),
-                1 => chrono::NaiveDate::from_ymd_opt(
-                    c[3].parse().unwrap_or(0),
-                    c[2].parse().unwrap_or(0),
-                    c[1].parse().unwrap_or(0),
-                ),
-                2 => month(&c[2]).and_then(|m| {
-                    chrono::NaiveDate::from_ymd_opt(
-                        c[3].parse().unwrap_or(0),
-                        m,
-                        c[1].parse().unwrap_or(0),
-                    )
-                }),
-                _ => month(&c[1]).and_then(|m| {
-                    chrono::NaiveDate::from_ymd_opt(
-                        c[3].parse().unwrap_or(0),
-                        m,
-                        c[2].parse().unwrap_or(0),
-                    )
-                }),
+    let n = |c: &Captures, i: usize| c[i].parse::<u32>().unwrap_or(0);
+    let day = |y: u32, m: u32, d: u32| NaiveDate::from_ymd_opt(y as i32, m, d);
+    let mut found = look(iso, &|c| day(n(c, 1), n(c, 2), n(c, 3)));
+    found.extend(look(numbers, &|c| day(n(c, 3), n(c, 2), n(c, 1))));
+    found.extend(look(day_first, &|c| {
+        day(n(c, 3), month_of(&c[2])?, n(c, 1))
+    }));
+    found.extend(look(month_first, &|c| {
+        day(n(c, 3), month_of(&c[1])?, n(c, 2))
+    }));
+    if found.is_empty() {
+        found = look(short, &|c| {
+            let this = 2000 + n(c, 3);
+            let y = if this as i32 <= latest.year() {
+                this
+            } else {
+                this - 100
             };
-            if let Some(d) = d
-                && d.year_ok()
-                && d <= today + chrono::Duration::days(366)
-            {
-                found.push((pos, d));
-            }
-        }
+            day(y, n(c, 2), n(c, 1))
+        });
     }
-    found.sort_by_key(|(p, _)| *p);
+    found.sort_by_key(|(at, _)| *at);
     found.into_iter().map(|(_, d)| d).collect()
 }
-trait YearOk {
-    fn year_ok(&self) -> bool;
-}
-impl YearOk for chrono::NaiveDate {
-    fn year_ok(&self) -> bool {
-        use chrono::Datelike;
-        (1970..=2100).contains(&self.year())
-    }
+
+/// The date of a document from its text: the first one there that is not still to come, as those are when something is due.
+fn date_of(text: &str) -> Option<chrono::NaiveDate> {
+    // the server's clock says UTC, and in the east tomorrow has begun
+    let tomorrow = chrono::Utc::now().date_naive() + chrono::Duration::days(1);
+    find_dates(text).into_iter().find(|d| *d <= tomorrow)
 }
 
 // ---- matching ------------------------------------------------------------------------------------------------------------------
@@ -1144,7 +1162,7 @@ async fn store_document(
         .as_str()
         .map(|s| s.chars().take(10).collect::<String>())
         .filter(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
-        .or_else(|| find_dates(&ex.content).first().map(|d| d.to_string()))
+        .or_else(|| date_of(&ex.content).map(|d| d.to_string()))
         .unwrap_or_else(|| chrono::Utc::now().date_naive().to_string());
     for (k, slot) in [
         ("correspondent", &mut a.correspondent),
@@ -1471,6 +1489,28 @@ mod tests {
             "{s:?}"
         );
         assert!(find_dates("on 99.99.2024 and 01.01.1900").is_empty());
+        let dates =
+            |t: &str| -> Vec<String> { find_dates(t).iter().map(|d| d.to_string()).collect() };
+        assert_eq!(dates("Wien, am 3. März 2024"), ["2024-03-03"]);
+        assert_eq!(
+            dates("5. Jänner 2025, 28. Feber 2025, 1. Mai 2025, 31. JÄNNER 2024"),
+            ["2025-01-05", "2025-02-28", "2025-05-01", "2024-01-31"]
+        );
+        // two digits for the year: only where there is nothing better, and not as a part of another number
+        assert_eq!(dates("Datum 07.03.25, Seite 1"), ["2025-03-07"]);
+        assert_eq!(dates("geboren 24.12.85"), ["1985-12-24"]);
+        assert_eq!(dates("07.03.25 und 09.03.2025"), ["2025-03-09"]);
+        assert!(dates("Router 10.11.12.13, Version 2.10.11.12, Tel. 01.02.03.04.05").is_empty());
+    }
+    #[test]
+    fn a_document_is_not_from_the_future() {
+        let day =
+            |n: i64| (chrono::Utc::now().date_naive() + chrono::Duration::days(n)).to_string();
+        let text = format!("zahlbar bis {}, Rechnung vom {}", day(14), day(-2));
+        assert_eq!(date_of(&text).map(|d| d.to_string()), Some(day(-2)));
+        assert_eq!(date_of(&format!("zahlbar bis {}", day(14))), None);
+        // it is still offered, for a field that says when something is due
+        assert_eq!(find_dates(&text).len(), 2);
     }
     #[test]
     fn sniff() {

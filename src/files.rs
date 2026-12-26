@@ -28,6 +28,17 @@ fn sanitize(s: &str) -> String {
     if t.is_empty() { "_".into() } else { t }
 }
 
+/// File systems take names of 255 bytes, and letters beyond ASCII take several. What is left is for the ending, a number
+/// to tell two of the same name apart, and the name a file has while it is written (`replace`).
+const MAX_NAME: usize = 200;
+fn shorten(name: &str) -> String {
+    let mut end = name.len().min(MAX_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].trim_end_matches([' ', '.']).to_string()
+}
+
 const MONTHS: [&str; 12] = [
     "January",
     "February",
@@ -211,7 +222,7 @@ async fn desired(st: &AppState, id: i64, ext: &str) -> Result<Option<String>> {
     let parts: Vec<String> = rendered
         .split('/')
         .filter(|p| !p.is_empty() && *p != "." && *p != "..")
-        .map(sanitize)
+        .map(|p| shorten(&sanitize(p)))
         .collect();
     if parts.is_empty() {
         return Ok(None);
@@ -430,6 +441,18 @@ pub async fn purge_expired_trash(st: &AppState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_names_fit_the_file_system() {
+        assert_eq!(shorten("Rechnung"), "Rechnung");
+        assert_eq!(shorten(&"x".repeat(300)).len(), MAX_NAME);
+        // never in the middle of a letter, and without a dot or space at the end
+        assert_eq!(shorten(&"ß".repeat(150)), "ß".repeat(100));
+        assert_eq!(shorten(&format!("a{}", "ß".repeat(150))).len(), 199);
+        assert_eq!(
+            shorten(&format!("{}. .{}", "x".repeat(197), "y".repeat(50))).len(),
+            197
+        );
+    }
     #[test]
     fn templates() {
         let mut v = std::collections::HashMap::new();
