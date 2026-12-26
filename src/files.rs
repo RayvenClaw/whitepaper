@@ -344,6 +344,36 @@ pub async fn refresh_filename(st: &AppState, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// The same for many documents, of which only those are looked at whose name can depend on anything. Moving the files of a
+/// large archive takes a while and nobody has to wait for it, so more than a few are done in the background.
+pub async fn refresh_filenames(st: &AppState, ids: Vec<i64>) -> Result<()> {
+    use crate::api::util::{IN_IDS, id_list};
+    let by_path = match st.cfg.filename_format() {
+        Some(_) => "",
+        None => " AND storage_path_id IS NOT NULL",
+    };
+    let ids: Vec<i64> = crate::sql::scalar(format!(
+        "SELECT id FROM documents WHERE id {IN_IDS}{by_path}"
+    ))
+    .bind(id_list(&ids))
+    .fetch_all(&st.pool)
+    .await?;
+    let st = st.clone();
+    let background = ids.len() > 50;
+    let all = async move {
+        for id in ids {
+            if let Err(e) = refresh_filename(&st, id).await {
+                tracing::warn!("the files of document {id} keep their old names: {e:#}");
+            }
+        }
+    };
+    match background {
+        true => drop(tokio::spawn(all)),
+        false => all.await,
+    }
+    Ok(())
+}
+
 /// Choose the stored filename for a freshly ingested original. Hold `names` until it is written.
 pub async fn initial_names(
     st: &AppState,
@@ -395,31 +425,57 @@ pub async fn replace(path: PathBuf, data: Vec<u8>) -> Result<()> {
 }
 
 pub async fn purge_document(st: &AppState, id: i64) -> Result<()> {
-    if let Some(r) =
-        crate::sql::query("SELECT filename, archive_filename FROM documents WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&st.pool)
-            .await?
-    {
-        let f: String = r.get("filename");
-        let _ = std::fs::remove_file(st.cfg.originals_dir().join(&f));
-        if let Some(a) = r.get::<Option<String>, _>("archive_filename") {
-            let _ = std::fs::remove_file(st.cfg.archive_dir().join(a));
+    purge_documents(st, &[id]).await
+}
+
+/// Delete documents for good. The files go first: whatever comes in between, what is left is still in the trash and can be
+/// deleted again.
+pub async fn purge_documents(st: &AppState, ids: &[i64]) -> Result<()> {
+    use crate::api::util::{IN_IDS, id_list};
+    for some in ids.chunks(200) {
+        let list = id_list(some);
+        let rows = crate::sql::query(format!(
+            "SELECT id, filename, archive_filename FROM documents WHERE id {IN_IDS}"
+        ))
+        .bind(&list)
+        .fetch_all(&st.pool)
+        .await?;
+        let mut files = vec![];
+        for r in rows {
+            let id: i64 = r.get("id");
+            // empty while it is still being taken in
+            let name: String = r.get::<Option<String>, _>("filename").unwrap_or_default();
+            if !name.is_empty() {
+                files.push(st.cfg.originals_dir().join(name));
+            }
+            if let Some(a) = r.get::<Option<String>, _>("archive_filename") {
+                files.push(st.cfg.archive_dir().join(a));
+            }
+            files.push(st.cfg.thumbs_dir().join(format!("{id:07}.webp")));
         }
-        let _ = std::fs::remove_file(st.cfg.thumbs_dir().join(format!("{id:07}.webp")));
+        tokio::task::spawn_blocking(move || {
+            for f in files {
+                if let Err(e) = std::fs::remove_file(&f)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!("cannot delete {}: {e}", f.display());
+                }
+            }
+        })
+        .await?;
+        let mut tx = st.pool.begin().await?;
+        for sql in [
+            "DELETE FROM documents WHERE id",
+            "DELETE FROM documents_fts WHERE rowid",
+            "DELETE FROM object_perms WHERE object_type = 'document' AND object_id",
+        ] {
+            crate::sql::query(format!("{sql} {IN_IDS}"))
+                .bind(&list)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
     }
-    crate::sql::query("DELETE FROM documents WHERE id = ?")
-        .bind(id)
-        .execute(&st.pool)
-        .await?;
-    crate::sql::query("DELETE FROM documents_fts WHERE rowid = ?")
-        .bind(id)
-        .execute(&st.pool)
-        .await?;
-    crate::sql::query("DELETE FROM object_perms WHERE object_type = 'document' AND object_id = ?")
-        .bind(id)
-        .execute(&st.pool)
-        .await?;
     Ok(())
 }
 
@@ -432,10 +488,7 @@ pub async fn purge_expired_trash(st: &AppState) -> Result<()> {
     .bind(cutoff)
     .fetch_all(&st.pool)
     .await?;
-    for id in ids {
-        purge_document(st, id).await?;
-    }
-    Ok(())
+    purge_documents(st, &ids).await
 }
 
 #[cfg(test)]

@@ -1,98 +1,67 @@
 //! Full-text index on SQLite FTS5. The index row shares the document id as rowid and is
 //! updated by the same code paths that change the document.
 
-pub async fn reindex_document(pool: &crate::sql::Pool, id: i64) -> anyhow::Result<()> {
-    let mut tx = pool.begin().await?;
-    reindex_tx(&mut tx, id).await?;
-    tx.commit().await?;
-    Ok(())
+use crate::api::util::{IN_IDS, id_list};
+use crate::sql::{Conn, Pool};
+
+/// Documents indexed in one transaction: many are much faster together, but nothing else can write meanwhile.
+const TOGETHER: usize = 250;
+
+pub async fn reindex_document(pool: &Pool, id: i64) -> anyhow::Result<()> {
+    reindex(pool, &[id]).await
 }
 
-pub async fn reindex_tx(tx: &mut crate::sql::Conn, id: i64) -> anyhow::Result<()> {
-    crate::sql::query("DELETE FROM documents_fts WHERE rowid = ?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    let Some(r) = crate::sql::query(
-        "SELECT d.title, d.content, c.name AS corr, t.name AS dtype FROM documents d
-         LEFT JOIN correspondents c ON c.id = d.correspondent_id
-         LEFT JOIN document_types t ON t.id = d.document_type_id
-         WHERE d.id = ? AND d.deleted_at IS NULL",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    else {
-        return Ok(());
-    };
-    let tags: Vec<String> = crate::sql::scalar("SELECT t.name FROM document_tags dt JOIN tags t ON t.id = dt.tag_id WHERE dt.document_id = ?")
-        .bind(id).fetch_all(&mut *tx).await?;
-    let notes: Vec<String> = crate::sql::scalar("SELECT note FROM notes WHERE document_id = ?")
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-    let cfs: Vec<String> = crate::sql::scalar(
-        "SELECT coalesce(value,'') FROM custom_field_instances WHERE document_id = ?",
-    )
-    .bind(id)
-    .fetch_all(&mut *tx)
-    .await?;
-    crate::sql::query("INSERT INTO documents_fts (rowid, title, content, correspondent, document_type, tags, notes, custom_fields) VALUES (?,?,?,?,?,?,?,?)")
-        .bind(id)
-        .bind(r.get::<String, _>("title"))
-        .bind(r.get::<String, _>("content"))
-        .bind(r.get::<Option<String>, _>("corr").unwrap_or_default())
-        .bind(r.get::<Option<String>, _>("dtype").unwrap_or_default())
-        .bind(tags.join(" "))
-        .bind(notes.join(" "))
-        .bind(cfs.join(" "))
-        .execute(&mut *tx).await?;
-    Ok(())
-}
-
-/// After an entity (tag/correspondent/type) was renamed, refresh dependent documents.
-pub async fn reindex_all_for_entity(
-    pool: &crate::sql::Pool,
-    table: &str,
-    id: i64,
-) -> anyhow::Result<()> {
-    let ids: Vec<i64> = match table {
-        "tags" => {
-            crate::sql::scalar("SELECT document_id FROM document_tags WHERE tag_id = ?")
-                .bind(id)
-                .fetch_all(pool)
-                .await?
-        }
-        "correspondents" => {
-            crate::sql::scalar("SELECT id FROM documents WHERE correspondent_id = ?")
-                .bind(id)
-                .fetch_all(pool)
-                .await?
-        }
-        "document_types" => {
-            crate::sql::scalar("SELECT id FROM documents WHERE document_type_id = ?")
-                .bind(id)
-                .fetch_all(pool)
-                .await?
-        }
-        _ => return Ok(()),
-    };
-    for d in ids {
-        reindex_document(pool, d).await?;
+/// Index these documents anew. Those in the trash or gone lose their entry.
+pub async fn reindex(pool: &Pool, ids: &[i64]) -> anyhow::Result<()> {
+    for some in ids.chunks(TOGETHER) {
+        let mut tx = pool.begin().await?;
+        reindex_tx(&mut tx, some).await?;
+        tx.commit().await?;
     }
     Ok(())
 }
 
-pub async fn rebuild_all(pool: &crate::sql::Pool) -> anyhow::Result<usize> {
+pub async fn reindex_tx(tx: &mut Conn, ids: &[i64]) -> anyhow::Result<()> {
+    let list = id_list(ids);
+    crate::sql::query(format!("DELETE FROM documents_fts WHERE rowid {IN_IDS}"))
+        .bind(&list)
+        .execute(&mut *tx)
+        .await?;
+    // of a field with choices the document has the id of one; people search for its label
+    crate::sql::query(format!(
+        "INSERT INTO documents_fts (rowid, title, content, correspondent, document_type, tags, notes, custom_fields)
+         SELECT d.id, d.title, d.content, coalesce(c.name, ''), coalesce(t.name, ''),
+           coalesce((SELECT group_concat(g.name, ' ') FROM document_tags dt JOIN tags g ON g.id = dt.tag_id WHERE dt.document_id = d.id), ''),
+           coalesce((SELECT group_concat(n.note, ' ') FROM notes n WHERE n.document_id = d.id), ''),
+           coalesce((SELECT group_concat(CASE
+               WHEN NOT json_valid(i.value) THEN i.value
+               WHEN f.data_type = 'select' AND json_valid(f.extra_data) THEN (SELECT json_extract(o.value, '$.label') FROM json_each(f.extra_data, '$.select_options') o
+                 WHERE json_extract(o.value, '$.id') = json_extract(i.value, '$'))
+               ELSE json_extract(i.value, '$') END, ' ')
+             FROM custom_field_instances i JOIN custom_fields f ON f.id = i.field_id WHERE i.document_id = d.id), '')
+         FROM documents d
+         LEFT JOIN correspondents c ON c.id = d.correspondent_id
+         LEFT JOIN document_types t ON t.id = d.document_type_id
+         WHERE d.id {IN_IDS} AND d.deleted_at IS NULL"
+    ))
+    .bind(&list)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn rebuild_all(pool: &Pool) -> anyhow::Result<usize> {
     crate::sql::query("DELETE FROM documents_fts")
         .execute(pool)
         .await?;
     let ids: Vec<i64> = crate::sql::scalar("SELECT id FROM documents WHERE deleted_at IS NULL")
         .fetch_all(pool)
         .await?;
-    for id in &ids {
-        reindex_document(pool, *id).await?;
-    }
+    reindex(pool, &ids).await?;
+    // many small parts become few large ones, which are searched faster
+    crate::sql::query("INSERT INTO documents_fts (documents_fts) VALUES ('optimize')")
+        .execute(pool)
+        .await?;
     Ok(ids.len())
 }
 

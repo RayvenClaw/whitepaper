@@ -25,6 +25,8 @@ pub struct Entity {
     pub extra: &'static [(&'static str, Ty)],
     pub doc_count_sql: &'static str, // expression over the `count_join` alias `c`
     pub count_join: &'static str,
+    /// The documents that have it.
+    documents: &'static str,
 }
 
 pub const TAGS: Entity = Entity {
@@ -33,6 +35,7 @@ pub const TAGS: Entity = Entity {
     extra: &[("color", Ty::Text), ("is_inbox_tag", Ty::Bool)],
     doc_count_sql: "coalesce(c.n, 0)",
     count_join: "LEFT JOIN (SELECT dt.tag_id AS k, count(*) AS n FROM document_tags dt JOIN documents d ON d.id = dt.document_id WHERE d.deleted_at IS NULL GROUP BY dt.tag_id) c ON c.k = t.id",
+    documents: "SELECT document_id FROM document_tags WHERE tag_id = ?",
 };
 pub const CORRESPONDENTS: Entity = Entity {
     table: "correspondents",
@@ -40,6 +43,7 @@ pub const CORRESPONDENTS: Entity = Entity {
     extra: &[],
     doc_count_sql: "coalesce(c.n, 0)",
     count_join: "LEFT JOIN (SELECT correspondent_id AS k, count(*) AS n, max(created) AS last FROM documents INDEXED BY documents_corr_created WHERE deleted_at IS NULL GROUP BY correspondent_id) c ON c.k = t.id",
+    documents: "SELECT id FROM documents WHERE correspondent_id = ?",
 };
 pub const DOCUMENT_TYPES: Entity = Entity {
     table: "document_types",
@@ -47,6 +51,7 @@ pub const DOCUMENT_TYPES: Entity = Entity {
     extra: &[],
     doc_count_sql: "coalesce(c.n, 0)",
     count_join: "LEFT JOIN (SELECT document_type_id AS k, count(*) AS n FROM documents INDEXED BY documents_type_live WHERE deleted_at IS NULL GROUP BY document_type_id) c ON c.k = t.id",
+    documents: "SELECT id FROM documents WHERE document_type_id = ?",
 };
 pub const STORAGE_PATHS: Entity = Entity {
     table: "storage_paths",
@@ -54,6 +59,7 @@ pub const STORAGE_PATHS: Entity = Entity {
     extra: &[("path", Ty::Text)],
     doc_count_sql: "coalesce(c.n, 0)",
     count_join: "LEFT JOIN (SELECT storage_path_id AS k, count(*) AS n FROM documents INDEXED BY documents_path_live WHERE deleted_at IS NULL GROUP BY storage_path_id) c ON c.k = t.id",
+    documents: "SELECT id FROM documents WHERE storage_path_id = ?",
 };
 
 const MATCH: &[(&str, Ty)] = &[
@@ -73,7 +79,6 @@ impl Entity {
     async fn to_json(
         &self,
         st: &AppState,
-        u: &AuthUser,
         r: &crate::sql::Row,
         full_perms: bool,
     ) -> ApiResult<Value> {
@@ -108,19 +113,7 @@ impl Entity {
             );
         }
         m.insert("owner".into(), owner.into());
-        let can_change = u.is_superuser
-            || owner.is_none()
-            || owner == Some(u.id)
-            || crate::sql::scalar::<i64>(&format!(
-                "SELECT count(*) FROM {} t WHERE t.id = ? AND {}",
-                self.table,
-                u.changeable(self.kind, "t")
-            ))
-            .bind(id)
-            .fetch_one(&st.pool)
-            .await?
-                > 0;
-        m.insert("user_can_change".into(), can_change.into());
+        m.insert("user_can_change".into(), row_b(r, "can_change"));
         if full_perms {
             m.insert(
                 "permissions".into(),
@@ -130,15 +123,18 @@ impl Entity {
         Ok(Value::Object(m))
     }
 
-    fn select(&self) -> String {
+    fn select(&self, u: &AuthUser) -> String {
         let extra = if self.kind == "correspondent" {
             ", c.last AS last_correspondence"
         } else {
             ""
         };
         format!(
-            "SELECT t.*, {} AS document_count{extra} FROM {} t {}",
-            self.doc_count_sql, self.table, self.count_join
+            "SELECT t.*, {} AS can_change, {} AS document_count{extra} FROM {} t {}",
+            u.changeable(self.kind, "t"),
+            self.doc_count_sql,
+            self.table,
+            self.count_join
         )
     }
 
@@ -232,15 +228,6 @@ impl Entity {
         let qb = self.filters(u, p);
         let pg = page_params(p);
         let w = qb.where_sql();
-        let count: i64 = bind_scalar(
-            crate::sql::scalar(format!(
-                "SELECT count(*) FROM {} t {}{w}",
-                self.table, self.count_join
-            )),
-            &qb.binds,
-        )
-        .fetch_one(&st.pool)
-        .await?;
         let all: Vec<i64> = bind_scalar(
             crate::sql::scalar(format!(
                 "SELECT t.id FROM {} t {}{w} ORDER BY {}",
@@ -252,20 +239,21 @@ impl Entity {
         )
         .fetch_all(&st.pool)
         .await?;
-        let sql = format!(
-            "{}{w} ORDER BY {} LIMIT {} OFFSET {}",
-            self.select(),
-            self.order(p),
-            pg.size,
-            pg.skip()
-        );
-        let rows = bind_all(crate::sql::query(&sql), &qb.binds)
-            .fetch_all(&st.pool)
-            .await?;
+        let count = all.len() as i64;
+        let page = all.iter().skip(pg.skip() as usize).take(pg.size as usize);
+        let page: Vec<i64> = page.copied().collect();
+        let rows = crate::sql::query(format!(
+            "{} WHERE t.id {IN_IDS} ORDER BY {}",
+            self.select(u),
+            self.order(p)
+        ))
+        .bind(id_list(&page))
+        .fetch_all(&st.pool)
+        .await?;
         let full = p.flag("full_perms");
         let mut out = vec![];
         for r in &rows {
-            out.push(self.to_json(st, u, r, full).await?);
+            out.push(self.to_json(st, r, full).await?);
         }
         let mut env = envelope(headers, uri, &pg, count, all, out)?;
         if self.kind == "tag" {
@@ -278,7 +266,7 @@ impl Entity {
         u.require(&self.perm("view"))?;
         let sql = format!(
             "{} WHERE t.id = ? AND {}",
-            self.select(),
+            self.select(u),
             u.visible(self.kind, "t")
         );
         let r = crate::sql::query(&sql)
@@ -286,7 +274,7 @@ impl Entity {
             .fetch_optional(&st.pool)
             .await?
             .ok_or_else(ApiError::not_found)?;
-        self.to_json(st, u, &r, full).await
+        self.to_json(st, &r, full).await
     }
 
     /// All field errors at once, keyed by field, like DRF serializers report them.
@@ -532,6 +520,7 @@ impl Entity {
         if let Some(n) = body.get("name").and_then(|n| n.as_str()) {
             self.check_unique(st, n.trim(), owner, Some(id)).await?;
         }
+        let before = self.shows(st, id).await?;
         if !cols.is_empty() {
             let sets = cols
                 .iter()
@@ -564,10 +553,42 @@ impl Entity {
         if let Some(sp) = body.get("set_permissions") {
             set_perms(&st.pool, self.kind, id, sp).await?;
         }
-        crate::search::reindex_all_for_entity(&st.pool, self.table, id)
-            .await
-            .ok();
+        // a colour or a rule changes nothing about the documents
+        let after = self.shows(st, id).await?;
+        if after != before {
+            self.follow(st, self.documents(st, id).await?).await?;
+        }
         self.get(st, u, id, false).await
+    }
+
+    async fn documents(&self, st: &AppState, id: i64) -> ApiResult<Vec<i64>> {
+        Ok(crate::sql::scalar(self.documents)
+            .bind(id)
+            .fetch_all(&st.pool)
+            .await?)
+    }
+
+    /// What of it can be found in its documents: its name, or how their files are named.
+    async fn shows(&self, st: &AppState, id: i64) -> ApiResult<String> {
+        let col = match self.kind {
+            "storagepath" => "path",
+            _ => "name",
+        };
+        Ok(
+            crate::sql::scalar(format!("SELECT {col} FROM {} WHERE id = ?", self.table))
+                .bind(id)
+                .fetch_one(&st.pool)
+                .await?,
+        )
+    }
+
+    /// Its documents are found by its new name, and their files get theirs.
+    async fn follow(&self, st: &AppState, documents: Vec<i64>) -> ApiResult<()> {
+        if self.kind != "storagepath" {
+            crate::search::reindex(&st.pool, &documents).await?;
+        }
+        crate::files::refresh_filenames(st, documents).await?;
+        Ok(())
     }
 
     pub async fn delete(&self, st: &AppState, u: &AuthUser, id: i64) -> ApiResult<StatusCode> {
@@ -594,32 +615,7 @@ impl Entity {
         if can == 0 {
             return Err(ApiError::forbidden());
         }
-        let affected: Vec<i64> = match self.table {
-            "tags" => {
-                crate::sql::scalar("SELECT document_id FROM document_tags WHERE tag_id = ?")
-                    .bind(id)
-                    .fetch_all(&st.pool)
-                    .await?
-            }
-            "correspondents" => {
-                crate::sql::scalar("SELECT id FROM documents WHERE correspondent_id = ?")
-                    .bind(id)
-                    .fetch_all(&st.pool)
-                    .await?
-            }
-            "document_types" => {
-                crate::sql::scalar("SELECT id FROM documents WHERE document_type_id = ?")
-                    .bind(id)
-                    .fetch_all(&st.pool)
-                    .await?
-            }
-            _ => {
-                crate::sql::scalar("SELECT id FROM documents WHERE storage_path_id = ?")
-                    .bind(id)
-                    .fetch_all(&st.pool)
-                    .await?
-            }
-        };
+        let affected = self.documents(st, id).await?;
         crate::sql::query(format!("DELETE FROM {} WHERE id = ?", self.table))
             .bind(id)
             .execute(&st.pool)
@@ -629,9 +625,7 @@ impl Entity {
             .bind(id)
             .execute(&st.pool)
             .await?;
-        for d in affected {
-            crate::search::reindex_document(&st.pool, d).await.ok();
-        }
+        self.follow(st, affected).await?;
         Ok(StatusCode::NO_CONTENT)
     }
 }

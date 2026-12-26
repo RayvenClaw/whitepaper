@@ -372,7 +372,12 @@ mod tests {
         };
         for i in 0..150 {
             add(3 * i + 1, &format!("kilowatt meter reading number{i}a"), 1).await;
-            add(3 * i + 2, &format!("account balance interest number{i}b"), 2).await;
+            add(
+                3 * i + 2,
+                &format!("account balance interest number{i}b"),
+                2,
+            )
+            .await;
             add(3 * i + 3, &format!("garden flowers number{i}c"), 3).await;
         }
         run("INSERT INTO document_tags (document_id, tag_id) SELECT id, 1 FROM documents WHERE correspondent_id = 1").await;

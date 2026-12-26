@@ -357,23 +357,38 @@ pub async fn guard_sharing(
 
 /// Replace object permissions from `set_permissions` body.
 pub async fn set_perms(pool: &crate::sql::Pool, kind: &str, id: i64, sp: &Value) -> ApiResult<()> {
-    crate::sql::query("DELETE FROM object_perms WHERE object_type = ? AND object_id = ?")
+    let mut tx = pool.begin().await?;
+    share(&mut tx, kind, &[id], sp, false).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Share these objects as `sp` says, a `set_permissions` body; with `merge`, those who have access already keep it.
+pub async fn share(
+    tx: &mut crate::sql::Conn,
+    kind: &str,
+    ids: &[i64],
+    sp: &Value,
+    merge: bool,
+) -> ApiResult<()> {
+    let list = id_list(ids);
+    if !merge {
+        crate::sql::query(format!(
+            "DELETE FROM object_perms WHERE object_type = ? AND object_id {IN_IDS}"
+        ))
         .bind(kind)
-        .bind(id)
-        .execute(pool)
+        .bind(&list)
+        .execute(&mut *tx)
         .await?;
+    }
     for perm in ["view", "change"] {
         for (sub, key) in [("user", "users"), ("group", "groups")] {
-            if let Some(arr) = sp
-                .get(perm)
-                .and_then(|p| p.get(key))
-                .and_then(|a| a.as_array())
-            {
-                for sid in arr.iter().filter_map(|x| x.as_i64()) {
-                    crate::sql::query("INSERT OR IGNORE INTO object_perms (object_type, object_id, subject_type, subject_id, perm) VALUES (?,?,?,?,?)")
-                        .bind(kind).bind(id).bind(sub).bind(sid).bind(perm).execute(pool).await?;
-                }
-            }
+            let who: Vec<i64> = sp[perm][key]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default();
+            crate::sql::query("INSERT OR IGNORE INTO object_perms (object_type, object_id, subject_type, subject_id, perm) SELECT ?, o.value, ?, w.value, ? FROM json_each(?) o, json_each(?) w")
+                .bind(kind).bind(sub).bind(perm).bind(&list).bind(id_list(&who)).execute(&mut *tx).await?;
         }
     }
     Ok(())

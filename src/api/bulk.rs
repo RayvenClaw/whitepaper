@@ -7,7 +7,7 @@ use crate::{
 use axum::{
     Json,
     body::Body,
-    extract::{Query, State},
+    extract::State,
     http::header,
     response::{IntoResponse, Response},
 };
@@ -79,20 +79,17 @@ pub async fn resolve_selection(st: &AppState, u: &AuthUser, b: &Value) -> ApiRes
             json!({"non_field_errors": ["documents is required unless all is true."]}),
         ));
     }
-    let mut seen = std::collections::HashSet::new();
-    for id in &docs {
-        let n: i64 = crate::sql::scalar(format!(
-            "SELECT count(*) FROM documents d WHERE d.id = ? AND {}",
-            u.visible("document", "d")
-        ))
-        .bind(id)
-        .fetch_one(&st.pool)
-        .await?;
-        if n == 0 || !seen.insert(*id) {
-            return Err(ApiError::Fields(
-                json!({"documents": ["Some documents in documents don't exist or were specified twice."]}),
-            ));
-        }
+    let known: i64 = crate::sql::scalar(format!(
+        "SELECT count(*) FROM documents d WHERE d.id {IN_IDS} AND {}",
+        u.visible("document", "d")
+    ))
+    .bind(id_list(&docs))
+    .fetch_one(&st.pool)
+    .await?;
+    if known != docs.len() as i64 {
+        return Err(ApiError::Fields(
+            json!({"documents": ["Some documents in documents don't exist or were specified twice."]}),
+        ));
     }
     Ok(docs)
 }
@@ -239,37 +236,41 @@ pub async fn execute(
     } else {
         u.changeable("document", "d")
     };
-    for id in &docs {
-        let can: i64 = crate::sql::scalar(format!(
-            "SELECT count(*) FROM documents d WHERE d.id = ? AND d.deleted_at IS NULL AND {allowed}"
-        ))
-        .bind(id)
-        .fetch_one(&st.pool)
-        .await?;
-        if can == 0 {
-            return Err(ApiError::forbidden());
-        }
+    let list = id_list(&docs);
+    let refused: i64 = crate::sql::scalar(format!(
+        "SELECT count(*) FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = j.value AND d.deleted_at IS NULL AND {allowed})"
+    ))
+    .bind(&list)
+    .fetch_one(&st.pool)
+    .await?;
+    if refused > 0 {
+        return Err(ApiError::forbidden());
     }
-    let now = chrono::Utc::now().to_rfc3339();
-    let mut touched = docs.clone();
+    // all or nothing
+    let mut tx = st.pool.begin().await?;
+    let touch = crate::sql::query(format!(
+        "UPDATE documents SET modified = ? WHERE id {IN_IDS}"
+    ))
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(&list);
     match method {
         "set_correspondent" | "set_document_type" | "set_storage_path" => {
-            let (key, col) = match method {
-                "set_correspondent" => ("correspondent", "correspondent_id"),
-                "set_document_type" => ("document_type", "document_type_id"),
-                _ => ("storage_path", "storage_path_id"),
+            let (key, table) = match method {
+                "set_correspondent" => ("correspondent", "correspondents"),
+                "set_document_type" => ("document_type", "document_types"),
+                _ => ("storage_path", "storage_paths"),
             };
             let val = params.get(key).and_then(|v| v.as_i64());
-            for id in &docs {
-                crate::sql::query(format!(
-                    "UPDATE documents SET {col} = ?, modified = ? WHERE id = ?"
-                ))
-                .bind(val)
-                .bind(&now)
-                .bind(id)
-                .execute(&st.pool)
-                .await?;
+            if let Some(v) = val {
+                exist(&mut tx, table, &[v]).await?;
             }
+            crate::sql::query(format!(
+                "UPDATE documents SET {key}_id = ? WHERE id {IN_IDS}"
+            ))
+            .bind(val)
+            .bind(&list)
+            .execute(&mut *tx)
+            .await?;
         }
         "add_tag" | "remove_tag" | "modify_tags" => {
             let (add, rem) = match method {
@@ -277,34 +278,19 @@ pub async fn execute(
                 "remove_tag" => (vec![], ints(&params["tag"])),
                 _ => (ints(&params["add_tags"]), ints(&params["remove_tags"])),
             };
-            let mut tx = st.pool.begin().await?;
-            for id in &docs {
-                for t in &add {
-                    crate::sql::query(
-                        "INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?,?)",
-                    )
-                    .bind(id)
-                    .bind(t)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|_| ApiError::bad("Tag does not exist"))?;
-                }
-                for t in &rem {
-                    crate::sql::query(
-                        "DELETE FROM document_tags WHERE document_id = ? AND tag_id = ?",
-                    )
-                    .bind(id)
-                    .bind(t)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                crate::sql::query("UPDATE documents SET modified = ? WHERE id = ?")
-                    .bind(&now)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await?;
+            exist(&mut tx, "tags", &add).await?;
+            crate::sql::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) SELECT d.value, t.value FROM json_each(?) d, json_each(?) t")
+                .bind(&list)
+                .bind(id_list(&add))
+                .execute(&mut *tx)
+                .await?;
+            crate::sql::query(format!(
+                "DELETE FROM document_tags WHERE document_id {IN_IDS} AND tag_id {IN_IDS}"
+            ))
+            .bind(&list)
+            .bind(id_list(&rem))
+            .execute(&mut *tx)
+            .await?;
         }
         "modify_custom_fields" => {
             let add: Vec<(i64, Value)> = match &params["add_custom_fields"] {
@@ -318,70 +304,58 @@ pub async fn execute(
                     .collect(),
                 _ => vec![],
             };
-            for id in &docs {
-                for (f, v) in &add {
-                    let ft: Option<String> =
-                        crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?")
-                            .bind(f)
-                            .fetch_optional(&st.pool)
-                            .await?;
-                    let ft = ft.ok_or_else(|| ApiError::bad("Custom field does not exist"))?;
-                    documents::validate_cf(&ft, v)?;
-                    crate::sql::query("INSERT INTO custom_field_instances (document_id, field_id, value) VALUES (?,?,?) ON CONFLICT(document_id, field_id) DO UPDATE SET value = excluded.value")
-                        .bind(id).bind(f).bind(serde_json::to_string(v)?).execute(&st.pool).await?;
-                }
-                for f in ints(&params["remove_custom_fields"]) {
-                    crate::sql::query(
-                        "DELETE FROM custom_field_instances WHERE document_id = ? AND field_id = ?",
-                    )
-                    .bind(id)
-                    .bind(f)
-                    .execute(&st.pool)
-                    .await?;
-                }
+            for (f, v) in &add {
+                let ft: Option<String> =
+                    crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?")
+                        .bind(f)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                let ft = ft.ok_or_else(|| ApiError::bad("Custom field does not exist"))?;
+                documents::validate_cf(&ft, v)?;
+                crate::sql::query("INSERT INTO custom_field_instances (document_id, field_id, value) SELECT value, ?, ? FROM json_each(?) WHERE true ON CONFLICT(document_id, field_id) DO UPDATE SET value = excluded.value")
+                    .bind(f).bind(serde_json::to_string(v)?).bind(&list).execute(&mut *tx).await?;
             }
+            crate::sql::query(format!(
+                "DELETE FROM custom_field_instances WHERE document_id {IN_IDS} AND field_id {IN_IDS}"
+            ))
+            .bind(&list)
+            .bind(id_list(&ints(&params["remove_custom_fields"])))
+            .execute(&mut *tx)
+            .await?;
         }
+        // what follows does not work inside of a transaction, or has its own
         "delete" => {
+            drop(tx);
             documents::soft_delete(&st, &docs).await?;
-            touched.clear();
+            return done(&docs);
         }
         "reprocess" => {
+            drop(tx);
             for id in &docs {
                 crate::ingest::enqueue_reprocess(&st, *id, Some(u.id)).await?;
             }
-            touched.clear();
+            return done(&docs);
         }
         "set_permissions" => {
-            for id in &docs {
-                if let Some(o) = params.get("owner") {
-                    crate::sql::query("UPDATE documents SET owner_id = ? WHERE id = ?")
-                        .bind(o.as_i64())
-                        .bind(id)
-                        .execute(&st.pool)
-                        .await?;
-                }
-                if let Some(sp) = params.get("set_permissions") {
-                    if params["merge"].as_bool().unwrap_or(false) {
-                        let mut cur = perms_json(&st.pool, "document", *id).await?;
-                        for p in ["view", "change"] {
-                            for k in ["users", "groups"] {
-                                let arr = cur[p][k].as_array_mut().unwrap();
-                                for x in sp[p][k].as_array().cloned().unwrap_or_default() {
-                                    if !arr.contains(&x) {
-                                        arr.push(x);
-                                    }
-                                }
-                            }
-                        }
-                        set_perms(&st.pool, "document", *id, &cur).await?;
-                    } else {
-                        set_perms(&st.pool, "document", *id, sp).await?;
-                    }
-                }
+            if let Some(o) = params.get("owner") {
+                crate::sql::query(format!(
+                    "UPDATE documents SET owner_id = ? WHERE id {IN_IDS}"
+                ))
+                .bind(o.as_i64())
+                .bind(&list)
+                .execute(&mut *tx)
+                .await?;
             }
+            if let Some(sp) = params.get("set_permissions") {
+                let merge = params["merge"].as_bool().unwrap_or(false);
+                share(&mut tx, "document", &docs, sp, merge).await?;
+            }
+            tx.commit().await?;
+            return done(&docs);
         }
         // not in paperless-ngx: scanned pages in white, gray or black and white (src/looks.rs)
         "clean_up" => {
+            drop(tx);
             let how = crate::looks::wanted(&params)?;
             let (mut changed, mut scans) = (vec![], 0);
             for id in &docs {
@@ -399,6 +373,7 @@ pub async fn execute(
             return Ok(json!({"result": "OK", "affected_documents": changed}));
         }
         "rotate" | "delete_pages" | "merge" | "split" | "edit_pdf" | "remove_password" => {
+            drop(tx);
             return crate::pdfops::run(&st, &u, method, &docs, &params).await;
         }
         _ => {
@@ -407,11 +382,31 @@ pub async fn execute(
             ));
         }
     }
-    for id in touched {
-        crate::search::reindex_document(&st.pool, id).await?;
-        crate::files::refresh_filename(&st, id).await.ok();
-    }
+    touch.execute(&mut *tx).await?;
+    tx.commit().await?;
+    crate::search::reindex(&st.pool, &docs).await?;
+    crate::files::refresh_filenames(&st, docs.clone()).await?;
+    done(&docs)
+}
+
+fn done(docs: &[i64]) -> ApiResult<Value> {
     Ok(json!({"result": "OK", "affected_documents": docs}))
+}
+
+/// Refuses labels that are not there.
+async fn exist(tx: &mut crate::sql::Conn, table: &str, ids: &[i64]) -> ApiResult<()> {
+    let missing: Option<i64> = crate::sql::scalar(format!(
+        "SELECT value FROM json_each(?) WHERE value NOT IN (SELECT id FROM {table})"
+    ))
+    .bind(id_list(ids))
+    .fetch_optional(tx)
+    .await?;
+    match missing {
+        Some(id) => Err(ApiError::bad(format!(
+            "Invalid pk \"{id}\" - object does not exist."
+        ))),
+        None => Ok(()),
+    }
 }
 
 pub async fn bulk_download(
@@ -503,6 +498,3 @@ pub async fn bulk_download(
     )
         .into_response())
 }
-
-#[allow(dead_code)]
-pub async fn _unused(_q: Query<Params>) {}

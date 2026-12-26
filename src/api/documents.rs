@@ -23,24 +23,6 @@ pub fn date_out(date: &str, ver: u32) -> Value {
     }
 }
 
-async fn user_json(st: &AppState, id: Option<i64>) -> ApiResult<Value> {
-    let Some(id) = id else { return Ok(Value::Null) };
-    Ok(
-        match crate::sql::query(
-            "SELECT id, username, first_name, last_name FROM users WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_optional(&st.pool)
-        .await?
-        {
-            Some(r) => {
-                json!({"id": r.get::<i64,_>("id"), "username": r.get::<String,_>("username"), "first_name": r.get::<String,_>("first_name"), "last_name": r.get::<String,_>("last_name")})
-            }
-            None => Value::Null,
-        },
-    )
-}
-
 pub fn parse_cf_value(data_type: &str, raw: &Option<String>) -> Value {
     let Some(raw) = raw else { return Value::Null };
     let v: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
@@ -80,9 +62,14 @@ pub async fn docs_to_json(
         tags.entry(r.get(0)).or_default().push(r.get(1));
     }
     let mut notes: HashMap<i64, Vec<Value>> = HashMap::new();
-    let nrows = crate::sql::query(format!("SELECT id, document_id, note, format, created, user_id FROM notes WHERE document_id {IN_IDS} ORDER BY created DESC")).bind(&list).fetch_all(&st.pool).await?;
+    let nrows = crate::sql::query(format!("SELECT n.id, n.document_id, n.note, n.format, n.created, u.id AS user_id, u.username, u.first_name, u.last_name FROM notes n LEFT JOIN users u ON u.id = n.user_id WHERE n.document_id {IN_IDS} ORDER BY n.created DESC")).bind(&list).fetch_all(&st.pool).await?;
     for r in nrows {
-        let uj = user_json(st, r.get("user_id")).await?;
+        let uj = match r.get::<Option<i64>, _>("user_id") {
+            Some(id) => {
+                json!({"id": id, "username": r.get::<String,_>("username"), "first_name": r.get::<String,_>("first_name"), "last_name": r.get::<String,_>("last_name")})
+            }
+            None => Value::Null,
+        };
         notes.entry(r.get("document_id")).or_default().push(json!({"id": r.get::<i64,_>("id"), "note": r.get::<String,_>("note"), "format": r.get::<String,_>("format"), "created": r.get::<String,_>("created"), "user": uj}));
     }
     let mut cfs: HashMap<i64, Vec<Value>> = HashMap::new();
@@ -92,21 +79,22 @@ pub async fn docs_to_json(
         cfs.entry(r.get("document_id")).or_default().push(json!({"value": parse_cf_value(&r.get::<String,_>("data_type"), &raw), "field": r.get::<i64,_>("field_id")}));
     }
     let shared: std::collections::HashSet<i64> = crate::sql::scalar::<i64>(format!("SELECT DISTINCT object_id FROM object_perms WHERE object_type='document' AND object_id {IN_IDS}")).bind(&list).fetch_all(&st.pool).await?.into_iter().collect();
+    let changeable: std::collections::HashSet<i64> = match u.is_superuser {
+        true => ids.iter().copied().collect(),
+        false => crate::sql::scalar::<i64>(format!(
+            "SELECT d.id FROM documents d WHERE d.id {IN_IDS} AND {}",
+            u.changeable("document", "d")
+        ))
+        .bind(&list)
+        .fetch_all(&st.pool)
+        .await?
+        .into_iter()
+        .collect(),
+    };
     let mut out = vec![];
     for r in rows {
         let id: i64 = r.get("id");
         let owner: Option<i64> = r.get("owner_id");
-        let can_change = u.is_superuser
-            || owner.is_none()
-            || owner == Some(u.id)
-            || crate::sql::scalar::<i64>(&format!(
-                "SELECT count(*) FROM documents d WHERE d.id = ? AND {}",
-                u.changeable("document", "d")
-            ))
-            .bind(id)
-            .fetch_one(&st.pool)
-            .await?
-                > 0;
         let created: String = r.get("created");
         let mut m = Map::new();
         m.insert("id".into(), id.into());
@@ -141,7 +129,7 @@ pub async fn docs_to_json(
             },
         );
         m.insert("owner".into(), owner.into());
-        m.insert("user_can_change".into(), can_change.into());
+        m.insert("user_can_change".into(), changeable.contains(&id).into());
         m.insert(
             "is_shared_by_requester".into(),
             (owner == Some(u.id) && shared.contains(&id)).into(),
@@ -155,28 +143,17 @@ pub async fn docs_to_json(
         m.insert("mime_type".into(), row_str(r, "mime_type"));
         // paperless-ngx 3.x: duplicates (retrieve only) and file versions (a single root version here)
         let dups = if detail {
-            let rows = crate::sql::query(
-                "SELECT id, title, deleted_at FROM documents WHERE checksum = ? AND id != ?",
-            )
+            let rows = crate::sql::query(format!(
+                "SELECT d.id, d.title, d.deleted_at FROM documents d WHERE d.checksum = ? AND d.id != ? AND {}",
+                u.visible("document", "d")
+            ))
             .bind(r.get::<String, _>("checksum"))
             .bind(id)
             .fetch_all(&st.pool)
             .await?;
-            let mut v = vec![];
-            for d in rows {
-                let did: i64 = d.get("id");
-                let visible: i64 = crate::sql::scalar(format!(
-                    "SELECT count(*) FROM documents d WHERE d.id = ? AND {}",
-                    u.visible("document", "d")
-                ))
-                .bind(did)
-                .fetch_one(&st.pool)
-                .await?;
-                if visible > 0 {
-                    v.push(json!({"id": did, "title": d.get::<String, _>("title"), "deleted_at": d.get::<Option<String>, _>("deleted_at")}));
-                }
-            }
-            v
+            rows.iter()
+                .map(|d| json!({"id": d.get::<i64, _>("id"), "title": d.get::<String, _>("title"), "deleted_at": d.get::<Option<String>, _>("deleted_at")}))
+                .collect()
         } else {
             vec![]
         };
@@ -619,7 +596,7 @@ async fn update(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    crate::search::reindex_tx(&mut tx, id).await?;
+    crate::search::reindex_tx(&mut tx, &[id]).await?;
     tx.commit().await?;
     if let Some(sp) = o.get("set_permissions") {
         set_perms(&st.pool, "document", id, sp).await?;
@@ -686,19 +663,19 @@ pub async fn delete(
 }
 
 pub async fn soft_delete(st: &AppState, ids: &[i64]) -> ApiResult<()> {
-    let now = chrono::Utc::now().to_rfc3339();
-    for id in ids {
-        crate::sql::query("UPDATE documents SET deleted_at = ? WHERE id = ?")
-            .bind(&now)
-            .bind(id)
-            .execute(&st.pool)
-            .await?;
-        crate::sql::query("DELETE FROM documents_fts WHERE rowid = ?")
-            .bind(id)
-            .execute(&st.pool)
-            .await?;
-    }
-    Ok(())
+    let mut tx = st.pool.begin().await?;
+    crate::sql::query(format!(
+        "UPDATE documents SET deleted_at = ? WHERE id {IN_IDS}"
+    ))
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(id_list(ids))
+    .execute(&mut *tx)
+    .await?;
+    crate::sql::query(format!("DELETE FROM documents_fts WHERE rowid {IN_IDS}"))
+        .bind(id_list(ids))
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await.map_err(Into::into)
 }
 
 // ---- files ----------------------------------------------------------------------------

@@ -1129,9 +1129,10 @@ pub async fn run(
     placed.0.clear();
 
     // the documents are in; from here on nothing is undone
-    for (n, id) in new_docs.iter().enumerate() {
-        progress("index", n as u64, total);
-        crate::search::reindex_document(&st.pool, *id)
+    let new_docs: Vec<i64> = new_docs.into_iter().collect();
+    for (n, some) in new_docs.chunks(100).enumerate() {
+        progress("index", n as u64 * 100, total);
+        crate::search::reindex(&st.pool, some)
             .await
             .context("the documents were imported, but the search index is incomplete; run `whitepaper reindex`")?;
     }

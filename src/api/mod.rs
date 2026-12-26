@@ -1719,6 +1719,161 @@ mod tests {
     }
 
     /// Deleting a view that belongs to someone else is an error, not a silent success.
+    /// How many documents a search finds.
+    async fn found(app: &Router, t: &str, query: &str) -> i64 {
+        let u = format!("/api/documents/?query={query}");
+        let (s, _, j) = call(app, "GET", &u, Some(t), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{j}");
+        j["count"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn documents_are_changed_together_or_not_at_all() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let post =
+            async |uri: &str, b: Value| call(&app, "POST", uri, Some(&t), Some(b), None).await;
+        let make = async |kind: &str, b: Value| -> i64 {
+            let (s, _, j) = post(&format!("/api/{kind}/"), b).await;
+            assert_eq!(s, StatusCode::CREATED, "{j}");
+            j["id"].as_i64().unwrap()
+        };
+        let docs: Vec<i64> = (1..=300).collect();
+        for id in &docs {
+            document(&st, *id, None, "text/plain", "same words").await;
+        }
+        let company = make("correspondents", json!({"name": "Bergwerk"})).await;
+        let tag = make("tags", json!({"name": "Winter"})).await;
+        let state = make("custom_fields", json!({"name": "State", "data_type": "select", "extra_data": {"select_options": ["Open", "Settled"]}})).await;
+        let memo = make(
+            "custom_fields",
+            json!({"name": "Memo", "data_type": "longtext"}),
+        )
+        .await;
+        let (_, _, f) = call(
+            &app,
+            "GET",
+            &format!("/api/custom_fields/{state}/"),
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
+        let settled = f["extra_data"]["select_options"][1]["id"].clone();
+        let bulk = async |method: &str, parameters: Value| {
+            let b = json!({"documents": docs, "method": method, "parameters": parameters});
+            post("/api/documents/bulk_edit/", b).await
+        };
+        for (method, p, words) in [
+            (
+                "set_correspondent",
+                json!({"correspondent": company}),
+                "Bergwerk",
+            ),
+            ("add_tag", json!({"tag": tag}), "Winter"),
+            (
+                "modify_custom_fields",
+                json!({"add_custom_fields": {(state.to_string()): settled}, "remove_custom_fields": []}),
+                "settled",
+            ),
+            // words on two lines are two words
+            (
+                "modify_custom_fields",
+                json!({"add_custom_fields": {(memo.to_string()): "first\nsecond"}, "remove_custom_fields": []}),
+                "second",
+            ),
+        ] {
+            assert_eq!(found(&app, &t, words).await, 0);
+            let (s, _, j) = bulk(method, p).await;
+            assert_eq!(
+                (s, j["affected_documents"].as_array().map(Vec::len)),
+                (StatusCode::OK, Some(300)),
+                "{j}"
+            );
+            assert_eq!(found(&app, &t, words).await, 300, "{words}");
+        }
+        // what is not there cannot be set, and one document of somebody else keeps all as they are
+        for (method, p) in [
+            ("set_correspondent", json!({"correspondent": 999})),
+            ("set_document_type", json!({"document_type": 999})),
+            ("add_tag", json!({"tag": 999})),
+            (
+                "modify_tags",
+                json!({"add_tags": [tag, 999], "remove_tags": []}),
+            ),
+            (
+                "modify_custom_fields",
+                json!({"add_custom_fields": {(memo.to_string()): "x", "999": "x"}, "remove_custom_fields": [state]}),
+            ),
+        ] {
+            let (s, _, j) = bulk(method, p).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{method}: {j}");
+        }
+        assert_eq!(found(&app, &t, "second+Bergwerk+Winter+settled").await, 300);
+        let (_, mine) = account(&app, &t, "meg", json!(["view_document", "change_document"])).await;
+        crate::sql::query("UPDATE documents SET owner_id = 1 WHERE id = 300")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        share(&st, "document", 300, 2, &["view"]).await;
+        let b = json!({"documents": docs, "method": "remove_tag", "parameters": {"tag": tag}});
+        let (s, _, _) = call(
+            &app,
+            "POST",
+            "/api/documents/bulk_edit/",
+            Some(&mine),
+            Some(b),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert_eq!(found(&app, &t, "Winter").await, 300);
+
+        // a label with a new name, and one that is gone
+        let u = format!("/api/correspondents/{company}/");
+        let (s, _, _) = call(
+            &app,
+            "PATCH",
+            &u,
+            Some(&t),
+            Some(json!({"name": "Steinbruch"})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            (
+                found(&app, &t, "Steinbruch").await,
+                found(&app, &t, "Bergwerk").await
+            ),
+            (300, 0)
+        );
+        let (s, _, _) = call(&app, "DELETE", &u, Some(&t), None, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(found(&app, &t, "Steinbruch").await, 0);
+
+        // the way to the trash, back, and for good
+        assert_eq!(bulk("delete", json!({})).await.0, StatusCode::OK);
+        assert_eq!(found(&app, &t, "same").await, 0);
+        let (s, _, _) = post(
+            "/api/trash/",
+            json!({"action": "restore", "documents": docs}),
+        )
+        .await;
+        assert_eq!((s, found(&app, &t, "same").await), (StatusCode::OK, 300));
+        let (s, _, _) = post("/api/trash/", json!({"action": "empty", "documents": docs})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "they are not in the trash");
+        bulk("delete", json!({})).await;
+        let (s, _, _) = post("/api/trash/", json!({"action": "empty"})).await;
+        let left: i64 = crate::sql::scalar(
+            "SELECT (SELECT count(*) FROM documents) + (SELECT count(*) FROM object_perms)",
+        )
+        .fetch_one(&st.pool)
+        .await
+        .unwrap();
+        assert_eq!((s, left), (StatusCode::OK, 0));
+    }
+
     #[tokio::test]
     async fn saved_view_delete_reports_what_it_did() {
         let (app, _st, _d) = app().await;

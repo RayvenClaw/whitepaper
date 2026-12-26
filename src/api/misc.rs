@@ -1807,47 +1807,38 @@ pub async fn trash_action(
         .fetch_all(&st.pool)
         .await?;
     }
-    // every given document must be in the trash
-    for id in &ids {
-        let in_trash: i64 = crate::sql::scalar(format!(
-            "SELECT count(*) FROM documents d WHERE d.id = ? AND d.deleted_at IS NOT NULL AND {}",
-            u.visible("document", "d")
+    // every given document must be in the trash, and one the user may do this to
+    let without = async |cond: &str| -> ApiResult<bool> {
+        Ok(crate::sql::scalar::<i64>(format!(
+            "SELECT count(*) FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = j.value AND d.deleted_at IS NOT NULL AND {cond})"
         ))
-        .bind(id)
+        .bind(id_list(&ids))
         .fetch_one(&st.pool)
-        .await?;
-        if in_trash == 0 {
-            errors.insert(
-                "documents".into(),
-                json!(["Some documents in the list have not yet been deleted."]),
-            );
-            break;
-        }
+        .await?
+            > 0)
+    };
+    if without(&u.visible("document", "d")).await? {
+        errors.insert(
+            "documents".into(),
+            json!(["Some documents in the list have not yet been deleted."]),
+        );
     }
     if !errors.is_empty() {
         return Err(ApiError::Fields(Value::Object(errors)));
     }
-    for id in &ids {
-        let can: i64 = crate::sql::scalar(format!(
-            "SELECT count(*) FROM documents d WHERE d.id = ? AND {allowed}"
-        ))
-        .bind(id)
-        .fetch_one(&st.pool)
-        .await?;
-        if can == 0 {
-            return Err(ApiError::forbidden());
-        }
+    if without(&allowed).await? {
+        return Err(ApiError::forbidden());
     }
-    for id in &ids {
-        if action == "restore" {
-            crate::sql::query("UPDATE documents SET deleted_at = NULL WHERE id = ?")
-                .bind(id)
-                .execute(&st.pool)
-                .await?;
-            crate::search::reindex_document(&st.pool, *id).await?;
-        } else {
-            crate::files::purge_document(&st, *id).await?;
-        }
+    if action == "restore" {
+        crate::sql::query(format!(
+            "UPDATE documents SET deleted_at = NULL WHERE id {IN_IDS}"
+        ))
+        .bind(id_list(&ids))
+        .execute(&st.pool)
+        .await?;
+        crate::search::reindex(&st.pool, &ids).await?;
+    } else {
+        crate::files::purge_documents(&st, &ids).await?;
     }
     Ok(Json(json!({"result": "OK", "doc_ids": ids})))
 }

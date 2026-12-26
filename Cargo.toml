@@ -50,6 +50,10 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 zstd = { version = "0.14.5", features = ["zstdmt"] }
 
+# The tests work on pictures: without this they take eight times as long.
+[profile.dev]
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 strip = true
