@@ -24,6 +24,7 @@ pub struct Entity {
     pub kind: &'static str, // permission/object type, e.g. "tag"
     pub extra: &'static [(&'static str, Ty)],
     pub doc_count_sql: &'static str, // expression over the `count_join` alias `c`
+    /// `{seen}` stands for the documents that count.
     pub count_join: &'static str,
     /// The documents that have it.
     documents: &'static str,
@@ -34,7 +35,7 @@ pub const TAGS: Entity = Entity {
     kind: "tag",
     extra: &[("color", Ty::Text), ("is_inbox_tag", Ty::Bool)],
     doc_count_sql: "coalesce(c.n, 0)",
-    count_join: "LEFT JOIN (SELECT dt.tag_id AS k, count(*) AS n FROM document_tags dt JOIN documents d ON d.id = dt.document_id WHERE d.deleted_at IS NULL GROUP BY dt.tag_id) c ON c.k = t.id",
+    count_join: "LEFT JOIN (SELECT tag_id AS k, count(*) AS n FROM document_tags WHERE document_id {seen} GROUP BY tag_id) c ON c.k = t.id",
     documents: "SELECT document_id FROM document_tags WHERE tag_id = ?",
 };
 pub const CORRESPONDENTS: Entity = Entity {
@@ -42,7 +43,7 @@ pub const CORRESPONDENTS: Entity = Entity {
     kind: "correspondent",
     extra: &[],
     doc_count_sql: "coalesce(c.n, 0)",
-    count_join: "LEFT JOIN (SELECT correspondent_id AS k, count(*) AS n, max(created) AS last FROM documents INDEXED BY documents_corr_created WHERE deleted_at IS NULL GROUP BY correspondent_id) c ON c.k = t.id",
+    count_join: "LEFT JOIN (SELECT correspondent_id AS k, count(*) AS n, max(created) AS last FROM documents d INDEXED BY documents_corr_created WHERE deleted_at IS NULL AND {seen} GROUP BY correspondent_id) c ON c.k = t.id",
     documents: "SELECT id FROM documents WHERE correspondent_id = ?",
 };
 pub const DOCUMENT_TYPES: Entity = Entity {
@@ -50,7 +51,7 @@ pub const DOCUMENT_TYPES: Entity = Entity {
     kind: "documenttype",
     extra: &[],
     doc_count_sql: "coalesce(c.n, 0)",
-    count_join: "LEFT JOIN (SELECT document_type_id AS k, count(*) AS n FROM documents INDEXED BY documents_type_live WHERE deleted_at IS NULL GROUP BY document_type_id) c ON c.k = t.id",
+    count_join: "LEFT JOIN (SELECT document_type_id AS k, count(*) AS n FROM documents d INDEXED BY documents_type_live WHERE deleted_at IS NULL AND {seen} GROUP BY document_type_id) c ON c.k = t.id",
     documents: "SELECT id FROM documents WHERE document_type_id = ?",
 };
 pub const STORAGE_PATHS: Entity = Entity {
@@ -58,7 +59,7 @@ pub const STORAGE_PATHS: Entity = Entity {
     kind: "storagepath",
     extra: &[("path", Ty::Text)],
     doc_count_sql: "coalesce(c.n, 0)",
-    count_join: "LEFT JOIN (SELECT storage_path_id AS k, count(*) AS n FROM documents INDEXED BY documents_path_live WHERE deleted_at IS NULL GROUP BY storage_path_id) c ON c.k = t.id",
+    count_join: "LEFT JOIN (SELECT storage_path_id AS k, count(*) AS n FROM documents d INDEXED BY documents_path_live WHERE deleted_at IS NULL AND {seen} GROUP BY storage_path_id) c ON c.k = t.id",
     documents: "SELECT id FROM documents WHERE storage_path_id = ?",
 };
 
@@ -134,7 +135,7 @@ impl Entity {
             u.changeable(self.kind, "t"),
             self.doc_count_sql,
             self.table,
-            self.count_join
+            self.counted(u)
         )
     }
 
@@ -232,7 +233,7 @@ impl Entity {
             crate::sql::scalar(format!(
                 "SELECT t.id FROM {} t {}{w} ORDER BY {}",
                 self.table,
-                self.count_join,
+                self.counted(u),
                 self.order(p)
             )),
             &qb.binds,
@@ -559,6 +560,22 @@ impl Entity {
             self.follow(st, self.documents(st, id).await?).await?;
         }
         self.get(st, u, id, false).await
+    }
+
+    /// Joins the number of documents with each label, of those `u` may see.
+    fn counted(&self, u: &AuthUser) -> String {
+        let seen = u.visible("document", "d");
+        let seen = match (self.kind, u.is_superuser) {
+            // most documents are not in the trash, so it is faster to leave those out that are
+            ("tag", true) => {
+                "NOT IN (SELECT id FROM documents WHERE deleted_at IS NOT NULL)".to_string()
+            }
+            ("tag", false) => {
+                format!("IN (SELECT d.id FROM documents d WHERE d.deleted_at IS NULL AND {seen})")
+            }
+            _ => seen,
+        };
+        self.count_join.replace("{seen}", &seen)
     }
 
     async fn documents(&self, st: &AppState, id: i64) -> ApiResult<Vec<i64>> {

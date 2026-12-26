@@ -216,56 +216,76 @@ pub async fn list(
         join_binds.push(Bind::Text(q.clone()));
     }
     let where_sql = dq.qb.where_sql();
-    let mut binds = join_binds.clone();
+    let mut binds = join_binds;
     binds.extend(dq.qb.binds.clone());
-    let count: i64 = bind_scalar(
-        crate::sql::scalar(format!("SELECT count(*) FROM documents d{join}{where_sql}")),
-        &binds,
-    )
-    .fetch_one(&st.pool)
-    .await?;
     // `all` is deprecated in API v10; building it for huge result sets dominates the request time, so v10
     // omits it above ALL_LIMIT results (see compat-exceptions.md). Older versions always get it.
     const ALL_LIMIT: i64 = 10_000;
-    let mut sorted = format!(
-        "SELECT d.id FROM documents d{join}{where_sql} ORDER BY {}",
-        dq.order
-    );
-    let short = ver.0 >= 10 && count > ALL_LIMIT;
-    if short {
-        sorted.push_str(&format!(" LIMIT {} OFFSET {}", pg.size, pg.skip()));
-    }
-    let mut ids: Vec<i64> = bind_scalar(crate::sql::scalar(sorted), &binds)
-        .fetch_all(&st.pool)
-        .await?;
-    let all = if short {
-        vec![]
+    let mut ids: Vec<i64>;
+    let mut scores: HashMap<i64, f64> = HashMap::new();
+    let (count, short);
+    if dq.fts.is_some() {
+        // a search has to go through all it finds in any case, and that is the slow part: once is enough
+        let sql = format!(
+            "SELECT d.id, s.score FROM documents d{join}{where_sql} ORDER BY {}",
+            dq.order
+        );
+        let rows = bind_all(crate::sql::query(sql), &binds)
+            .fetch_all(&st.pool)
+            .await?;
+        ids = rows.iter().map(|r| r.get(0)).collect();
+        for r in rows.iter().skip(pg.skip() as usize).take(pg.size as usize) {
+            scores.insert(r.get(0), r.get(1));
+        }
+        count = ids.len() as i64;
+        short = false;
     } else {
+        count = bind_scalar(
+            crate::sql::scalar::<i64>(format!("SELECT count(*) FROM documents d{where_sql}")),
+            &binds,
+        )
+        .fetch_one(&st.pool)
+        .await?;
+        short = ver.0 >= 10 && count > ALL_LIMIT;
+        let mut sorted = format!(
+            "SELECT d.id FROM documents d{where_sql} ORDER BY {}",
+            dq.order
+        );
+        if short {
+            sorted.push_str(&format!(" LIMIT {} OFFSET {}", pg.size, pg.skip()));
+        }
+        ids = bind_scalar(crate::sql::scalar(sorted), &binds)
+            .fetch_all(&st.pool)
+            .await?;
+    }
+    let mut all = vec![];
+    if !short {
         let page = ids.iter().skip(pg.skip() as usize).take(pg.size as usize);
         let page = page.copied().collect();
-        std::mem::replace(&mut ids, page)
-    };
+        all = std::mem::replace(&mut ids, page);
+        if ver.0 >= 10 && count > ALL_LIMIT {
+            all.clear();
+        }
+    }
     // sorting only the ids and then reading the documents of this page is many times faster than sorting whole
     // documents with their text
     let rows = rows_in_order(&st, &ids).await?;
     let mut hits = HashMap::new();
     if let (Some(q), false) = (&dq.fts, rows.is_empty()) {
         let sql = format!(
-            "SELECT rowid, snippet(documents_fts, 1, '<span class=\"match\">', '</span>', ' ... ', 12) AS hl, bm25(documents_fts, 10.0, 1.0, 4.0, 3.0, 3.0, 2.0, 1.0) AS score FROM documents_fts WHERE documents_fts MATCH ? AND rowid {IN_IDS}"
+            "SELECT rowid, snippet(documents_fts, 1, '<span class=\"match\">', '</span>', ' ... ', 12) AS hl FROM documents_fts WHERE documents_fts MATCH ? AND rowid {IN_IDS}"
         );
-        let mut rank = pg.skip();
-        let mut by_id: HashMap<i64, (String, f64)> = HashMap::new();
+        let mut found: HashMap<i64, String> = HashMap::new();
         for r in crate::sql::query(&sql)
             .bind(q.as_str())
             .bind(id_list(&ids))
             .fetch_all(&st.pool)
             .await?
         {
-            by_id.insert(r.get(0), (r.get(1), r.get(2)));
+            found.insert(r.get(0), r.get(1));
         }
-        for id in &ids {
-            rank += 1;
-            if let Some((hl, score)) = by_id.get(id) {
+        for (rank, id) in (pg.skip() + 1..).zip(&ids) {
+            if let (Some(hl), Some(score)) = (found.remove(id), scores.get(id)) {
                 hits.insert(
                     *id,
                     json!({"score": -score, "highlights": hl, "note_highlights": Value::Null, "rank": rank}),

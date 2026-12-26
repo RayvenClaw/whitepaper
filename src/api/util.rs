@@ -45,14 +45,9 @@ impl Qb {
         }
     }
     pub fn in_list(&mut self, col: &str, ids: &[i64], negate: bool) {
-        if ids.is_empty() {
-            self.push(if negate { "1=1" } else { "1=0" }, vec![]);
-            return;
-        }
-        let ph = vec!["?"; ids.len()].join(",");
         self.push(
-            format!("{col} {}IN ({ph})", if negate { "NOT " } else { "" }),
-            ids.iter().map(|i| Bind::Int(*i)).collect(),
+            format!("{col} {}{IN_IDS}", if negate { "NOT " } else { "" }),
+            vec![Bind::Text(id_list(ids))],
         );
     }
 }

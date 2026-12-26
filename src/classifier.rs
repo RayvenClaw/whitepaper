@@ -34,7 +34,7 @@ const READ: usize = 30_000;
 const BATCH: i64 = 200;
 /// What is learned from: documents somebody has gone through. Those still in the inbox have the labels this very
 /// classifier gave them; it would only learn its own mistakes.
-const LEARNED: &str = "d.deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM document_tags x JOIN tags t ON t.id = x.tag_id WHERE x.document_id = d.id AND t.is_inbox_tag = 1)";
+const LEARNED: &str = "d.deleted_at IS NULL AND d.id NOT IN (SELECT document_id FROM document_tags WHERE tag_id IN (SELECT id FROM tags WHERE is_inbox_tag = 1))";
 
 fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())

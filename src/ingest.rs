@@ -176,7 +176,11 @@ async fn maintenance(st: AppState) {
         if let Err(e) = classifier::maybe_train(&st.pool).await {
             tracing::warn!("classifier training failed: {e:#}");
         }
-        let _ = crate::files::purge_expired_trash(&st).await;
+        if let Err(e) = crate::files::purge_expired_trash(&st).await {
+            tracing::warn!("cannot empty the trash: {e:#}");
+        }
+        // lets SQLite learn how the data is spread, where that has changed much; mostly there is nothing to do
+        let _ = crate::sql::query("PRAGMA optimize").execute(&st.pool).await;
         tokio::time::sleep(Duration::from_secs(300)).await;
     }
 }

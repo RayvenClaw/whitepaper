@@ -136,23 +136,15 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
             "archive_serial_number__lt" => qb.push("d.archive_serial_number < ?", vec![Bind::Int(v.parse().unwrap_or(0))]),
             "archive_serial_number__lte" => qb.push("d.archive_serial_number <= ?", vec![Bind::Int(v.parse().unwrap_or(0))]),
             "archive_serial_number__isnull" => qb.push(format!("d.archive_serial_number IS {}NULL", if matches!(v.as_str(), "true" | "1" | "True") { "" } else { "NOT " }), vec![]),
-            "tags__id__all" => for t in ids() { qb.push("EXISTS (SELECT 1 FROM document_tags x WHERE x.document_id = d.id AND x.tag_id = ?)", vec![Bind::Int(t)]) },
+            "tags__id__all" => for t in ids() { qb.push("d.id IN (SELECT document_id FROM document_tags WHERE tag_id = ?)", vec![Bind::Int(t)]) },
             "tags__id" | "tags__id__in" => {
-                let ids = ids();
-                if ids.is_empty() { qb.push("1=0", vec![]) } else {
-                    let ph = vec!["?"; ids.len()].join(",");
-                    qb.push(format!("EXISTS (SELECT 1 FROM document_tags x WHERE x.document_id = d.id AND x.tag_id IN ({ph}))"), ids.into_iter().map(Bind::Int).collect());
-                }
+                qb.push(format!("d.id IN (SELECT document_id FROM document_tags WHERE tag_id {IN_IDS})"), vec![Bind::Text(id_list(&ids()))]);
             }
             "tags__id__none" => {
-                let ids = ids();
-                if !ids.is_empty() {
-                    let ph = vec!["?"; ids.len()].join(",");
-                    qb.push(format!("NOT EXISTS (SELECT 1 FROM document_tags x WHERE x.document_id = d.id AND x.tag_id IN ({ph}))"), ids.into_iter().map(Bind::Int).collect());
-                }
+                qb.push(format!("d.id NOT IN (SELECT document_id FROM document_tags WHERE tag_id {IN_IDS})"), vec![Bind::Text(id_list(&ids()))]);
             }
             "is_tagged" => qb.push(format!("{}EXISTS (SELECT 1 FROM document_tags x WHERE x.document_id = d.id)", if matches!(v.as_str(), "true" | "1" | "True") { "" } else { "NOT " }), vec![]),
-            "is_in_inbox" => qb.push(format!("{}EXISTS (SELECT 1 FROM document_tags x JOIN tags t ON t.id = x.tag_id WHERE x.document_id = d.id AND t.is_inbox_tag = 1)", if matches!(v.as_str(), "true" | "1" | "True") { "" } else { "NOT " }), vec![]),
+            "is_in_inbox" => qb.push(format!("d.id {}IN (SELECT document_id FROM document_tags WHERE tag_id IN (SELECT id FROM tags WHERE is_inbox_tag = 1))", if matches!(v.as_str(), "true" | "1" | "True") { "" } else { "NOT " }), vec![]),
             "tags__name__icontains" | "tags__name__iexact" | "tags__name__istartswith" => {
                 let like = match k { "tags__name__iexact" => like_escape(v), "tags__name__istartswith" => format!("{}%", like_escape(v)), _ => format!("%{}%", like_escape(v)) };
                 qb.push("EXISTS (SELECT 1 FROM document_tags x JOIN tags t ON t.id = x.tag_id WHERE x.document_id = d.id AND t.name LIKE ? ESCAPE '\\')", vec![Bind::Text(like)]);
@@ -171,18 +163,10 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
             "has_custom_fields" => qb.push(format!("{}EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id)", if matches!(v.as_str(), "true" | "1" | "True") { "" } else { "NOT " }), vec![]),
             "custom_fields__id__all" => for f in ids() { qb.push("EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id = ?)", vec![Bind::Int(f)]) },
             "custom_fields__id__in" => {
-                let ids = ids();
-                if ids.is_empty() { qb.push("1=0", vec![]) } else {
-                    let ph = vec!["?"; ids.len()].join(",");
-                    qb.push(format!("EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id IN ({ph}))"), ids.into_iter().map(Bind::Int).collect());
-                }
+                qb.push(format!("EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id {IN_IDS})"), vec![Bind::Text(id_list(&ids()))]);
             }
             "custom_fields__id__none" => {
-                let ids = ids();
-                if !ids.is_empty() {
-                    let ph = vec!["?"; ids.len()].join(",");
-                    qb.push(format!("NOT EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id IN ({ph}))"), ids.into_iter().map(Bind::Int).collect());
-                }
+                qb.push(format!("NOT EXISTS (SELECT 1 FROM custom_field_instances x WHERE x.document_id = d.id AND x.field_id {IN_IDS})"), vec![Bind::Text(id_list(&ids()))]);
             }
             "custom_field_query" => {
                 if let Ok(j) = serde_json::from_str::<Value>(v) {
