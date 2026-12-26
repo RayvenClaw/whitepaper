@@ -507,19 +507,8 @@ fn rotate_thumb(st: &AppState, id: i64, degrees: i64) {
             270 => img.rotate270(),
             _ => img,
         };
-        let rgb = r.to_rgb8();
-        let mut buf = vec![];
-        use image::ImageEncoder;
-        if image::codecs::webp::WebPEncoder::new_lossless(&mut buf)
-            .write_image(
-                rgb.as_raw(),
-                rgb.width(),
-                rgb.height(),
-                image::ExtendedColorType::Rgb8,
-            )
-            .is_ok()
-        {
-            let _ = std::fs::write(p, buf);
+        if let Ok(b) = crate::thumbs::file(&r) {
+            let _ = std::fs::write(p, b);
         }
     }
 }

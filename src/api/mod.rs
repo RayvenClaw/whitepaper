@@ -1741,6 +1741,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn somebody_is_always_left_who_manages_users() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let patch = async |id: i64, b: Value| {
+            let u = format!("/api/users/{id}/");
+            call(&app, "PATCH", &u, Some(&t), Some(b), None).await
+        };
+        for b in [
+            json!({"is_active": false}),
+            json!({"is_superuser": false, "email": "a@example.org"}),
+        ] {
+            let (s, _, j) = patch(1, b).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+        }
+        let (s, _, _) = call(&app, "DELETE", "/api/users/1/", Some(&t), None, None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let (_, _, me) = call(&app, "GET", "/api/users/1/", Some(&t), None, None).await;
+        assert_eq!(
+            (&me["email"], &me["is_superuser"]),
+            (&json!(""), &json!(true)),
+            "nothing was changed"
+        );
+
+        let (meg, mine) = account(&app, &t, "meg", json!(["view_document"])).await;
+        for name in [" ", "", "a b", "x\ny", &"n".repeat(151)] {
+            let (s, _, j) = patch(meg, json!({"username": name, "first_name": "X"})).await;
+            assert_eq!(
+                (s, j["username"].is_array()),
+                (StatusCode::BAD_REQUEST, true),
+                "{name:?}: {j}"
+            );
+        }
+        let (s, _, j) = patch(meg, json!({"username": "Jürgen.m+1@home", "groups": [99]})).await;
+        assert_eq!(
+            (s, j["groups"].is_array()),
+            (StatusCode::BAD_REQUEST, true),
+            "{j}"
+        );
+        let (_, _, j) = call(
+            &app,
+            "GET",
+            &format!("/api/users/{meg}/"),
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            (&j["username"], &j["first_name"]),
+            (&json!("meg"), &json!("")),
+            "all or nothing"
+        );
+        let (s, _, _) = patch(
+            meg,
+            json!({"username": "Jürgen.m+1@home", "is_superuser": true}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // now there are two
+        assert_eq!(
+            patch(1, json!({"is_superuser": false})).await.0,
+            StatusCode::OK
+        );
+
+        // where things are on the server, and labels one may not see, are not for everybody
+        let status = async |t: &str| call(&app, "GET", "/api/status/", Some(t), None, None).await;
+        let (s, _, j) = status(&mine).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            j["storage"]["total"].as_u64().unwrap() > j["storage"]["available"].as_u64().unwrap()
+        );
+        let (_, theirs) = account(&app, &mine, "ann", json!(["view_document", "view_tag"])).await;
+        assert_eq!(status(&theirs).await.0, StatusCode::FORBIDDEN);
+        crate::sql::query("INSERT INTO tags (id, name, \"match\", matching_algorithm, owner_id) VALUES (71, 'open', 'garden', 1, NULL), (72, 'secret', 'garden', 1, 1)")
+            .execute(&st.pool).await.unwrap();
+        document(&st, 7, None, "text/plain", "in the garden").await;
+        let (_, _, j) = call(
+            &app,
+            "GET",
+            "/api/documents/7/suggestions/",
+            Some(&theirs),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(j["tags"], json!([71]));
+    }
+
+    #[tokio::test]
     async fn every_error_is_json_and_a_form_signs_in() {
         let (app, _st, _d) = app().await;
         let t = login(&app).await;
@@ -1955,6 +2044,17 @@ mod tests {
                 "modify_custom_fields",
                 json!({"add_custom_fields": {(memo.to_string()): "first\nsecond"}, "remove_custom_fields": []}),
                 "second",
+            ),
+            // either way of writing it finds the other
+            (
+                "modify_custom_fields",
+                json!({"add_custom_fields": {(memo.to_string()): "Hauptstraße"}, "remove_custom_fields": []}),
+                "HAUPTSTRASSE",
+            ),
+            (
+                "modify_custom_fields",
+                json!({"add_custom_fields": {(memo.to_string()): "Fussweg second"}, "remove_custom_fields": []}),
+                "fu%C3%9Fweg",
             ),
         ] {
             assert_eq!(found(&app, &t, words).await, 0);

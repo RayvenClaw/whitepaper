@@ -176,7 +176,7 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
             }
             "text" | "title_search" => {
                 // plain words: every word must occur (title only for `title_search`)
-                let words: Vec<String> = v.split_whitespace().filter(|w| !w.is_empty()).map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
+                let words: Vec<String> = crate::search::words(v).collect();
                 if words.is_empty() { continue; }
                 let col = if k == "title_search" { "title : " } else { "{title content} : " };
                 let expr = words.iter().map(|w| format!("{col}{w}")).collect::<Vec<_>>().join(" AND ");

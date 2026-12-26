@@ -1,5 +1,6 @@
 //! Ingestion: persistent task queue, extraction/OCR pipeline, matching, consume-directory watcher.
 use crate::{
+    api::util::{IN_IDS, id_list},
     classifier,
     clean::{self, Look},
     crops::{self, Chosen},
@@ -8,6 +9,7 @@ use crate::{
     pdfgen::{self, PdfPage},
     sheet::{self, Corners},
     state::AppState,
+    thumbs,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use image::{DynamicImage, ImageDecoder};
@@ -172,6 +174,9 @@ pub async fn recover(st: &AppState) -> Result<()> {
 }
 
 async fn maintenance(st: AppState) {
+    if let Err(e) = thumbs::shrink(&st).await {
+        tracing::warn!("cannot make the thumbnails smaller: {e:#}");
+    }
     loop {
         if let Err(e) = classifier::maybe_train(&st.pool).await {
             tracing::warn!("classifier training failed: {e:#}");
@@ -997,29 +1002,33 @@ fn date_of(text: &str) -> Option<chrono::NaiveDate> {
 // ---- matching ------------------------------------------------------------------------------------------------------------------
 async fn match_ids(st: &AppState, table: &str, text: &str) -> Result<Vec<i64>> {
     let rows = crate::sql::query(format!("SELECT id, \"match\", matching_algorithm, is_insensitive FROM {table} WHERE matching_algorithm BETWEEN 1 AND 5")).fetch_all(&st.pool).await?;
-    let sample: String = text.chars().take(200_000).collect();
-    Ok(rows
-        .iter()
-        .filter(|r| {
-            let alg: i64 = r.get("matching_algorithm");
-            let t = if alg == matching::FUZZY {
-                &sample[..sample
-                    .char_indices()
-                    .nth(8000)
-                    .map(|(i, _)| i)
-                    .unwrap_or(sample.len())]
-            } else {
-                &sample[..]
-            };
-            matching::matches(
-                alg,
-                r.get::<&str, _>("match"),
-                r.get::<i64, _>("is_insensitive") != 0,
-                t,
-            )
-        })
-        .map(|r| r.get("id"))
-        .collect())
+    // of long documents the rules see the beginning
+    let end = text
+        .char_indices()
+        .nth(200_000)
+        .map_or(text.len(), |(i, _)| i);
+    let text = text[..end].to_string();
+    // that can take a while with many rules, and is not to hold up others
+    Ok(tokio::task::spawn_blocking(move || {
+        let start = text.char_indices().nth(8000).map_or(text.len(), |(i, _)| i);
+        rows.iter()
+            .filter(|r| {
+                let alg: i64 = r.get("matching_algorithm");
+                matching::matches(
+                    alg,
+                    r.get::<&str, _>("match"),
+                    r.get::<i64, _>("is_insensitive") != 0,
+                    if alg == matching::FUZZY {
+                        &text[..start]
+                    } else {
+                        &text
+                    },
+                )
+            })
+            .map(|r| r.get("id"))
+            .collect()
+    })
+    .await?)
 }
 
 pub struct Assigned {
@@ -1063,7 +1072,7 @@ pub async fn assign(st: &AppState, text: &str) -> Result<Assigned> {
     })
 }
 
-pub async fn suggest(st: &AppState, text: &str) -> Result<Value> {
+pub async fn suggest(st: &AppState, u: &crate::auth::AuthUser, text: &str) -> Result<Value> {
     let pred = classifier::predict(text);
     let mut c = match_ids(st, "correspondents", text).await?;
     c.extend(pred.correspondent);
@@ -1073,9 +1082,20 @@ pub async fn suggest(st: &AppState, text: &str) -> Result<Value> {
     s.extend(pred.storage_path);
     let mut t = match_ids(st, "tags", text).await?;
     t.extend(pred.tags);
-    for v in [&mut c, &mut d, &mut s, &mut t] {
-        v.sort_unstable();
-        v.dedup();
+    for (v, table, kind) in [
+        (&mut c, "correspondents", "correspondent"),
+        (&mut d, "document_types", "documenttype"),
+        (&mut s, "storage_paths", "storagepath"),
+        (&mut t, "tags", "tag"),
+    ] {
+        // sorted, each once, and only those the user knows of
+        *v = crate::sql::scalar(format!(
+            "SELECT l.id FROM {table} l WHERE l.id {IN_IDS} AND {} ORDER BY l.id",
+            u.visible(kind, "l")
+        ))
+        .bind(id_list(v))
+        .fetch_all(&st.pool)
+        .await?;
     }
     let mut dates: Vec<String> = find_dates(text)
         .into_iter()
@@ -1276,15 +1296,7 @@ async fn store_document(
         if let Some(t) = &ex.thumb {
             tokio::fs::create_dir_all(st.cfg.thumbs_dir()).await?;
             let tp = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
-            let img = t.to_rgb8();
-            let mut buf = vec![];
-            image::codecs::webp::WebPEncoder::new_lossless(&mut buf).encode(
-                img.as_raw(),
-                img.width(),
-                img.height(),
-                image::ExtendedColorType::Rgb8,
-            )?;
-            crate::files::replace(tp, buf).await?;
+            crate::files::replace(tp, thumbs::file(t)?).await?;
         }
         crate::sql::query("UPDATE documents SET filename = ?, archive_filename = ? WHERE id = ?")
             .bind(&orig_name)
@@ -1356,16 +1368,9 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
         archive = None;
     }
     if let Some(t) = &ex.thumb {
-        let img = t.to_rgb8();
-        let mut buf = vec![];
-        image::codecs::webp::WebPEncoder::new_lossless(&mut buf).encode(
-            img.as_raw(),
-            img.width(),
-            img.height(),
-            image::ExtendedColorType::Rgb8,
-        )?;
         tokio::fs::create_dir_all(st.cfg.thumbs_dir()).await?;
-        crate::files::replace(st.cfg.thumbs_dir().join(format!("{id:07}.webp")), buf).await?;
+        let file = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
+        crate::files::replace(file, thumbs::file(t)?).await?;
     }
     let sum = |b: &[u8]| crate::enc::hex(Sha256::digest(b));
     let archive_sum = ex.archive.as_deref().map(sum);

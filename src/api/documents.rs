@@ -919,7 +919,7 @@ pub async fn suggestions(
     u.require("view_document")?;
     let r = load_row(&st, &u, id, false).await?;
     let text: String = r.get("content");
-    let s = crate::ingest::suggest(&st, &text).await?;
+    let s = crate::ingest::suggest(&st, &u, &text).await?;
     Ok(Json(s))
 }
 

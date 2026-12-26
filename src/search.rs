@@ -65,8 +65,31 @@ pub async fn rebuild_all(pool: &Pool) -> anyhow::Result<usize> {
     Ok(ids.len())
 }
 
+/// The words of a plain text, each as a term for the index.
+pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split_whitespace().map(|w| either(w, ""))
+}
+
 fn quote(term: &str) -> String {
     format!("\"{}\"", term.replace('"', "\"\""))
+}
+
+/// A term as people write it: "Strasse" is also meant to find "Straße", and the other way round. The index takes away the
+/// marks of all other letters by itself.
+fn either(term: &str, ending: &str) -> String {
+    let with = |t: &str| format!("{}{ending}", quote(t));
+    let small = term.to_lowercase();
+    let mut all = vec![with(term)];
+    if small.contains('ß') {
+        all.push(with(&small.replace('ß', "ss")));
+    }
+    if small.contains("ss") {
+        all.push(with(&small.replace("ss", "ß")));
+    }
+    match all.len() {
+        1 => all.remove(0),
+        _ => format!("({})", all.join(" OR ")),
+    }
 }
 
 /// Translate a user query (phrases, AND/OR/NOT, `prefix*`, `field:term`) into an FTS5 MATCH expression.
@@ -147,10 +170,7 @@ pub fn to_fts_query(q: &str) -> Option<String> {
         if core.trim().is_empty() {
             continue;
         }
-        let mut expr = quote(core.trim());
-        if prefix {
-            expr.push('*');
-        }
+        let mut expr = either(core.trim(), if prefix { "*" } else { "" });
         if let Some(f) = field {
             expr = format!("{f} : {expr}");
         }
@@ -245,6 +265,10 @@ mod tests {
         assert_eq!(
             to_fts_query("title:report NOT draft").unwrap(),
             "title : \"report\" AND NOT \"draft\"".replace("AND NOT", "NOT")
+        );
+        assert_eq!(
+            to_fts_query("title:straße* Fuss").unwrap(),
+            "title : (\"straße\"* OR \"strasse\"*) AND (\"Fuss\" OR \"fuß\")"
         );
         // user input can never inject FTS syntax
         assert_eq!(to_fts_query("a\" OR \"b").unwrap(), "\"a\"\"\" OR \"b\"");

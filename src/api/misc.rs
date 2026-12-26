@@ -162,7 +162,10 @@ pub async fn generate_token(
 
 // ---- status / statistics / ui settings -----------------------------------------------------
 pub async fn status(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
-    let _ = u;
+    // where things are on the server is nothing for everybody
+    if !u.is_staff && !u.is_superuser {
+        return Err(ApiError::forbidden());
+    }
     let classifier: Option<String> =
         crate::sql::scalar("SELECT trained FROM classifier_model WHERE id = 1")
             .fetch_optional(&st.pool)
@@ -186,30 +189,12 @@ pub async fn status(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<V
     })))
 }
 
+/// Bytes in total, and those still free for us.
 fn disk_space(p: &std::path::Path) -> (u64, u64) {
-    let out = std::process::Command::new("df")
-        .arg("-Pk")
-        .arg(if p.exists() {
-            p
-        } else {
-            std::path::Path::new(".")
-        })
-        .output()
-        .ok();
-    out.and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| {
-            let l = s
-                .lines()
-                .nth(1)?
-                .split_whitespace()
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            Some((
-                l.get(1)?.parse::<u64>().ok()? * 1024,
-                l.get(3)?.parse::<u64>().ok()? * 1024,
-            ))
-        })
-        .unwrap_or((0, 0))
+    match rustix::fs::statvfs(p) {
+        Ok(s) => (s.f_blocks * s.f_frsize, s.f_bavail * s.f_frsize),
+        Err(_) => (0, 0),
+    }
 }
 
 pub async fn statistics(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
@@ -514,13 +499,73 @@ fn new_password(b: &Value) -> Option<&str> {
         .as_str()
         .filter(|p| !p.is_empty() && !p.starts_with("***"))
 }
+/// The rule of Django, and so of paperless-ngx.
+fn check_username(name: &str) -> ApiResult<()> {
+    let ok = |c: char| c.is_alphanumeric() || "@.+-_".contains(c);
+    if name.chars().count() > 150 {
+        return Err(ApiError::field(
+            "username",
+            "Ensure this field has no more than 150 characters.",
+        ));
+    }
+    if name.is_empty() || !name.chars().all(ok) {
+        return Err(ApiError::field(
+            "username",
+            "Enter a valid username. This value may contain only letters, numbers, and @/./+/-/_ characters.",
+        ));
+    }
+    Ok(())
+}
+
+/// Somebody has to be left who can manage users: without, only the server's console would help.
+async fn guard_last_superuser(st: &AppState, id: i64) -> ApiResult<()> {
+    let left: i64 = crate::sql::scalar(
+        "SELECT count(*) FROM users WHERE is_superuser = 1 AND is_active = 1 AND id != ?",
+    )
+    .bind(id)
+    .fetch_one(&st.pool)
+    .await?;
+    let own: i64 = crate::sql::scalar(
+        "SELECT count(*) FROM users WHERE is_superuser = 1 AND is_active = 1 AND id = ?",
+    )
+    .bind(id)
+    .fetch_one(&st.pool)
+    .await?;
+    if own > 0 && left == 0 {
+        return Err(ApiError::bad(
+            "This is the only active superuser. Make another account superuser first.",
+        ));
+    }
+    Ok(())
+}
+
 async fn apply_user(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
+    let now: String = crate::sql::scalar("SELECT username FROM users WHERE id = ?")
+        .bind(id)
+        .fetch_one(&st.pool)
+        .await?;
+    let name = b["username"].as_str().filter(|n| *n != now);
+    if let Some(n) = name {
+        check_username(n)?;
+    }
+    if b["is_active"] == false || b["is_superuser"] == false {
+        guard_last_superuser(st, id).await?;
+    }
+    let password = match new_password(b) {
+        Some(pw) => {
+            super::account::validate_new_password(pw, name.unwrap_or(&now))?;
+            Some(auth::hash_password(pw)?)
+        }
+        None => None,
+    };
+    // all or nothing
+    let mut tx = st.pool.begin().await?;
     for f in ["email", "first_name", "last_name"] {
         if let Some(v) = b[f].as_str() {
             crate::sql::query(format!("UPDATE users SET {f} = ? WHERE id = ?"))
                 .bind(v)
                 .bind(id)
-                .execute(&st.pool)
+                .execute(&mut *tx)
                 .await?;
         }
     }
@@ -529,59 +574,59 @@ async fn apply_user(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
             crate::sql::query(format!("UPDATE users SET {f} = ? WHERE id = ?"))
                 .bind(v as i64)
                 .bind(id)
-                .execute(&st.pool)
+                .execute(&mut *tx)
                 .await?;
         }
     }
-    if let Some(v) = b["username"].as_str() {
+    if let Some(n) = name {
         crate::sql::query("UPDATE users SET username = ? WHERE id = ?")
-            .bind(v)
+            .bind(n)
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| {
                 ApiError::field("username", "A user with that username already exists.")
             })?;
     }
-    if let Some(pw) = new_password(b) {
-        {
-            let name: String = crate::sql::scalar("SELECT username FROM users WHERE id = ?")
-                .bind(id)
-                .fetch_one(&st.pool)
-                .await?;
-            super::account::validate_new_password(pw, &name)?;
-        }
+    if let Some(hash) = password {
         crate::sql::query("UPDATE users SET password_hash = ? WHERE id = ?")
-            .bind(auth::hash_password(pw)?)
+            .bind(hash)
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await?;
         // an administrator resetting a password signs the user out everywhere
         crate::sql::query("DELETE FROM sessions WHERE user_id = ?")
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await?;
     }
     if let Some(p) = b["user_permissions"].as_array() {
         crate::sql::query("UPDATE users SET permissions = ? WHERE id = ?")
             .bind(Value::Array(p.clone()).to_string())
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await?;
     }
     if let Some(g) = b["groups"].as_array() {
         crate::sql::query("DELETE FROM user_groups WHERE user_id = ?")
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await?;
         for gid in g.iter().filter_map(|x| x.as_i64()) {
             crate::sql::query("INSERT OR IGNORE INTO user_groups (user_id, group_id) VALUES (?,?)")
                 .bind(id)
                 .bind(gid)
-                .execute(&st.pool)
-                .await?;
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| {
+                    ApiError::field(
+                        "groups",
+                        &format!("Invalid pk \"{gid}\" - object does not exist."),
+                    )
+                })?;
         }
     }
+    tx.commit().await?;
     Ok(())
 }
 pub async fn users_create(
@@ -599,6 +644,7 @@ pub async fn users_create(
         .as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::field("password", "This field is required."))?;
+    check_username(un)?;
     super::account::validate_new_password(pw, un)?;
     let id = auth::create_user(&st.pool, un, pw, false)
         .await
@@ -632,6 +678,7 @@ pub async fn users_delete(
 ) -> ApiResult<StatusCode> {
     u.require("delete_user")?;
     guard_escalation(&st, &u, Some(id), &Value::Null).await?;
+    guard_last_superuser(&st, id).await?;
     crate::sql::query("DELETE FROM users WHERE id = ?")
         .bind(id)
         .execute(&st.pool)

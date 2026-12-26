@@ -41,6 +41,7 @@ mod serve;
 mod sheet;
 mod sql;
 mod state;
+mod thumbs;
 mod ui;
 mod unzip;
 mod version;

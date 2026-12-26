@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && node scripts/check-size.mjs",
+    "build": "tsc --noEmit && vite build && node scripts/check-size.mjs && node scripts/compress.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "lint": "biome check"
