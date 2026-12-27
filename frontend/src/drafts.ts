@@ -13,7 +13,7 @@ export interface Draft {
 }
 export const EMPTY: Draft = { title: "", text: "", recipient: "", placeDate: "" };
 const KINDS: Kind[] = ["memo", "letter"];
-/** Until version 0.9.1 all who used this browser had the same. */
+/** Until version 0.11.1 all who used this browser had the same. */
 const oldKey = (k: Kind) => `whitepaper-draft-${k}`;
 const key = (k: Kind) => `whitepaper-draft-${me.value?.user.id}-${k}`;
 

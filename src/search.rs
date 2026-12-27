@@ -96,7 +96,7 @@ pub fn with_split_words(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Up to version 0.9.1 words split at the end of a line were in the index as two. Indexes those documents again.
+/// Up to version 0.11.1 words split at the end of a line were in the index as two. Indexes those documents again.
 pub async fn index_split_words(pool: &Pool) -> anyhow::Result<()> {
     let ids: Vec<i64> = crate::sql::scalar(
         "SELECT id FROM documents WHERE deleted_at IS NULL AND length(with_split_words(content)) != length(content)",

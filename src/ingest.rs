@@ -217,7 +217,7 @@ async fn read_missing_pages(st: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// Up to version 0.9.1 the words of PDFs were strung together without a look at where they are, and pages without text were
+/// Up to version 0.11.1 the words of PDFs were strung together without a look at where they are, and pages without text were
 /// left out if another page had some. Reads those files again, but leaves alone what somebody has corrected since.
 pub async fn read_texts_again(st: &AppState) -> Result<()> {
     let can_ocr = st.cfg.ocr_mode() == crate::config::OcrMode::Skip && engine(st).is_some();

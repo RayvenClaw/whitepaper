@@ -193,7 +193,7 @@ pub fn packed(mut doc: Document) -> Result<Vec<u8>> {
 /// What the font is called on the pages.
 pub const FONT: &str = "BlankText";
 
-/// The text up to version 0.9.1 this program put over scans, which had no spaces and guessed how wide the words are, so
+/// The text up to version 0.11.1 this program put over scans, which had no spaces and guessed how wide the words are, so
 /// that other programs read some of them as one. `None` for any other page.
 pub fn old_layer(doc: &Document, page: ObjectId) -> Option<String> {
     let fonts = doc.get_page_fonts(page).ok()?;
