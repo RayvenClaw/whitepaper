@@ -13,7 +13,7 @@ FROM debian:trixie-slim AS pdfium
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /pdfium
-# a pinned release checked against its SHA-256, the same one as in docker/dev.Dockerfile and docker/mobile.Dockerfile; with the licences of what is in it
+# a pinned release checked against its SHA-256, the same one as in docker/dev.Dockerfile and docker/mobile.Dockerfile; with the licences of what is in it, and what it was built from
 RUN set -eu; \
     case "$TARGETARCH" in \
       arm64) arch=arm64 sum=5acb4dcb2110d5e9fbaea2c8ce2b604418e3ad3a2ca56802a880ae47856d3f4a;; \
@@ -21,7 +21,7 @@ RUN set -eu; \
     esac; \
     curl -fsSL --retry 3 -o p.tgz "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8218/pdfium-linux-$arch.tgz"; \
     echo "$sum  p.tgz" | sha256sum -c --quiet -; \
-    tar xzf p.tgz lib/libpdfium.so licenses LICENSE; mv LICENSE licenses/PDFium.txt; rm p.tgz
+    tar xzf p.tgz lib/libpdfium.so licenses LICENSE revinfo.json; mv LICENSE licenses/PDFium.txt; mv revinfo.json licenses/; rm p.tgz
 
 # ---- backend -------------------------------------------------------------------
 FROM rust:1-trixie AS build

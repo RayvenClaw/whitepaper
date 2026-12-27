@@ -112,6 +112,12 @@ Backup Server: `docker compose build --build-arg PBS_CLIENT=false && docker comp
 * No sign-in with OIDC or passkeys.
 * No app for iOS. Apps made for paperless-ngx work.
 
+## Responsible AI disclosure
+
+Much of this repository was written with the help of AI coding tools. Most of the critical code, such as sign-in, the encryption, the backups and restoring them, and
+anything that changes or deletes documents, was reviewed by hand, to the best of my ability. Not every line was. If something looks wrong, please say so, as described
+under [Contributing](#contributing), or privately through [SECURITY.md](SECURITY.md) if it affects security.
+
 ## Contributing
 
 Bug reports, ideas and changes are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) says what a change should look like. Please report security problems

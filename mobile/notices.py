@@ -8,6 +8,9 @@ collects them from the sources cargo has fetched, for the app (build-apk.sh) and
 
 Runs in the directory of the workspace. Only what ends up in the program counts: neither tools nor what is used in tests.
 It fails if a crate has no licence text that could be shown, so that none is left out unnoticed.
+
+In front it says where the source code of all that is, as the GPL wants: for PDFium and Skia, which come compiled, too. A
+DIRECTORY has to hold the `revinfo.json` of PDFium's archive for that, which names the revisions it was built from.
 """
 
 import argparse
@@ -81,6 +84,12 @@ def crates(package, target):
         yield p
 
 
+def pdfium_sources(revinfo):
+    """What PDFium was built from. Entries without a revision are tools that were fetched compiled."""
+    parts = json.loads(revinfo.read_text())
+    return "\n".join(f"{path}\n    {p['url']} {p['rev']}" for path, p in parts.items() if p["rev"])
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--package", required=True)
@@ -91,6 +100,9 @@ def main():
 
     # text -> who is under it
     texts, missing = {}, []
+    sources = [
+        "Rust crates, named below with their versions: https://crates.io/crates/NAME/VERSION",
+    ]
     by_repo = {}  # (repository, licence) -> the texts of a crate from there
 
     def add(who, text):
@@ -100,6 +112,12 @@ def main():
     for p in crates(a.package, a.target):
         root, licence = Path(p["manifest_path"]).parent, p["license"] or ""
         who, one = f"{p['name']} {p['version']}", taken(licence)
+        if p["name"] == "skia-bindings":
+            tag = p["metadata"]["skia"]
+            sources.append(
+                f"Skia: https://github.com/rust-skia/skia/tree/{tag} (its file DEPS names the revisions of what is built into it), "
+                f"built by https://github.com/rust-skia/rust-skia/tree/{p['version']}"
+            )
         if "GPL-3.0-only" in licence:
             add(who, "Used under the GNU General Public License, version 3, as this program itself: https://slint.dev")
             continue
@@ -124,6 +142,7 @@ def main():
     missing = [f"{who} ({licence})" for who, repo, licence in missing if not repo or (repo, licence) not in by_repo]
 
     if a.npm:
+        sources.append("npm packages, named below with their versions: https://www.npmjs.com/package/NAME/v/VERSION")
         lock = json.loads((Path(a.npm) / "package-lock.json").read_text())["packages"]
         for path, p in lock.items():
             if path and not p.get("dev"):
@@ -137,15 +156,21 @@ def main():
     for also in a.also:
         title, path = also.split("=", 1)
         path = Path(path)
+        if path.is_dir():
+            sources.append(
+                f"{title}: these repositories at these revisions, built by https://github.com/bblanchon/pdfium-binaries\n"
+                + pdfium_sources(path / "revinfo.json")
+            )
         for f in sorted(path.iterdir()) if path.is_dir() else [path]:
             # 2.5 MB about the Rust library, which is in here anyway and named below
-            if f.suffix != ".html":
+            if f.suffix not in (".html", ".json"):
                 add(title if f == path or f.stem.lower() == title.lower() else f"{title}: {f.stem}", read(f))
     add("The Rust standard library", f"Copyright (c) The Rust Project Developers\nhttps://www.rust-lang.org\n\n{MIT}")
 
     if missing:
         sys.exit("no licence text for: " + ", ".join(missing))
     out = ["This program contains works of others. These are their notices and licences."]
+    out.append("Where their source code is\n\n" + "\n\n".join(sources))
     for text, who in sorted(texts.values(), key=lambda t: t[1][0].lower()):
         out.append("=" * 40 + "\n" + ", ".join(dict.fromkeys(who)) + "\n\n" + text)
     print("\n\n".join(out))
