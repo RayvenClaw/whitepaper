@@ -222,6 +222,14 @@ async fn read_missing_pages(st: &AppState) -> Result<()> {
 pub async fn read_texts_again(st: &AppState) -> Result<()> {
     let can_ocr = st.cfg.ocr_mode() == crate::config::OcrMode::Skip && engine(st).is_some();
     let (mut last, mut better, mut again) = (0, 0, 0);
+    let all: i64 = crate::sql::scalar("SELECT count(*) FROM documents WHERE mime_type = 'application/pdf' AND archive_filename IS NULL AND deleted_at IS NULL")
+        .fetch_one(&st.pool)
+        .await?;
+    if all > 100 {
+        tracing::info!(
+            "reading the texts of {all} PDFs again in the background, once after this update"
+        );
+    }
     loop {
         let rows: Vec<(i64, String, String)> = crate::sql::query_as(
             "SELECT id, filename, content FROM documents WHERE id > ? AND mime_type = 'application/pdf' AND archive_filename IS NULL AND filename != '' AND deleted_at IS NULL ORDER BY id LIMIT 20",
