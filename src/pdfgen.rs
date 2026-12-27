@@ -496,7 +496,11 @@ pub mod tests {
         let doc = Document::load_mem(&pdf).unwrap();
         let pages = doc.get_pages();
         let read = page_texts(&pdf, &doc, pages.iter());
-        assert_eq!(read, [lines.join("\n"), String::new()]);
+        assert_eq!(
+            (&read[0].all, &read[0].printed),
+            (&lines.join("\n"), &lines.join("\n"))
+        );
+        assert_eq!(read[1], Default::default());
         // likewise without pdfium, but for the lines
         let simple = simple_text(&doc, 1);
         let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");

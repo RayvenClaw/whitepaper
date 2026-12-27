@@ -4092,6 +4092,7 @@ mod tests {
         let a = std::fs::read(st.cfg.archive_dir().join(a)).unwrap();
         let doc = lopdf::Document::load_mem(&a).unwrap();
         let texts = crate::render::page_texts(&a, &doc, doc.get_pages().iter());
+        let texts: Vec<String> = texts.into_iter().map(|t| t.all).collect();
         let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
         assert_eq!(words(&texts.join(" ")), words(content));
         let s = crate::ingest::pdf_page_image(&doc, doc.get_pages()[&2], None).unwrap();

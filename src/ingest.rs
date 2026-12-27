@@ -315,8 +315,9 @@ fn pdf_text_again(path: &Path, old: &str) -> Result<Option<(String, bool)>> {
     let scans = texts
         .iter()
         .zip(pages.values())
-        .any(|(t, p)| !is_text(t) && crops::is_scan(&doc, *p));
-    Ok(Some((texts.join("\n").trim().to_string(), scans)))
+        .any(|(t, p)| !is_text(&t.printed) && crops::is_scan(&doc, *p));
+    let all: Vec<String> = texts.into_iter().map(|t| t.all).collect();
+    Ok(Some((all.join("\n").trim().to_string(), scans)))
 }
 
 async fn maintenance(st: AppState) {
@@ -889,12 +890,12 @@ pub fn extract(
             let (mut thumb, mut changed, mut sure) = (None, false, vec![]);
             for (idx, (num, pid)) in pages.iter().enumerate() {
                 use crate::config::OcrMode::*;
-                let had = !texts[idx].is_empty();
+                let had = !texts[idx].printed.is_empty();
                 // each page for itself: a letter may come with scans behind it
                 let to_read = match mode {
                     Off => false,
-                    Skip => !is_text(&texts[idx]),
-                    Redo => !is_text(&texts[idx]) || crops::only_hidden_text(&doc, *pid),
+                    Skip => !is_text(&texts[idx].printed),
+                    Redo => !is_text(&texts[idx].printed) || crops::only_hidden_text(&doc, *pid),
                     Force => true,
                 };
                 let to_change = chosen.changes(*num);
@@ -976,7 +977,7 @@ pub fn extract(
                 };
                 if !o.words.is_empty() {
                     sure.push(o.confidence);
-                    texts[idx] = o.text;
+                    texts[idx].all = crate::render::with_filled_in(&o.text, &texts[idx].filled_in);
                 }
             }
             let archive = match changed {
@@ -990,7 +991,8 @@ pub fn extract(
                 }
                 false => None,
             };
-            let content = texts.join("\n").trim().to_string();
+            let content: Vec<String> = texts.into_iter().map(|t| t.all).collect();
+            let content = content.join("\n").trim().to_string();
             let first = pages.values().next();
             let thumb = thumb
                 .or_else(|| {

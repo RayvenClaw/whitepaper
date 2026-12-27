@@ -51,6 +51,10 @@ they come. PDFs an earlier version read SHALL be read again once, except those w
 - **WHEN** a PDF says "Grundpreis", "12" and "118,80 €" in three columns of a row
 - **THEN** the text of the document has them in one line
 
+#### Scenario: Form
+- **WHEN** somebody filled in the fields of a PDF form, or put text on a page with a PDF program
+- **THEN** the document is found by what was filled in, except what cannot be seen, such as passwords
+
 #### Scenario: Corrected text
 - **WHEN** somebody corrected the text of a PDF before the update
 - **THEN** the corrected text stays
