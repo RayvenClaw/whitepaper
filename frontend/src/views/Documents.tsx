@@ -144,7 +144,7 @@ export default function Documents({ path }: { path: string }) {
   const [sel, setSel, toggle] = useTicked(data?.results.map((d) => d.id) ?? []);
   const [q, setQ] = useState(p.get("query") ?? "");
   const [busy, setBusy] = useState(false);
-  const [dialog, setDialog] = useState<"permissions" | "field" | "merge" | null>(null);
+  const [dialog, setDialog] = useState<"view" | "permissions" | "field" | "merge" | null>(null);
   const [words, setWords] = useState<string[]>([]);
   const f: Filters = {
     query: p.get("query") ?? "",
@@ -178,28 +178,15 @@ export default function Documents({ path }: { path: string }) {
     const v = savedViews.value.find((x) => x.id === Number(viewId));
     if (v) navigate(viewHref(v), true);
   }, [viewId, savedViews.value.length]);
-  const saveView = async () => {
-    const name = prompt("Name for this view");
-    if (!name) return;
-    const desc = ordering.startsWith("-");
-    try {
-      await api("/api/saved_views/", {
-        method: "POST",
-        json: {
-          name,
-          sort_field: ordering.replace(/^-/, ""),
-          sort_reverse: desc,
-          filter_rules: toRules(f),
-          show_in_sidebar: true,
-          show_on_dashboard: false,
-        },
-      });
-      await loadViews();
-      toast("View saved");
-    } catch (e) {
-      toast(errMsg(e), true);
-    }
-  };
+  /** The view that was opened last. It stays that one while its filters are changed. */
+  const opened = useRef<number>(undefined);
+  const here = viewHref({
+    filter_rules: toRules(f),
+    sort_field: ordering.replace(/^-/, ""),
+    sort_reverse: ordering.startsWith("-"),
+  });
+  const view = savedViews.value.find((v) => viewHref(v) === here);
+  if (view) opened.current = view.id;
   const set = (patch: Record<string, string>) =>
     navigate(`/documents?${qs({ ...f, more: similar, ordering: chosen, ...patch, page: patch.page ?? "" })}`);
   // complete the word being typed
@@ -319,7 +306,7 @@ export default function Documents({ path }: { path: string }) {
             <Icon name="filter" /> More filters
           </button>
           {can("add_savedview") && (
-            <button type="button" onClick={saveView} title="Save the current filters as a view">
+            <button type="button" onClick={() => setDialog("view")} title="Save the current filters as a view">
               <Icon name="view" /> Save view
             </button>
           )}
@@ -460,6 +447,9 @@ export default function Documents({ path }: { path: string }) {
             </button>
           )}
         </div>
+      )}
+      {dialog === "view" && (
+        <SaveView filters={f} ordering={ordering} last={opened.current} onClose={() => setDialog(null)} />
       )}
       {dialog === "permissions" && <Permissions ids={[...sel]} onClose={() => setDialog(null)} onSaved={load} />}
       {dialog === "field" && (
@@ -784,6 +774,91 @@ function MergeDialog({ docs, onClose, onMerged }: { docs: Doc[]; onClose: () => 
         </button>
         <button onClick={onClose}>Cancel</button>
       </div>
+    </Modal>
+  );
+}
+
+/** Keeps the filters the list has now, as a view of their own or in the place of what another one had. */
+function SaveView({
+  filters,
+  ordering,
+  last,
+  onClose,
+}: {
+  filters: Filters;
+  ordering: string;
+  last?: number;
+  onClose: () => void;
+}) {
+  const mine = can("change_savedview") ? savedViews.value.filter((v) => v.user_can_change) : [];
+  const [into, setInto] = useState(mine.find((v) => v.id === last)?.id);
+  const [name, setName] = useState(mine.find((v) => v.id === last)?.name ?? "");
+  const [busy, setBusy] = useState(false);
+  const save = async (e: Event) => {
+    e.preventDefault();
+    setBusy(true);
+    await attempt(async () => {
+      const what = {
+        name: name.trim(),
+        sort_field: ordering.replace(/^-/, ""),
+        sort_reverse: ordering.startsWith("-"),
+        filter_rules: toRules(filters),
+      };
+      if (into) await api(`/api/saved_views/${into}/`, { method: "PATCH", json: what });
+      else
+        await api("/api/saved_views/", {
+          method: "POST",
+          json: { ...what, show_in_sidebar: true, show_on_dashboard: false },
+        });
+      await loadViews();
+      toast(into ? "View changed" : "View saved");
+      onClose();
+    });
+    setBusy(false);
+  };
+  return (
+    <Modal title="Save view" onClose={onClose}>
+      <form onSubmit={save}>
+        <p class="muted">A view keeps the filters and the order the list has now.</p>
+        {mine.length > 0 && (
+          <label>
+            Save as
+            <select
+              value={into ?? ""}
+              onChange={(e) => {
+                const v = mine.find((x) => x.id === Number(e.currentTarget.value));
+                setInto(v?.id);
+                setName(v?.name ?? "");
+              }}
+            >
+              <option value="">A new view</option>
+              {mine.map((v) => (
+                <option key={v.id} value={v.id}>
+                  Change “{v.name}”
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label>
+          Name
+          <input
+            value={name}
+            required
+            pattern=".*\S.*"
+            maxLength={128}
+            onInput={(e) => setName(e.currentTarget.value)}
+          />
+        </label>
+        <div class="row">
+          <button class="primary" disabled={busy}>
+            {into ? "Change view" : "Save view"}
+          </button>
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+        </div>
+      </form>
     </Modal>
   );
 }

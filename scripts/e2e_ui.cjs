@@ -149,9 +149,16 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
 
   // ---- saved view appears in the sidebar
   await p.fill("input[type=search]", "Stadtwerke"); await p.keyboard.press("Enter"); await p.waitForTimeout(600);
-  await p.click("button:has-text('Save view')"); await p.waitForSelector("aside .views a:has-text('Meine Ansicht')");
+  await p.click("button:has-text('Save view')"); await p.fill(".modal input", "Strom"); await p.click(".modal button.primary"); await p.waitForSelector("aside .views a:has-text('Strom')");
   check("saved view listed in the sidebar", true);
+  // opened, narrowed down and put in its own place
+  await p.goto(base + "/documents"); await p.click("aside .views a:has-text('Strom')"); await p.waitForTimeout(600);
+  await p.fill("input[type=search]", "Stadtwerke Rechnung"); await p.keyboard.press("Enter"); await p.waitForTimeout(600);
+  await p.click("button:has-text('Save view')"); await p.waitForSelector(".modal button:has-text('Change view')"); await p.fill(".modal input", "Stromrechnungen"); await p.click(".modal button.primary"); await p.waitForSelector("aside .views a:has-text('Stromrechnungen')");
+  const views = (await (await ctx.request.get(base + "/api/saved_views/")).json()).results;
+  check("a view is changed instead of made twice", views.length === 1 && views[0].filter_rules.some((r) => r.value === "Stadtwerke Rechnung"), JSON.stringify(views));
   await p.goto(base + "/manage"); await p.click("button[role=tab]:has-text('Saved views')");
+  await p.click("tr:has-text('Stromrechnungen') button:has-text('Rename')"); await p.waitForSelector("tr:has-text('Meine Ansicht')");
   await p.click("tr:has-text('Meine Ansicht') button:has-text('Delete')"); await p.waitForSelector("td:has-text('No saved views')");
   check("saved view deleted, gone from the sidebar", (await p.locator("aside .views").count()) === 0);
 

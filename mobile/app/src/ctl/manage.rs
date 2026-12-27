@@ -726,8 +726,72 @@ impl Ctl {
         );
     }
 
-    /// Keep the conditions the document list has now as a view.
+    /// The conditions and the order the document list has now, for the server. `base`: the view they come on top of.
+    fn as_view(f: &Filter, name: &str, base: Option<&Value>) -> Value {
+        let (field, down) = f.order.field();
+        let mut b = json!({"name": name, "sort_field": field, "sort_reverse": down != f.reverse,
+            "filter_rules": views::rules(f, base)});
+        // the view's own order counts until another one is chosen
+        if let Some(v) = base.filter(|v| v["sort_field"].is_string())
+            && f.order == Order::Created
+            && !f.reverse
+        {
+            b["sort_field"] = v["sort_field"].clone();
+            b["sort_reverse"] = v["sort_reverse"].clone();
+        }
+        b
+    }
+
+    /// Keep the conditions the document list has now: as a view, or in the place of those of the view that is open.
     pub(super) fn save_view(self: &Rc<Self>) {
+        let f = self.filter.borrow().clone();
+        let view = f.view.and_then(|id| self.raw_one("saved_views", id));
+        let view = view.filter(|v| v["user_can_change"] != false && self.can("change_savedview"));
+        let (Some(id), Some(v)) = (f.view, view) else {
+            return self.save_new_view();
+        };
+        let name = s(&v, "name").to_string();
+        self.ui().set_sheet(Sheet::None);
+        self.open_board(
+            Board::new("Save as a view")
+                .view(move |_, _| {
+                    vec![block(
+                        "",
+                        vec![
+                            note("What you filter by now can be kept in the view that is open, or as another one."),
+                            primary("change", &format!("Change “{name}”")),
+                            button("new", "Save as a new view"),
+                        ],
+                    )]
+                })
+                .act(move |c, o, k, _| match k {
+                    "change" => {
+                        let b = Self::as_view(&f, s(&v, "name"), Some(&v));
+                        c.work(
+                            o,
+                            move |c| {
+                                c.call("PATCH", &format!("/api/saved_views/{id}/"), Some(&b))
+                            },
+                            move |c, v| {
+                                c.learn("saved_views", v);
+                                c.close_board();
+                                // its conditions are the view's now
+                                c.choose_view(id);
+                                c.toast("The view was changed.");
+                                c.sync(false);
+                            },
+                        );
+                    }
+                    "new" => {
+                        c.close_board();
+                        c.save_new_view();
+                    }
+                    _ => {}
+                }),
+        );
+    }
+
+    fn save_new_view(self: &Rc<Self>) {
         let f = self.filter.borrow().clone();
         let what = if f.on_phone {
             "Which files are on this phone is not part of it."
@@ -740,16 +804,19 @@ impl Ctl {
                 return c.toast("The view needs a name.");
             }
             let base = f.view.and_then(|id| c.raw_one("saved_views", id));
-            let (field, down) = f.order.field();
-            let b = json!({"name": name, "sort_field": field, "sort_reverse": down != f.reverse,
-                "filter_rules": views::rules(&f, base.as_ref()), "show_in_sidebar": true, "show_on_dashboard": false});
-            c.ask_server(move |c| c.call("POST", "/api/saved_views/", Some(&b)), |c, v| {
-                c.learn("saved_views", v);
-                c.ui().set_sheet(Sheet::None);
-                c.toast("The view was saved.");
-                // its documents, if only the server can tell
-                c.sync(false);
-            });
+            let mut b = Self::as_view(&f, &name, base.as_ref());
+            b["show_in_sidebar"] = true.into();
+            b["show_on_dashboard"] = false.into();
+            c.ask_server(
+                move |c| c.call("POST", "/api/saved_views/", Some(&b)),
+                |c, v| {
+                    c.learn("saved_views", v);
+                    c.ui().set_sheet(Sheet::None);
+                    c.toast("The view was saved.");
+                    // its documents, if only the server can tell
+                    c.sync(false);
+                },
+            );
         });
     }
 

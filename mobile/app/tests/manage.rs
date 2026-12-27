@@ -70,7 +70,7 @@ fn everything_the_web_page_manages() {
             json!({"id": 9, "name": "Number", "data_type": "integer", "extra_data": {}}),
         ];
         st.views = vec![
-            json!({"id": 5, "name": "Bills", "filter_rules": [{"rule_type": 0, "value": "bill"}], "sort_field": "created", "sort_reverse": true, "user_can_change": true}),
+            json!({"id": 5, "name": "Bills", "filter_rules": [{"rule_type": 0, "value": "bill"}], "sort_field": "title", "sort_reverse": false, "user_can_change": true}),
         ];
         let a = &mut st.answers;
         let mut put = |k: &str, v: Value| {
@@ -595,6 +595,36 @@ fn everything_the_web_page_manages() {
     s.tap("Filter");
     s.tap("Clear all filters");
     s.tap("Done");
+
+    // a view that is open gets the conditions put on top of it
+    ui().invoke_toggle_view(5);
+    s.until("the view", |_| ui().get_view_id() == 5);
+    ui().invoke_set_filter_inbox(true);
+    s.until("a condition on top", |_| ui().get_filters() == 1);
+    let rules = json!([{"rule_type": 0, "value": "bill"}, {"rule_type": 5, "value": "true"}]);
+    srv.state().answers.insert(
+        "PATCH /api/saved_views/5/".into(),
+        json!({"id": 5, "name": "Bills", "filter_rules": rules, "sort_field": "title", "sort_reverse": false, "user_can_change": true}),
+    );
+    s.tap("Filter");
+    s.pump(300);
+    s.scroll_tap("Save as a view…");
+    s.wait("Save as a new view");
+    page(&s, "m24-change-view");
+    s.tap("Change “Bills”");
+    let b = asked(&s, &srv, "PATCH /api/saved_views/5/");
+    assert_eq!((&b["name"], &b["filter_rules"]), (&json!("Bills"), &rules));
+    assert_eq!(
+        (&b["sort_field"], &b["sort_reverse"]),
+        (&json!("title"), &json!(false)),
+        "the order of the view stays"
+    );
+    s.until("its conditions are the view's", |_| {
+        ui().get_filters() == 0 && ui().get_view_id() == 5
+    });
+    ui().invoke_toggle_view(0);
+    s.until("all documents", |_| ui().get_view_id() == 0);
+
     s.tap("Sort");
     s.pump(300);
     page(&s, "m25-sort");

@@ -80,7 +80,7 @@ const Empty = ({ any, none }: { any: boolean; none: string }) => (
   <>{!loaded.value ? "Loading…" : any ? "Nothing here is called that." : none}</>
 );
 
-/** Views are created from the document list's filters, so here they are only opened, shown and removed. */
+/** Views are made and changed with the document list's filters, so here they are only opened, shown, renamed and removed. */
 function Views({ filter, onFilter }: Filter) {
   const rows = savedViews.value.filter((v) => has(v.name, filter));
   const del = (v: SavedView) =>
@@ -90,6 +90,15 @@ function Views({ filter, onFilter }: Filter) {
       await loadViews();
       toast("Deleted");
     });
+  const rename = (v: SavedView) => {
+    const name = prompt("Name of the view", v.name)?.trim();
+    if (!name || name === v.name) return;
+    void attempt(async () => {
+      await api(`/api/saved_views/${v.id}/`, { method: "PATCH", json: { name } });
+      await loadViews();
+      toast("Renamed");
+    });
+  };
   return (
     <>
       <Bar filter={filter} onFilter={onFilter} />
@@ -135,6 +144,7 @@ function Views({ filter, onFilter }: Filter) {
                   />
                 </td>
                 <td class="right">
+                  {v.user_can_change && can("change_savedview") && <button onClick={() => rename(v)}>Rename</button>}{" "}
                   {v.user_can_change && can("delete_savedview") && (
                     <button class="danger" onClick={() => del(v)}>
                       Delete

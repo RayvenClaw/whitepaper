@@ -79,3 +79,10 @@ Backups SHALL be saved by the browser while they arrive, and a download that was
 #### Scenario: Large backup
 - **WHEN** a backup of 30 GB is downloaded with a computer that has 8 GB of memory
 - **THEN** it is saved
+
+### Requirement: Views that can be changed
+The filters and the order the list has now SHALL be able to take the place of those of a saved view, and views SHALL be able to get another name, in the web UI and in the app.
+
+#### Scenario: Narrowed down
+- **WHEN** somebody opens a view, adds a tag to the filter and chooses *Save view*
+- **THEN** the page offers to change that view, and after that the menu still has it once

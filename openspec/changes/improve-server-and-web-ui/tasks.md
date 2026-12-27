@@ -27,4 +27,5 @@
 - [x] 4.3 Installable, About; verify: browser test
 - [x] 4.4 Uploads a few at a time; verify: browser test
 - [x] 4.5 Pages as pictures on phones, private drafts, passphrases entered twice, large downloads; verify: API tests, unit tests, browser test
+- [x] 4.6 Views are changed and renamed, in the web UI and the app; verify: browser test, test of the app's screens
 - [x] 5.1 Licence and notices in the image and the web UI; verify: smoke test, `cargo deny`, `licences.test.ts`
