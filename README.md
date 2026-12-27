@@ -228,6 +228,7 @@ scripts/routes_check.py URL USER PASS         # every paperless-ngx route exists
 scripts/e2e_compare.py REF OURS USER PASS FX  # same scenario against real paperless-ngx and whitepaper, diffed
 scripts/fixtures.py FX                        # draws the documents the next one uploads
 node scripts/e2e_ui.cjs URL USER PASS FX      # browser end-to-end test of the web UI (Playwright)
+scripts/fuzz_api.py URL USER PASS                 # every request with one wrong value, 30 000 in all: none may be an error 500 (disposable server, three PDFs)
 node scripts/e2e_import_ui.cjs URL USER PASS ZIP   # import page with a real paperless-ngx export (fresh whitepaper)
 scripts/e2e_backup.py URL PASS REPO FINGERPRINT PBSPASS   # backups against a real Proxmox Backup Server + local archives + restores
 (cd frontend && npm test)                     # the web UI, and that the app can do everything it can (src/parity.test.ts)
