@@ -13,6 +13,7 @@ How to build, test and release whitepaper. What a change should look like is in 
 | `docker/` | the toolchain images, the checks and the smoke test |
 | `scripts/` | end-to-end tests against a running server |
 | `openspec/` | goals and conventions ([`project.md`](../openspec/project.md)), and one folder per change with why, how and what it has to do |
+| `wiki/` | the pages of the [wiki](https://github.com/RayvenClaw/whitepaper/wiki), see [below](#the-wiki) |
 | `compat-exceptions.md` | where the API differs from paperless-ngx on purpose |
 
 ## Server and web UI
@@ -72,6 +73,12 @@ WHITEPAPER_E2E_URL=http://… WHITEPAPER_E2E_PASSWORD=… cargo test -p whitepap
 ```
 
 The last comparison with a real paperless-ngx is in [compat-exceptions.md](../compat-exceptions.md#verified-against-a-real-paperless-ngx-360).
+
+## The wiki
+
+The [wiki](https://github.com/RayvenClaw/whitepaper/wiki) is the guide for those who use and run whitepaper; `docs/` stays the reference. Change its pages in `wiki/`, not on
+the website: when a change there reaches `main`, `.github/workflows/wiki.yaml` publishes the folder and overwrites what the wiki held. The name of a file is the title of its
+page, with dashes for spaces. Links between pages have no `.md`, and a new page also goes into `_Sidebar.md`.
 
 ## Releases
 

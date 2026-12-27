@@ -19,7 +19,7 @@ If an app or a script works with paperless-ngx but not with whitepaper, that is 
   what is missing.
 * Dependencies are few, and the latest stable release when they are added. Their licence has to go with the GPL; `cargo deny` checks that.
 * A migration takes the next free number in `migrations/`. One that was released is never changed.
-* What a user sees or sets is described in [`docs/`](docs) and gets a line in [CHANGELOG.md](CHANGELOG.md), under *Unreleased*.
+* What a user sees or sets is described in [`docs/`](docs) and gets a line in [CHANGELOG.md](CHANGELOG.md), under *Unreleased*. If the [wiki](docs/development.md#the-wiki) explains it, change that, too.
 * No password, token, host name or real document in code, tests or commit messages.
 
 Run the checks for what you changed before you send it ([how](docs/development.md)): on GitHub they run for a release only.

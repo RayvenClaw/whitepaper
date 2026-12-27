@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="#get-started">Get started</a> ·
+  <a href="https://github.com/RayvenClaw/whitepaper/wiki">Wiki</a> ·
   <a href="docs/android.md">Android app</a> ·
   <a href="docs/moving-from-paperless-ngx.md">Moving from paperless-ngx</a> ·
   <a href="docs/configuration.md">Configuration</a> ·
@@ -94,6 +95,8 @@ There is no ready image for ARM computers such as a Raspberry Pi. Building one f
 Backup Server: `docker compose build --build-arg PBS_CLIENT=false && docker compose up -d`.
 
 ## Documentation
+
+The [wiki](https://github.com/RayvenClaw/whitepaper/wiki) explains step by step how to use and run whitepaper. The reference is here:
 
 | Page | What it covers |
 |---|---|

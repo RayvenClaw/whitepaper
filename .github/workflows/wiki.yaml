@@ -1,0 +1,60 @@
+# Publishes the pages in wiki/ as the wiki of this repository, which is a git repository of its own.
+#
+# Runs when a change to wiki/ reaches main, and by hand (Actions, wiki, Run workflow). The wiki then holds exactly the
+# pages in wiki/: what somebody changed on the website is overwritten, and stays only in the wiki's own history.
+#
+# Needs no secret. The wiki must have a first page, made on the website: before that there is nothing to push to.
+name: wiki
+
+on:
+  push:
+    branches: [main]
+    paths: ["wiki/**", ".github/workflows/wiki.yaml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wiki
+
+defaults:
+  run:
+    shell: bash # with -e and pipefail
+
+jobs:
+  publish:
+    # by hand it could be started on any branch
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the wiki has no permission of its own
+    steps:
+      - name: Check out the pages
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: source
+          sparse-checkout: wiki
+      # Not actions/checkout: it cannot tell that a wiki is a SHA-256 repository. git clone takes the format from the server.
+      - name: Publish
+        env:
+          TOKEN: ${{ github.token }}
+          WIKI: ${{ github.server_url }}/${{ github.repository }}.wiki.git
+        run: |
+          # shellcheck disable=SC2016
+          git config --global credential.helper '!f() { echo username=x-access-token; echo "password=$TOKEN"; }; f'
+          git clone --quiet --depth 1 "$WIKI" published
+          cd published
+          git rm -r --quiet --ignore-unmatch .
+          cp -R ../source/wiki/. ./
+          git add --all
+          if git diff --cached --quiet; then
+            echo "The wiki is up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet --message "Publish wiki/ of ${GITHUB_SHA::12}"
+          git push

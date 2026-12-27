@@ -1,0 +1,49 @@
+## The kinds of labels
+
+| Kind | One document has | For |
+|---|---|---|
+| **Tag** | any number | subjects: "Car", "Tax 2026", "Warranty" |
+| **Correspondent** | one | who it is from or to |
+| **Document type** | one | bill, contract, statement |
+| **Storage path** | one | [where the file is stored](File-Names-and-Folders#storage-paths) |
+| **Custom field** | any number, each with a value | an amount, a date, a contract number, a link to another document |
+
+You find them all under **Manage**. Deleting a label does not touch the documents that had it.
+
+**Start small.** A handful of types and tags is easier to keep up than fifty, and the text search finds the rest.
+
+## Rules
+
+Each tag, correspondent, type and storage path can be given to new documents by itself. Edit it and choose under **Give it to new documents by**:
+
+| Way | The label is given if the text of the document has… | Example |
+|---|---|---|
+| **None** | never | |
+| **Any word** | at least one of these words | `invoice bill receipt` |
+| **All words** | all of them, in any order | `power annual statement` |
+| **Exact** | exactly this text | `City Power Company` |
+| **Regular expression** | something this pattern fits | `Policy no\. \d{6}` |
+| **Fuzzy** | about this text, 90 % the same. Good against reading mistakes. | `City Power Company` |
+| **Auto** | see below | |
+
+* Words are matched as whole words: `cat` does not fit "concatenate".
+* In *Any word* and *All words*, quotes keep words together: `"city power" electricity`.
+* A pattern has at most 256 characters.
+* Rules apply to *new* documents. On older ones they show up as suggestions on the document's page.
+
+## Auto: learning from your archive
+
+Labels set to **Auto** are guessed from the text, by comparing it with documents that have the label already. It runs on your own computer, and learns anew in the background when something changed.
+
+* It needs examples. Give the label to several documents by hand first.
+* It learns only from documents that left the [inbox](Inbox-and-Deadlines), so that it does not learn its own mistakes.
+* **Rules count more than guesses.** If a rule names a correspondent, the guess is not used.
+* **System** (for administrators) says whether it has learned something yet.
+
+A correspondent whose name is on every letter is best caught with *Exact*. *Auto* is good for what cannot be told from one word, such as types.
+
+## Custom fields
+
+Types: text, long text, whole number, number, amount of money, date, yes/no, selection, link, linked documents. The type cannot be changed later.
+
+They can be searched, [filtered](Finding-Documents#filters) and set for many documents at once. A date field can feed the [deadlines](Inbox-and-Deadlines#deadlines) of the dashboard.

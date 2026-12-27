@@ -1,0 +1,1 @@
+[Repository](https://github.com/RayvenClaw/whitepaper) · [Releases](https://github.com/RayvenClaw/whitepaper/releases) · [Report a bug](https://github.com/RayvenClaw/whitepaper/issues) · [Report a security problem](https://github.com/RayvenClaw/whitepaper/blob/main/SECURITY.md) · GPL-3.0-only
