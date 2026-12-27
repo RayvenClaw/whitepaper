@@ -77,3 +77,10 @@ The text over a scan SHALL have all characters that were recognised, spaces betw
 #### Scenario: Polish letter
 - **WHEN** a scan says "Zażółć gęślą jaźń" and Polish is installed for OCR
 - **THEN** its archive version can be searched for that
+
+### Requirement: Rules before guesses
+If the rules of several correspondents match a new document it SHALL get the first of them by name; the same goes for document types and storage paths. A guess of the classifier SHALL count only where no rule matches.
+
+#### Scenario: Two rules
+- **WHEN** a letter mentions both "Acme" and "Stadtwerke", and each is the rule of a correspondent
+- **THEN** its correspondent is "Acme"

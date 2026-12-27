@@ -30,7 +30,7 @@ pub async fn reindex_tx(tx: &mut Conn, ids: &[i64]) -> anyhow::Result<()> {
     // of a field with choices the document has the id of one; people search for its label
     crate::sql::query(format!(
         "INSERT INTO documents_fts (rowid, title, content, correspondent, document_type, tags, notes, custom_fields)
-         SELECT d.id, d.title, d.content, coalesce(c.name, ''), coalesce(t.name, ''),
+         SELECT d.id, d.title, with_split_words(d.content), coalesce(c.name, ''), coalesce(t.name, ''),
            coalesce((SELECT group_concat(g.name, ' ') FROM document_tags dt JOIN tags g ON g.id = dt.tag_id WHERE dt.document_id = d.id), ''),
            coalesce((SELECT group_concat(n.note, ' ') FROM notes n WHERE n.document_id = d.id), ''),
            coalesce((SELECT group_concat(CASE
@@ -65,34 +65,100 @@ pub async fn rebuild_all(pool: &Pool) -> anyhow::Result<usize> {
     Ok(ids.len())
 }
 
+/// A text for the index: words that are split at the end of a line are there as a whole, too, at the end.
+pub fn with_split_words(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut whole = vec![];
+    let mut lines = text.lines().peekable();
+    while let (Some(line), Some(next)) = (lines.next(), lines.peek()) {
+        let Some(start) = line
+            .trim_end()
+            .strip_suffix(['-', '\u{2010}', '\u{AD}', '¬'])
+        else {
+            continue;
+        };
+        let begins = start.rfind(|c: char| !c.is_alphabetic());
+        let begins = begins.map_or(0, |i| {
+            i + start[i..].chars().next().map_or(0, char::len_utf8)
+        });
+        let first = &start[begins..];
+        let next = next.trim_start();
+        let second = &next[..next
+            .find(|c: char| !c.is_alphabetic())
+            .unwrap_or(next.len())];
+        // "Müller-/Lüdenscheidt" are two words
+        if first.chars().count() >= 2 && second.starts_with(char::is_lowercase) {
+            whole.push(format!("{first}{second}"));
+        }
+    }
+    match whole.is_empty() {
+        true => text.into(),
+        false => format!("{text}\n{}", whole.join(" ")).into(),
+    }
+}
+
+/// Up to version 0.9.1 words split at the end of a line were in the index as two. Indexes those documents again.
+pub async fn index_split_words(pool: &Pool) -> anyhow::Result<()> {
+    let ids: Vec<i64> = crate::sql::scalar(
+        "SELECT id FROM documents WHERE deleted_at IS NULL AND length(with_split_words(content)) != length(content)",
+    )
+    .fetch_all(pool)
+    .await?;
+    reindex(pool, &ids).await
+}
+
 /// The words of a plain text, each as a term for the index.
 pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split_whitespace().map(|w| either(w, ""))
+    text.split_whitespace().map(loose)
 }
 
 fn quote(term: &str) -> String {
     format!("\"{}\"", term.replace('"', "\"\""))
 }
 
-/// A term as people write it: "Strasse" is also meant to find "Straße", and the other way round. The index takes away the
+/// The ways to write a term: "Strasse" is also meant to find "Straße", and the other way round. The index takes away the
 /// marks of all other letters by itself.
-fn either(term: &str, ending: &str) -> String {
-    let with = |t: &str| format!("{}{ending}", quote(t));
+fn spellings(term: &str) -> Vec<String> {
     let small = term.to_lowercase();
-    let mut all = vec![with(term)];
+    let mut all = vec![quote(term)];
     if small.contains('ß') {
-        all.push(with(&small.replace('ß', "ss")));
+        all.push(quote(&small.replace('ß', "ss")));
     }
     if small.contains("ss") {
-        all.push(with(&small.replace("ss", "ß")));
+        all.push(quote(&small.replace("ss", "ß")));
     }
-    match all.len() {
-        1 => all.remove(0),
-        _ => format!("({})", all.join(" OR ")),
+    all
+}
+
+fn any(mut terms: Vec<String>) -> String {
+    match terms.len() {
+        1 => terms.remove(0),
+        _ => format!("({})", terms.join(" OR ")),
     }
 }
 
-/// Translate a user query (phrases, AND/OR/NOT, `prefix*`, `field:term`) into an FTS5 MATCH expression.
+/// Exactly this term.
+fn exact(term: &str) -> String {
+    any(spellings(term))
+}
+
+/// Everything that begins with it.
+fn beginning(term: &str) -> String {
+    any(spellings(term).iter().map(|t| format!("{t}*")).collect())
+}
+
+/// A word the way people search for it: "Rechnung" is also meant to find "Rechnungen" and "Rechnungsnummer". Where the very
+/// word is found the document counts for more. Numbers and very short words are meant as they are.
+fn loose(term: &str) -> String {
+    if term.chars().count() < 3 || !term.chars().all(char::is_alphabetic) {
+        return exact(term);
+    }
+    let mut all = spellings(term);
+    all.extend(spellings(term).iter().map(|t| format!("{t}*")));
+    any(all)
+}
+
+/// Translate a user query (phrases, AND/OR/NOT, `prefix*`, `field:term`) into an FTS5 MATCH expression. Phrases in quotes
+/// are looked for as they are, and NOT leaves out no more than what was written.
 /// Every term is quoted, so user input can never inject FTS syntax.
 pub fn to_fts_query(q: &str) -> Option<String> {
     let mut parts: Vec<String> = vec![];
@@ -170,7 +236,13 @@ pub fn to_fts_query(q: &str) -> Option<String> {
         if core.trim().is_empty() {
             continue;
         }
-        let mut expr = either(core.trim(), if prefix { "*" } else { "" });
+        let core = core.trim();
+        let mut expr = match pending_op {
+            _ if prefix => beginning(core),
+            Some("NOT") => exact(core),
+            _ if phrase => exact(core),
+            _ => loose(core),
+        };
         if let Some(f) = field {
             expr = format!("{f} : {expr}");
         }
@@ -254,21 +326,38 @@ pub async fn more_like_terms(pool: &crate::sql::Pool, id: i64) -> anyhow::Result
 
 #[cfg(test)]
 mod tests {
-    use super::to_fts_query;
+    use super::{to_fts_query, with_split_words};
+
+    #[test]
+    fn words_split_at_the_end_of_a_line_are_whole_in_the_index() {
+        let text = "Die Rech-\nnung über die (Haus-  \n  verwaltung), Müller-\nLüdenscheidt, 2024-\nneu, a-\nb Ende-";
+        let whole = with_split_words(text);
+        assert_eq!(whole, format!("{text}\nRechnung Hausverwaltung"));
+        assert_eq!(
+            with_split_words("über‐\nmäßig").lines().last(),
+            Some("übermäßig")
+        );
+        assert_eq!(with_split_words("no\nsplit - words"), "no\nsplit - words");
+        assert_eq!(with_split_words(""), "");
+    }
+
     #[test]
     fn query_translation() {
-        assert_eq!(to_fts_query("foo bar").unwrap(), "\"foo\" AND \"bar\"");
+        assert_eq!(
+            to_fts_query("foo bar").unwrap(),
+            "(\"foo\" OR \"foo\"*) AND (\"bar\" OR \"bar\"*)"
+        );
         assert_eq!(
             to_fts_query("\"exact phrase\" OR inv*").unwrap(),
             "\"exact phrase\" OR \"inv\"*"
         );
         assert_eq!(
-            to_fts_query("title:report NOT draft").unwrap(),
-            "title : \"report\" AND NOT \"draft\"".replace("AND NOT", "NOT")
+            to_fts_query("title:2025 NOT draft").unwrap(),
+            "title : \"2025\" NOT \"draft\""
         );
         assert_eq!(
             to_fts_query("title:straße* Fuss").unwrap(),
-            "title : (\"straße\"* OR \"strasse\"*) AND (\"Fuss\" OR \"fuß\")"
+            "title : (\"straße\"* OR \"strasse\"*) AND (\"Fuss\" OR \"fuß\" OR \"Fuss\"* OR \"fuß\"*)"
         );
         // user input can never inject FTS syntax
         assert_eq!(to_fts_query("a\" OR \"b").unwrap(), "\"a\"\"\" OR \"b\"");

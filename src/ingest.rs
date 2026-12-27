@@ -236,8 +236,21 @@ pub async fn read_texts_again(st: &AppState) -> Result<()> {
         for (id, name, content) in rows {
             let path = st.cfg.originals_dir().join(name);
             let old = content.clone();
-            let read = tokio::task::spawn_blocking(move || pdf_text_again(&path, &old)).await?;
-            match read {
+            let read = tokio::task::spawn_blocking(move || {
+                anyhow::Ok((pdf_thumb_again(&path), pdf_text_again(&path, &old)?))
+            })
+            .await?;
+            if let Ok((Some(t), _)) = &read {
+                let file = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
+                crate::files::replace(file, thumbs::file(t)?).await?;
+                // that is how others learn of the new picture
+                crate::sql::query("UPDATE documents SET modified = ? WHERE id = ?")
+                    .bind(chrono::Utc::now().to_rfc3339())
+                    .bind(id)
+                    .execute(&st.pool)
+                    .await?;
+            }
+            match read.map(|r| r.1) {
                 // the file may be damaged, or gone; the next one need not be
                 Err(e) => tracing::debug!("document {id} not read again: {e:#}"),
                 Ok(None) => {}
@@ -267,6 +280,17 @@ pub async fn read_texts_again(st: &AppState) -> Result<()> {
     Ok(())
 }
 
+/// Older versions took the first picture on a page of text for the page, which often is a logo.
+fn pdf_thumb_again(path: &Path) -> Option<DynamicImage> {
+    let bytes = std::fs::read(path).ok()?;
+    let doc = lopdf::Document::load_mem(&bytes).ok()?;
+    let first = *doc.get_pages().values().next()?;
+    if crops::is_scan(&doc, first) || pdf_page_image(&doc, first, None).is_err() {
+        return None;
+    }
+    crate::render::render_page(&bytes, 0, 500).ok()
+}
+
 /// The text of a PDF, and whether it has scans nobody has read. `None` if `old` is not what an older version read in it.
 fn pdf_text_again(path: &Path, old: &str) -> Result<Option<(String, bool)>> {
     let bytes = std::fs::read(path)?;
@@ -291,6 +315,8 @@ async fn maintenance(st: AppState) {
     once(&st, "thumbs_shrunk", thumbs::shrink(&st)).await;
     once(&st, "tiff_pages_read", read_missing_pages(&st)).await;
     once(&st, "pdf_texts_read", read_texts_again(&st)).await;
+    let split = crate::search::index_split_words(&st.pool);
+    once(&st, "split_words_indexed", split).await;
     loop {
         if let Err(e) = classifier::maybe_train(&st.pool).await {
             tracing::warn!("classifier training failed: {e:#}");
@@ -1114,8 +1140,9 @@ fn date_of(text: &str) -> Option<chrono::NaiveDate> {
 }
 
 // ---- matching ------------------------------------------------------------------------------------------------------------------
+/// Whose rules match the text, by name.
 async fn match_ids(st: &AppState, table: &str, text: &str) -> Result<Vec<i64>> {
-    let rows = crate::sql::query(format!("SELECT id, \"match\", matching_algorithm, is_insensitive FROM {table} WHERE matching_algorithm BETWEEN 1 AND 5")).fetch_all(&st.pool).await?;
+    let rows = crate::sql::query(format!("SELECT id, \"match\", matching_algorithm, is_insensitive FROM {table} WHERE matching_algorithm BETWEEN 1 AND 5 ORDER BY name")).fetch_all(&st.pool).await?;
     // of long documents the rules see the beginning
     let end = text
         .char_indices()
@@ -1154,12 +1181,8 @@ pub struct Assigned {
 
 pub async fn assign(st: &AppState, text: &str) -> Result<Assigned> {
     let pred = classifier::predict(text);
-    let single = |mut v: Vec<i64>, p: Option<i64>| {
-        v.extend(p);
-        v.sort_unstable();
-        v.dedup();
-        if v.len() == 1 { Some(v[0]) } else { None }
-    };
+    // a rule was written by somebody and counts for more than a guess; of several the first one, as with paperless-ngx
+    let single = |rules: Vec<i64>, guess: Option<i64>| rules.first().copied().or(guess);
     let mut tags = match_ids(st, "tags", text).await?;
     tags.extend(pred.tags);
     tags.extend(

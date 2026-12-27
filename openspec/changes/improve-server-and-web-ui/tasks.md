@@ -6,9 +6,11 @@
 - [x] 1.4 All pages of TIFF files; verify: unit tests, files as office scanners make them, documents taken in before
 - [x] 1.5 One page in memory at a time; verify: highest memory with 30 pages in colour, 1647 MB before and 178 MB after
 - [x] 1.6 Text of PDFs by place, OCR for each page, text over the page as it was; verify: unit tests, three other programs read the same words, same pictures before and after, data of 0.9.1 updated
+- [x] 1.7 The first rule by name counts, and rules before guesses; verify: API test, comparison with paperless-ngx 3.6.0
 - [x] 2.1 Bulk edits, trash, permissions and accounts in one transaction; verify: API tests with 300 documents and one that may not be changed
 - [x] 2.2 Migration 0013; verify: query plans in a test, an older database updated in a test, benchmark with 12 000 documents
 - [x] 2.3 Search: labels of choices, words on later lines, ss and ß; verify: API test
+- [x] 2.6 Search by the beginning of words, and for words split at the end of a line; verify: API test, benchmark with 12 000 documents, comparison with paperless-ngx 3.6.0
 - [x] 2.4 ZIP downloads while they are read, ZIP64; verify: unit test with offsets beyond 4 GB and 66 000 entries
 - [x] 2.5 Thumbnails with loss, old ones made smaller; verify: unit tests, sizes of eleven documents before and after
 - [x] 3.1 Errors as JSON, forms at `/api/token/`, caching rules; verify: API tests

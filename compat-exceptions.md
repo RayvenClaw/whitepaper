@@ -29,7 +29,8 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | Document versions (`update_version`, `merge_as_versions`, `versions/{id}`, `?version=`) | Every document has exactly one (root) version; the endpoints answer 400 | File versioning is out of v1 scope |
 | `run_zone_ocr`, OCR templates, share link bundles, `email` | Routes exist; actions answer 400 / objects are stored only | Dropped features |
 | `X-Version` / `pngx_version` | Reports `3.6.0` (override with `PAPERLESS_COMPAT_VERSION`); real version in `X-Whitepaper-Version` | Clients gate features on the paperless-ngx version |
-| Search (`query`) | SQLite FTS5 syntax subset (phrases, AND/OR/NOT, `prefix*`, `field:`), not Tantivy syntax; `text`/`title_search` supported | Different engine |
+| Search (`query`) | SQLite FTS5 syntax subset (phrases, AND/OR/NOT, `prefix*`, `field:`), not Tantivy syntax; `text`/`title_search` supported. A word also finds longer ones that begin with it ("Rechnung": "Rechnungen"), upstream those with the same stem; phrases in quotes and what follows NOT are taken literally | Different engine |
+| `result` and `result_data` of tasks | A task that succeeded may say what did not work, such as a page that could not be read: in `result` on further lines, and as `notes` in `result_data` | Upstream only logs it |
 | API tokens in exporter bundles | Not exported by paperless-ngx, so migrated clients sign in again | Upstream limitation |
 | Storage path / filename templates | `{var}`, `{{ var }}` and un-nested `{% if var %}…{% else %}…{% endif %}`; no filters, loops or `elif` | Subset implemented |
 | Barcodes, ASN separator pages, mail fetching, OIDC | Not implemented | Deliberately dropped |
@@ -46,13 +47,14 @@ whitepaper, then compares HTTP status codes, response shapes (every JSON key pat
 `document_exporter` output was imported into whitepaper (15/15 documents, files byte-identical, users, permissions, custom
 fields, saved views and share links matched, Django password hashes accepted).
 
-Result of the last run: **180 of 205 observations identical**. The remaining differences are deliberate or inherent:
+Result of the last run (2026-12-27): **181 of 205 observations identical**. The remaining differences are deliberate or inherent:
 
 | Observation | paperless-ngx | whitepaper | Why |
 |---|---|---|---|
 | `created` found in text as ISO date (`2024-03-15`) | falls back to today | uses the date | upstream's DMY date order skips ISO dates; German `15.03.2024` is detected by both |
 | `page_count` of images / text files | `null` | number | we count pages for everything |
 | `id__none` filter | ignored | applied | upstream has no such filter |
+| A phrase in quotes ("Sehr geehrte") | also finds "Sehr geehrter" | finds the phrase only | whoever writes quotes wants the very words |
 | `Range` requests on downloads | full 200 response | 206 partial | we support ranges |
 | Document edit operations (`rotate`, `delete_pages`, `merge`, …) | create a new *version* of the document | modify in place / create new documents; `rotate` does not run OCR again, `delete_originals` needs `delete_document` | document versions are out of scope |
 | `profile.auth_token` | the token string | `null` | tokens are stored hashed |

@@ -281,8 +281,9 @@ pub async fn list(
     let rows = rows_in_order(&st, &ids, text).await?;
     let mut hits = HashMap::new();
     if let (Some(q), false) = (&dq.fts, rows.is_empty()) {
+        // the + has SQLite look up the words once, not anew for each document
         let sql = format!(
-            "SELECT rowid, snippet(documents_fts, 1, '<span class=\"match\">', '</span>', ' ... ', 12) AS hl FROM documents_fts WHERE documents_fts MATCH ? AND rowid {IN_IDS}"
+            "SELECT rowid, snippet(documents_fts, 1, '<span class=\"match\">', '</span>', ' ... ', 12) AS hl FROM documents_fts WHERE documents_fts MATCH ? AND +rowid {IN_IDS}"
         );
         let mut found: HashMap<i64, String> = HashMap::new();
         for r in crate::sql::query(&sql)

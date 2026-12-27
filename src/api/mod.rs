@@ -1755,13 +1755,71 @@ mod tests {
         assert_eq!((s, &j["is_superuser"]), (StatusCode::OK, &json!(true)));
     }
 
-    /// Deleting a view that belongs to someone else is an error, not a silent success.
     /// How many documents a search finds.
     async fn found(app: &Router, t: &str, query: &str) -> i64 {
         let u = format!("/api/documents/?query={query}");
         let (s, _, j) = call(app, "GET", &u, Some(t), None, None).await;
         assert_eq!(s, StatusCode::OK, "{j}");
         j["count"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn words_are_found_by_their_beginning_and_when_split() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        for (id, text) in [
+            (1, "Alle Rechnungen sind bezahlt"),
+            (2, "Ihre Rechnung Nummer 20251"),
+            (3, "Die Jahresab-\nrechnung und die Rech-\nnung"),
+            (4, "Ein Vertrag"),
+        ] {
+            document(&st, id, None, "text/plain", text).await;
+        }
+        for (query, count) in [
+            ("rechnung", 3),
+            ("Jahresabrechnung", 1),
+            ("%22rechnung%22", 2),
+            ("ihre%20NOT%20rechnungen", 1),
+            ("rechnung%20NOT%20rechnungen", 2),
+            ("rechnung%20NOT%20rechnung", 1),
+            ("2025", 0),
+            ("2025*", 1),
+        ] {
+            assert_eq!(found(&app, &t, query).await, count, "{query}");
+        }
+        let u = "/api/documents/?query=rechnung&fields=id";
+        let (_, _, j) = call(&app, "GET", u, Some(&t), None, None).await;
+        assert_eq!(j["results"][2]["id"], 1, "the very word comes first: {j}");
+        for (what, count) in [("text=rechnung", 3), ("title_search=rechnung", 0)] {
+            let u = format!("/api/documents/?{what}");
+            let (_, _, j) = call(&app, "GET", &u, Some(&t), None, None).await;
+            assert_eq!(j["count"], count, "{what}");
+        }
+
+        // an index of an older version has the parts only
+        crate::sql::query("UPDATE documents_fts SET content = ? WHERE rowid = 3")
+            .bind("Die Jahresab-\nrechnung und die Rech-\nnung")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(found(&app, &t, "Jahresabrechnung").await, 0);
+        crate::search::index_split_words(&st.pool).await.unwrap();
+        assert_eq!(found(&app, &t, "Jahresabrechnung").await, 1);
+    }
+
+    #[tokio::test]
+    async fn of_several_rules_that_match_the_first_by_name_counts() {
+        let (_app, st, _d) = app().await;
+        crate::sql::query("INSERT INTO correspondents (id, name, \"match\", matching_algorithm, is_insensitive) VALUES (1, 'Power', 'power', 1, 1), (2, 'Bank', 'bank', 1, 1), (3, 'Zoo', 'zoo', 1, 1)")
+            .execute(&st.pool).await.unwrap();
+        for (text, who) in [
+            ("the power of the bank", Some(2)),
+            ("power and zoo", Some(1)),
+            ("something else", None),
+        ] {
+            let a = crate::ingest::assign(&st, text).await.unwrap();
+            assert_eq!(a.correspondent, who, "{text}");
+        }
     }
 
     #[tokio::test]
@@ -2178,6 +2236,7 @@ mod tests {
         assert_eq!((s, left), (StatusCode::OK, 0));
     }
 
+    /// Deleting a view that belongs to someone else is an error, not a silent success.
     #[tokio::test]
     async fn saved_view_delete_reports_what_it_did() {
         let (app, _st, _d) = app().await;
@@ -2970,6 +3029,14 @@ mod tests {
             .unwrap()
     }
 
+    /// The task that was made last.
+    async fn task_id(st: &AppState) -> String {
+        crate::sql::scalar("SELECT task_id FROM tasks ORDER BY id DESC LIMIT 1")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap()
+    }
+
     fn jpeg(img: image::RgbImage) -> Vec<u8> {
         let mut b = vec![];
         image::DynamicImage::ImageRgb8(img)
@@ -3529,11 +3596,27 @@ mod tests {
             let mut b = vec![];
             pdf.save_to(&mut b).unwrap();
             let id = ingest(&st, &format!("statement{locked}.pdf"), &b).await;
-            let get = async |uri: String| call(&app, "GET", &uri, Some(&t), None, None).await.2;
-            let d = get(format!("/api/documents/{id}/")).await;
-            let tasks = get("/api/tasks/?version=10".into()).await;
-            let task = tasks.get("results").unwrap_or(&tasks)[0].to_string();
-            assert_eq!(task.contains("protected by a password"), locked, "{task}");
+            let get = async |uri: String, version: u8| {
+                let accept = format!("application/json; version={version}");
+                call(&app, "GET", &uri, Some(&t), None, Some(&accept))
+                    .await
+                    .2
+            };
+            let d = get(format!("/api/documents/{id}/"), 10).await;
+            let task = format!("/api/tasks/?task_id={}", task_id(&st).await);
+            let new = get(task.clone(), 10).await;
+            let notes = &new["results"][0]["result_data"]["notes"];
+            assert_eq!(
+                notes.to_string().contains("protected by a password"),
+                locked,
+                "{new}"
+            );
+            // the app reads this version: the message, and one line for each note
+            let old = get(task, 9).await;
+            let result = old[0]["result"].as_str().unwrap();
+            let lines: Vec<&str> = result.lines().collect();
+            assert_eq!(lines[0], format!("Success. New document id {id} created"));
+            assert_eq!(lines.len(), 1 + usize::from(locked), "{result}");
             assert_eq!(d["content"] == text, !locked, "{d}");
             assert_eq!(d["page_count"].is_null(), locked, "{d}");
         }

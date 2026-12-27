@@ -8,3 +8,21 @@ A search with "ss" SHALL also find "ß" and the other way round. Custom fields w
 #### Scenario: Street
 - **WHEN** somebody searches for "Hauptstrasse"
 - **THEN** documents with "Hauptstraße" are found
+
+### Requirement: Words as people search for them
+A word of three letters or more SHALL also find words that begin with it, and documents with the very word SHALL come first when sorted by relevance. Phrases in quotes, numbers and words after `NOT` SHALL be looked for as they are.
+
+#### Scenario: Plural
+- **WHEN** a letter says "Alle Rechnungen sind bezahlt" and somebody searches for "rechnung"
+- **THEN** the letter is found, after those that say "Rechnung"
+
+#### Scenario: In quotes
+- **WHEN** somebody searches for "rechnung" with quotes
+- **THEN** the letter is not found
+
+### Requirement: Words split at the end of a line
+A word that is split at the end of a line SHALL be found as a whole. Documents an earlier version indexed SHALL be found that way, too, after the update.
+
+#### Scenario: Long word
+- **WHEN** a letter has "Jahresab-" at the end of a line and "rechnung" at the start of the next
+- **THEN** a search for "Jahresabrechnung" finds it

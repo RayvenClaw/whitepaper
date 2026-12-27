@@ -6,7 +6,7 @@
 //! Dynamic SQL fragments in this codebase are fixed identifiers from our own code, `?` placeholder
 //! lists, or integers from our permission helpers; user-supplied values are always bound.
 use anyhow::{Result, anyhow};
-use rusqlite::{params_from_iter, types::Value as Sv};
+use rusqlite::{functions::FunctionFlags, params_from_iter, types::Value as Sv};
 use std::{
     future::Future,
     marker::PhantomData,
@@ -44,6 +44,10 @@ fn open(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
     )?;
     c.create_collation(crate::names::COLLATION, crate::names::compare)?;
+    let steady = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+    c.create_scalar_function("with_split_words", 1, steady, |a| {
+        Ok(crate::search::with_split_words(a.get_raw(0).as_str()?).into_owned())
+    })?;
     c.set_prepared_statement_cache_capacity(64);
     Ok(c)
 }
