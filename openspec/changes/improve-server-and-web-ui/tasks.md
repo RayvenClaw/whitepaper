@@ -7,6 +7,7 @@
 - [x] 1.5 One page in memory at a time; verify: highest memory with 30 pages in colour, 1647 MB before and 178 MB after
 - [x] 1.6 Text of PDFs by place, OCR for each page, text over the page as it was; verify: unit tests, three other programs read the same words, same pictures before and after, data of 0.9.1 updated
 - [x] 1.7 The first rule by name counts, and rules before guesses; verify: API test, comparison with paperless-ngx 3.6.0
+- [x] 1.8 Pages keep what they are when merged, split and put in order, and originals stay until all is there; verify: unit tests, API test, six files merged and taken apart with every page compared as a picture
 - [x] 2.1 Bulk edits, trash, permissions and accounts in one transaction; verify: API tests with 300 documents and one that may not be changed
 - [x] 2.2 Migration 0013; verify: query plans in a test, an older database updated in a test, benchmark with 12 000 documents
 - [x] 2.3 Search: labels of choices, words on later lines, ss and ß; verify: API test

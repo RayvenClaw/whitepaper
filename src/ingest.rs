@@ -399,7 +399,34 @@ pub async fn work_once(st: &AppState) -> Result<bool> {
     }
     let _ = crate::sql::query("UPDATE tasks SET status = ?, result = ?, related_document = ?, date_done = ?, result_data = ? WHERE id = ?")
                     .bind(status).bind(result).bind(doc).bind(crate::sql::now()).bind(data.map(|d| d.to_string())).bind(id).execute(&st.pool).await;
+    if status == "SUCCESS" {
+        make_way(st, &payload["overrides"]["replaces"]).await?;
+    }
     Ok(true)
+}
+
+/// Documents that were merged, split or the like go to the trash once all that was made of them is there. If something of it
+/// cannot be taken in they stay.
+async fn make_way(st: &AppState, replaces: &Value) -> Result<()> {
+    let (Some(batch), Some(of)) = (replaces["batch"].as_str(), replaces["of"].as_i64()) else {
+        return Ok(());
+    };
+    let there: i64 = crate::sql::scalar("SELECT count(*) FROM tasks WHERE status = 'SUCCESS' AND json_extract(payload, '$.overrides.replaces.batch') = ?")
+        .bind(batch)
+        .fetch_one(&st.pool)
+        .await?;
+    if there >= of {
+        let old: Vec<i64> = replaces["documents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect();
+        crate::api::documents::soft_delete(st, &old)
+            .await
+            .map_err(|e| anyhow!("{e:?}"))?;
+    }
+    Ok(())
 }
 
 /// The next task. Two that work on the same document do not run side by side: the older one could finish last.
@@ -980,17 +1007,6 @@ pub fn extract(
                     texts[idx].all = crate::render::with_filled_in(&o.text, &texts[idx].filled_in);
                 }
             }
-            let archive = match changed {
-                true => {
-                    glyphs.finish(&mut doc)?;
-                    doc.prune_objects();
-                    doc.compress();
-                    let mut out = vec![];
-                    doc.save_to(&mut out)?;
-                    Some(out)
-                }
-                false => None,
-            };
             let content: Vec<String> = texts.into_iter().map(|t| t.all).collect();
             let content = content.join("\n").trim().to_string();
             let first = pages.values().next();
@@ -1002,6 +1018,13 @@ pub fn extract(
                 .or_else(|| crate::render::render_page(bytes, 0, 500).ok())
                 .or_else(|| Some(make_thumb(&pdf_page_image(&doc, *first?, None).ok()?.img)))
                 .unwrap_or_else(|| placeholder_thumb(&content));
+            let archive = match changed {
+                true => {
+                    glyphs.finish(&mut doc)?;
+                    Some(pdfgen::packed(doc)?)
+                }
+                false => None,
+            };
             Ok(Extracted {
                 content,
                 pages: pages.len() as i64,

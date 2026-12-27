@@ -2,12 +2,16 @@
 use crate::{
     auth::AuthUser,
     error::{ApiError, ApiResult},
+    pdfgen,
     state::AppState,
 };
-use lopdf::{Document, Object};
+use lopdf::{Dictionary, Document, Object, ObjectId, dictionary};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// Highest page number accepted in a range, which is written out page by page.
 const MAX_PAGE: u32 = 100_000;
@@ -57,128 +61,171 @@ fn page_list(v: &Value) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-fn save(doc: &mut Document, path: &std::path::Path) -> ApiResult<()> {
-    doc.prune_objects();
-    doc.compress();
-    let tmp = path.with_extension("tmp");
-    doc.save(&tmp).map_err(|e| anyhow::anyhow!("{e}"))?;
-    std::fs::rename(&tmp, path)?;
+/// Runs work that takes a processor for a while where it holds up nobody else.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(anyhow::Error::from)?
+}
+
+fn open(path: &Path) -> ApiResult<Document> {
+    let doc = Document::load(path).map_err(anyhow::Error::from)?;
+    match doc.get_pages().is_empty() {
+        true if doc.is_encrypted() => Err(ApiError::bad(
+            "The PDF is protected by a password. Remove it first.",
+        )),
+        true => Err(ApiError::bad("The PDF has no pages.")),
+        false => Ok(doc),
+    }
+}
+
+/// The pages in their order, each with what it may have from the nodes above it in the file: its size, how it is turned,
+/// its fonts and pictures. Then it can stand in another place, or in another file.
+fn loose_pages(doc: &mut Document) -> Vec<ObjectId> {
+    let pages: Vec<ObjectId> = doc.get_pages().into_values().collect();
+    for page in &pages {
+        for key in [&b"Resources"[..], b"MediaBox", b"CropBox", b"Rotate"] {
+            let (mut at, mut found) = (*page, None);
+            // a file may be damaged so that this goes round in circles
+            for _ in 0..64 {
+                let Ok(d) = doc.get_dictionary(at) else { break };
+                if let Ok(v) = d.get(key) {
+                    found = Some(v.clone());
+                    break;
+                }
+                match d.get(b"Parent").and_then(Object::as_reference) {
+                    Ok(p) => at = p,
+                    Err(_) => break,
+                }
+            }
+            if let (Some(v), Ok(d)) = (found, doc.get_dictionary_mut(*page)) {
+                d.set(key, v);
+            }
+        }
+    }
+    pages
+}
+
+/// Makes these the pages of the file, in this order. Of any others nothing stays in it, whatever else refers to them.
+fn set_pages(doc: &mut Document, pages: &[ObjectId]) -> ApiResult<()> {
+    for gone in doc.get_pages().into_values() {
+        if !pages.contains(&gone) {
+            doc.objects.insert(gone, Object::Null);
+        }
+    }
+    let kids: Vec<Object> = pages.iter().map(|p| (*p).into()).collect();
+    let root = doc.add_object(
+        dictionary! { "Type" => "Pages", "Count" => kids.len() as i64, "Kids" => kids },
+    );
+    for p in pages {
+        doc.get_dictionary_mut(*p)
+            .map_err(anyhow::Error::from)?
+            .set("Parent", root);
+    }
+    doc.catalog_mut()
+        .map_err(anyhow::Error::from)?
+        .set("Pages", root);
     Ok(())
 }
 
-fn rotate_doc(path: &std::path::Path, degrees: i64) -> ApiResult<()> {
-    let mut doc = Document::load(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+fn rotated(path: &Path, degrees: i64) -> ApiResult<Vec<u8>> {
+    let mut doc = open(path)?;
     for (_, pid) in doc.get_pages() {
         let cur = crate::ingest::pdf_turns(&doc, pid) as i64 * 90;
         if let Ok(d) = doc.get_dictionary_mut(pid) {
             d.set("Rotate", Object::Integer((cur + degrees).rem_euclid(360)));
         }
     }
-    save(&mut doc, path)
+    Ok(pdfgen::packed(doc)?)
 }
 
-fn delete_pages_doc(path: &std::path::Path, pages: &[u32]) -> ApiResult<()> {
-    let mut doc = Document::load(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if pages.len() >= doc.get_pages().len() {
+/// The file with these pages (counted from 1) in this order, each turned by so many degrees. A page can come twice.
+fn with_pages(path: &Path, wanted: &[(u32, i64)]) -> ApiResult<Vec<u8>> {
+    let mut doc = open(path)?;
+    let mut all = vec![];
+    for page in loose_pages(&mut doc) {
+        let d = doc.get_dictionary(page).map_err(anyhow::Error::from)?;
+        all.push((page, d.clone()));
+    }
+    let mut order: Vec<ObjectId> = vec![];
+    for (n, turn) in wanted {
+        let page = (*n as usize).checked_sub(1).and_then(|i| all.get(i));
+        let (page, d) = page.ok_or_else(|| ApiError::bad(format!("Page {n} is out of bounds")))?;
+        let mut d = d.clone();
+        let before = d.get(b"Rotate").and_then(Object::as_i64).unwrap_or(0);
+        d.set("Rotate", (before + turn).rem_euclid(360));
+        order.push(match order.contains(page) {
+            true => doc.add_object(d),
+            false => {
+                doc.objects.insert(*page, d.into());
+                *page
+            }
+        });
+    }
+    set_pages(&mut doc, &order)?;
+    Ok(pdfgen::packed(doc)?)
+}
+
+fn without_pages(path: &Path, gone: &[u32]) -> ApiResult<Vec<u8>> {
+    let count = open(path)?.get_pages().len() as u32;
+    let left: Vec<(u32, i64)> = (1..=count)
+        .filter(|n| !gone.contains(n))
+        .map(|n| (n, 0))
+        .collect();
+    if left.is_empty() {
         return Err(ApiError::bad("Cannot delete all pages"));
     }
-    doc.delete_pages(pages);
-    save(&mut doc, path)
+    with_pages(path, &left)
 }
 
-fn merge_docs(paths: &[std::path::PathBuf]) -> ApiResult<Vec<u8>> {
-    let mut max_id = 1;
-    let mut pages: BTreeMap<lopdf::ObjectId, Object> = BTreeMap::new();
-    let mut objects: BTreeMap<lopdf::ObjectId, Object> = BTreeMap::new();
-    let mut merged = Document::with_version("1.5");
-    for p in paths {
-        let mut doc = Document::load(p).map_err(|e| anyhow::anyhow!("{e}"))?;
-        doc.renumber_objects_with(max_id);
-        max_id = doc.max_id + 1;
-        for (_, oid) in doc.get_pages() {
-            pages.insert(
-                oid,
-                doc.get_object(oid)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?
-                    .to_owned(),
-            );
-        }
-        objects.extend(doc.objects);
-    }
-    let (mut catalog, mut pages_obj) = (None, None);
-    for (oid, obj) in objects {
-        match obj.type_name().unwrap_or(b"") {
-            b"Catalog" => {
-                catalog.get_or_insert((oid, obj));
-            }
-            b"Pages" => {
-                if let Ok(d) = obj.as_dict() {
-                    let mut d = d.clone();
-                    if let Some((_, Object::Dictionary(old))) = &pages_obj {
-                        d.extend(old);
+fn merge_docs(paths: &[PathBuf]) -> ApiResult<Vec<u8>> {
+    let mut out = Document::with_version("1.7");
+    let mut pages = vec![];
+    // the fields of all forms, or a reader would not show what was filled in
+    let (mut form, mut fields) = (Dictionary::new(), vec![]);
+    for path in paths {
+        let mut doc = open(path)?;
+        doc.renumber_objects_with(out.max_id + 1);
+        out.max_id = doc.max_id;
+        pages.extend(loose_pages(&mut doc));
+        let read = |o: &Object| doc.dereference(o).ok().map(|o| o.1.clone());
+        let theirs = doc
+            .catalog()
+            .ok()
+            .and_then(|c| read(c.get(b"AcroForm").ok()?));
+        for (key, value) in theirs.iter().filter_map(|f| f.as_dict().ok()).flatten() {
+            match key.as_slice() {
+                b"Fields" => {
+                    if let Some(Object::Array(f)) = read(value) {
+                        fields.extend(f);
                     }
-                    pages_obj = Some((oid, Object::Dictionary(d)));
                 }
-            }
-            b"Page" | b"Outlines" | b"Outline" => {}
-            _ => {
-                merged.objects.insert(oid, obj);
+                // a form in another language, which stands in the place of the fields where it is known
+                b"XFA" => {}
+                _ if form.has(key) => {}
+                _ => form.set(key.clone(), value.clone()),
             }
         }
+        out.objects.extend(doc.objects);
     }
-    let (pages_id, pages_dict) = pages_obj.ok_or_else(|| ApiError::bad("no pages"))?;
-    let (catalog_id, catalog_obj) = catalog.ok_or_else(|| ApiError::bad("no catalog"))?;
-    for (oid, obj) in &pages {
-        if let Ok(d) = obj.as_dict() {
-            let mut d = d.clone();
-            d.set("Parent", pages_id);
-            merged.objects.insert(*oid, Object::Dictionary(d));
-        }
+    let mut catalog = dictionary! { "Type" => "Catalog" };
+    if !fields.is_empty() {
+        form.set("Fields", fields);
+        catalog.set("AcroForm", form);
     }
-    let mut pd = pages_dict
-        .as_dict()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .clone();
-    pd.set("Count", pages.len() as u32);
-    pd.set(
-        "Kids",
-        pages
-            .keys()
-            .map(|k| Object::Reference(*k))
-            .collect::<Vec<_>>(),
-    );
-    merged.objects.insert(pages_id, Object::Dictionary(pd));
-    let mut cd = catalog_obj
-        .as_dict()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .clone();
-    cd.set("Pages", pages_id);
-    cd.remove(b"Outlines");
-    merged.objects.insert(catalog_id, Object::Dictionary(cd));
-    merged.trailer.set("Root", catalog_id);
-    merged.max_id = merged.objects.keys().map(|k| k.0).max().unwrap_or(1);
-    merged.renumber_objects();
-    merged.compress();
-    let mut out = vec![];
-    merged
-        .save_to(&mut out)
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(out)
+    let catalog = out.add_object(catalog);
+    out.trailer.set("Root", catalog);
+    set_pages(&mut out, &pages)?;
+    Ok(pdfgen::packed(out)?)
 }
 
-fn split_doc(path: &std::path::Path, keep: &[u32]) -> ApiResult<Vec<u8>> {
-    let mut doc = Document::load(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let all: Vec<u32> = doc.get_pages().keys().cloned().collect();
-    let remove: Vec<u32> = all.into_iter().filter(|p| !keep.contains(p)).collect();
-    if remove.len() == doc.get_pages().len() {
-        return Err(ApiError::bad("page selection is empty or out of range"));
-    }
-    doc.delete_pages(&remove);
-    doc.prune_objects();
-    doc.compress();
-    let mut out = vec![];
-    doc.save_to(&mut out).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(out)
+/// Documents that make way for `of` new ones once all of those are there: `None` if they are to stay. The new ones have the
+/// same `batch`, by which the last of them is known (`ingest::make_way`).
+fn replaced(params: &Value, key: &str, ids: &[i64], of: usize) -> Option<Value> {
+    let batch = uuid::Uuid::new_v4().to_string();
+    (params[key] == true).then(|| json!({"batch": batch, "of": of, "documents": ids}))
 }
 
 async fn queue_new(
@@ -187,11 +234,16 @@ async fn queue_new(
     bytes: Vec<u8>,
     name: &str,
     overrides: Value,
+    replaces: Option<&Value>,
 ) -> ApiResult<()> {
     let dir = st.cfg.data_dir.join("tmp");
     tokio::fs::create_dir_all(&dir).await?;
     let p = dir.join(format!("{}.pdf", uuid::Uuid::new_v4()));
     crate::files::replace(p.clone(), bytes).await?;
+    let mut overrides = overrides;
+    if let Some(r) = replaces {
+        overrides["replaces"] = r.clone();
+    }
     crate::ingest::enqueue_file(st, &p, name, Some(u.id), overrides, true, "manual").await?;
     Ok(())
 }
@@ -227,20 +279,35 @@ pub async fn run(
                 if !f.is_pdf {
                     return Err(ApiError::bad("rotate is only supported for PDF documents"));
                 }
-                rotate_doc(&f.orig, deg)?;
-                if let Some(a) = &f.archive {
-                    rotate_doc(a, deg)?;
-                }
-                crate::crops::pages_turned(&st.pool, *id, deg / 90).await?;
-                rotate_thumb(st, *id, deg);
+                let (orig, archive, thumb) = (
+                    f.orig.clone(),
+                    f.archive.clone(),
+                    st.cfg.thumbs_dir().join(format!("{id:07}.webp")),
+                );
                 // The text layer turns with its page, so nothing has to be read again. (Doing so would
                 // also turn a page back that Tesseract finds upright the other way.)
-                let sum = |p: &std::path::Path| -> ApiResult<String> {
-                    Ok(crate::enc::hex(Sha256::digest(std::fs::read(p)?)))
-                };
-                let archive_sum = f.archive.as_deref().map(sum).transpose()?;
+                let (new_orig, new_archive, new_thumb) = blocking(move || {
+                    Ok((
+                        rotated(&orig, deg)?,
+                        archive.map(|a| rotated(&a, deg)).transpose()?,
+                        turned_thumb(&thumb, deg),
+                    ))
+                })
+                .await?;
+                // both or none: from here on only the disk can fail
+                let sum = |b: &[u8]| crate::enc::hex(Sha256::digest(b));
+                let (orig_sum, archive_sum) = (sum(&new_orig), new_archive.as_deref().map(sum));
+                crate::files::replace(f.orig.clone(), new_orig).await?;
+                if let (Some(a), Some(b)) = (&f.archive, new_archive) {
+                    crate::files::replace(a.clone(), b).await?;
+                }
+                crate::crops::pages_turned(&st.pool, *id, deg / 90).await?;
+                if let Some(t) = new_thumb {
+                    let file = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
+                    crate::files::replace(file, t).await?;
+                }
                 crate::sql::query("UPDATE documents SET checksum = ?, archive_checksum = ?, modified = ? WHERE id = ?")
-                    .bind(sum(&f.orig)?).bind(archive_sum).bind(crate::sql::now()).bind(id)
+                    .bind(orig_sum).bind(archive_sum).bind(crate::sql::now()).bind(id)
                     .execute(&st.pool).await?;
             }
         }
@@ -256,7 +323,9 @@ pub async fn run(
                         "delete_pages is only supported for PDF documents",
                     ));
                 }
-                delete_pages_doc(&f.orig, &pages)?;
+                let (orig, gone) = (f.orig.clone(), pages.clone());
+                let left = blocking(move || without_pages(&orig, &gone)).await?;
+                crate::files::replace(f.orig.clone(), left).await?;
                 crate::crops::pages_deleted(&st.pool, *id, &pages).await?;
                 crate::looks::pages_deleted(&st.pool, *id, &pages).await?;
                 if let Some(a) = &f.archive {
@@ -282,9 +351,8 @@ pub async fn run(
             for id in docs {
                 paths.push(source_pdf(&files(st, *id).await?)?);
             }
-            let merged = tokio::task::spawn_blocking(move || merge_docs(&paths))
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))??;
+            let merged = blocking(move || merge_docs(&paths)).await?;
+            let gone = replaced(params, "delete_originals", docs, 1);
             let mut ov = metadata_overrides(st, meta_id).await?;
             let first = files(st, docs[0]).await?;
             ov["title"] =
@@ -295,11 +363,9 @@ pub async fn run(
                 merged,
                 &format!("{}_merged.pdf", first.name.trim_end_matches(".pdf")),
                 ov,
+                gone.as_ref(),
             )
             .await?;
-            if params["delete_originals"].as_bool().unwrap_or(false) {
-                crate::api::documents::soft_delete(st, docs).await?;
-            }
         }
         "split" => {
             let id = *docs
@@ -348,12 +414,14 @@ pub async fn run(
                     ));
                 }
             };
+            if groups.iter().any(Vec::is_empty) {
+                return Err(ApiError::bad("page selection is empty or out of range"));
+            }
+            let gone = replaced(params, "delete_originals", &[id], groups.len());
             let ov = metadata_overrides(st, id).await?;
             for (i, g) in groups.iter().enumerate() {
-                let (s, g2) = (src.clone(), g.clone());
-                let bytes = tokio::task::spawn_blocking(move || split_doc(&s, &g2))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))??;
+                let (s, g2) = (src.clone(), g.iter().map(|n| (*n, 0)).collect::<Vec<_>>());
+                let bytes = blocking(move || with_pages(&s, &g2)).await?;
                 let mut o = ov.clone();
                 o["title"] = Value::String(format!(
                     "{} (part {})",
@@ -366,11 +434,9 @@ pub async fn run(
                     bytes,
                     &format!("{}_{}.pdf", f.name.trim_end_matches(".pdf"), i + 1),
                     o,
+                    gone.as_ref(),
                 )
                 .await?;
-            }
-            if params["delete_originals"].as_bool().unwrap_or(false) {
-                crate::api::documents::soft_delete(st, &[id]).await?;
             }
         }
         "edit_pdf" => {
@@ -401,6 +467,11 @@ pub async fn run(
                     .push((page, op["rotate"].as_i64().unwrap_or(0)));
             }
             let update = params["update_document"].as_bool().unwrap_or(false);
+            if update && !f.is_pdf {
+                return Err(ApiError::bad(
+                    "update_document is only supported for PDF documents",
+                ));
+            }
             if update && groups.len() > 1 {
                 return Err(ApiError::bad(
                     "update_document only allowed with a single output document",
@@ -411,11 +482,10 @@ pub async fn run(
             } else {
                 json!({})
             };
+            let gone = replaced(params, "delete_original", &[id], groups.len()).filter(|_| !update);
             for (n, pages) in groups.iter() {
                 let (s, p2) = (src.clone(), pages.clone());
-                let bytes = tokio::task::spawn_blocking(move || edit_pdf_output(&s, &p2))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))??;
+                let bytes = blocking(move || with_pages(&s, &p2)).await?;
                 if update {
                     crate::files::replace(f.orig.clone(), bytes).await?;
                     // made from the archive version, which is cut and cleaned up already
@@ -439,12 +509,10 @@ pub async fn run(
                         bytes,
                         &format!("{}_edited_{}.pdf", f.name.trim_end_matches(".pdf"), n + 1),
                         o,
+                        gone.as_ref(),
                     )
                     .await?;
                 }
-            }
-            if !update && params["delete_original"].as_bool().unwrap_or(false) {
-                crate::api::documents::soft_delete(st, &[id]).await?;
             }
         }
         "remove_password" => {
@@ -460,16 +528,13 @@ pub async fn run(
                     ));
                 }
                 let (path, pw2) = (f.orig.clone(), pw.clone());
-                let bytes = tokio::task::spawn_blocking(move || -> ApiResult<Vec<u8>> {
-                    let mut doc = Document::load_with_password(&path, &pw2).map_err(|_| {
+                let bytes = blocking(move || {
+                    let doc = Document::load_with_password(&path, &pw2).map_err(|_| {
                         ApiError::bad("Could not open the PDF with the given password")
                     })?;
-                    let mut out = vec![];
-                    doc.save_to(&mut out).map_err(|e| anyhow::anyhow!("{e}"))?;
-                    Ok(out)
+                    Ok(pdfgen::packed(doc)?)
                 })
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))??;
+                .await?;
                 if params["update_document"].as_bool().unwrap_or(false) {
                     crate::files::replace(f.orig.clone(), bytes).await?;
                     crate::ingest::enqueue_reprocess(st, *id, Some(u.id)).await?;
@@ -485,11 +550,9 @@ pub async fn run(
                         bytes,
                         &format!("{}_unlocked.pdf", f.name.trim_end_matches(".pdf")),
                         ov,
+                        replaced(params, "delete_original", &[*id], 1).as_ref(),
                     )
                     .await?;
-                    if params["delete_original"].as_bool().unwrap_or(false) {
-                        crate::api::documents::soft_delete(st, &[*id]).await?;
-                    }
                 }
             }
         }
@@ -498,81 +561,16 @@ pub async fn run(
     Ok(json!({"result": "OK", "affected_documents": docs}))
 }
 
-fn rotate_thumb(st: &AppState, id: i64, degrees: i64) {
-    let p = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
-    if let Ok(img) = image::open(&p) {
-        let r = match degrees.rem_euclid(360) {
-            90 => img.rotate90(),
-            180 => img.rotate180(),
-            270 => img.rotate270(),
-            _ => img,
-        };
-        if let Ok(b) = crate::thumbs::file(&r) {
-            let _ = std::fs::write(p, b);
-        }
-    }
-}
-
-/// Build one output PDF from `(page, rotate)` operations: keeps only the listed pages, in the listed order.
-fn edit_pdf_output(path: &std::path::Path, pages: &[(u32, i64)]) -> ApiResult<Vec<u8>> {
-    let mut doc = Document::load(path).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let map = doc.get_pages();
-    let mut order: Vec<lopdf::ObjectId> = vec![];
-    for (n, rot) in pages {
-        let pid = *map
-            .get(n)
-            .ok_or_else(|| ApiError::bad(format!("Page {n} is out of bounds")))?;
-        if *rot != 0 {
-            let cur = doc
-                .get_dictionary(pid)
-                .ok()
-                .and_then(|d| d.get(b"Rotate").ok())
-                .and_then(|o| o.as_i64().ok())
-                .unwrap_or(0);
-            if let Ok(d) = doc.get_dictionary_mut(pid) {
-                d.set("Rotate", Object::Integer((cur + rot).rem_euclid(360)));
-            }
-        }
-        if !order.contains(&pid) {
-            order.push(pid);
-        }
-    }
-    let remove: Vec<u32> = map
-        .iter()
-        .filter(|(_, id)| !order.contains(id))
-        .map(|(n, _)| *n)
-        .collect();
-    if !remove.is_empty() {
-        doc.delete_pages(&remove);
-    }
-    // reorder the page tree to the requested order
-    let pages_id = doc
-        .catalog()
-        .ok()
-        .and_then(|c| c.get(b"Pages").ok())
-        .and_then(|p| p.as_reference().ok());
-    if let Some(pid) = pages_id {
-        if let Ok(d) = doc.get_dictionary_mut(pid) {
-            d.set(
-                "Kids",
-                order
-                    .iter()
-                    .map(|o| Object::Reference(*o))
-                    .collect::<Vec<_>>(),
-            );
-            d.set("Count", order.len() as i64);
-        }
-        for o in &order {
-            if let Ok(d) = doc.get_dictionary_mut(*o) {
-                d.set("Parent", pid);
-            }
-        }
-    }
-    doc.prune_objects();
-    doc.compress();
-    let mut out = vec![];
-    doc.save_to(&mut out).map_err(|e| anyhow::anyhow!("{e}"))?;
-    Ok(out)
+/// The thumbnail, turned the same way.
+fn turned_thumb(path: &Path, degrees: i64) -> Option<Vec<u8>> {
+    let img = image::open(path).ok()?;
+    let img = match degrees.rem_euclid(360) {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        _ => img,
+    };
+    crate::thumbs::file(&img).ok()
 }
 
 trait SplitDash {
@@ -583,6 +581,160 @@ impl SplitDash for str {
         match self.split_once('-') {
             Some((a, b)) => (a.trim(), true, b.trim()),
             None => (self.trim(), false, ""),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        pdfgen::{PdfPage, tests::write_text},
+        render::page_texts,
+    };
+
+    struct Dir(PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl Dir {
+        fn new() -> Self {
+            let d = std::env::temp_dir().join(format!("wp-ops-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+        /// A file with pages of text that have everything from the node above them, as some programs write it.
+        fn pdf(&self, name: &str, size: (i64, i64), turned: i64, texts: &[&str]) -> PathBuf {
+            let page = PdfPage {
+                img: image::DynamicImage::new_luma8(10, 10),
+                jpeg: None,
+                words: vec![],
+                size_pt: Some((100.0, 100.0)),
+                dpi: 72.0,
+            };
+            let pages = vec![page; texts.len()];
+            let mut doc = Document::load_mem(&pdfgen::build(&pages, "t").unwrap()).unwrap();
+            let mut resources = None;
+            let mut field = None;
+            for (page, text) in doc.get_pages().into_values().zip(texts) {
+                write_text(&mut doc, page, text);
+                let value = lopdf::text_string(&format!("field of {text}"));
+                let f = doc.add_object(dictionary! { "Subtype" => "Widget", "FT" => "Tx", "T" => value.clone(), "V" => value, "Rect" => vec![1.into(), 1.into(), 9.into(), 9.into()] });
+                field = Some(f);
+                let d = doc.get_dictionary_mut(page).unwrap();
+                d.set("Annots", vec![f.into()]);
+                resources = d.remove(b"Resources");
+                d.remove(b"MediaBox");
+            }
+            let above = doc.catalog().unwrap().get(b"Pages").unwrap();
+            let above = doc
+                .get_dictionary_mut(above.as_reference().unwrap())
+                .unwrap();
+            above.set("Resources", resources.unwrap());
+            above.set(
+                "MediaBox",
+                vec![0.into(), 0.into(), size.0.into(), size.1.into()],
+            );
+            above.set("Rotate", turned);
+            let form = dictionary! { "Fields" => vec![field.unwrap().into()], "DA" => Object::string_literal(name) };
+            let form = doc.add_object(form);
+            doc.catalog_mut().unwrap().set("AcroForm", form);
+            let path = self.0.join(name);
+            doc.save(&path).unwrap();
+            path
+        }
+    }
+
+    /// Size, turn and text of every page.
+    fn pages(pdf: &[u8]) -> Vec<((i64, i64), i64, String)> {
+        let doc = Document::load_mem(pdf).unwrap();
+        // nothing is left that nobody refers to, and the file says how much is in it
+        let is_table =
+            |id: &ObjectId| doc.get_object(*id).and_then(Object::type_name).ok() == Some(b"XRef");
+        let mut idle = doc.clone().prune_objects();
+        idle.retain(|id| !is_table(id));
+        assert_eq!(idle, []);
+        let last = doc.objects.keys().map(|k| i64::from(k.0)).max().unwrap();
+        let size = doc.trailer.get(b"Size").and_then(Object::as_i64);
+        assert_eq!(size.ok(), Some(last + 1));
+        let texts = page_texts(pdf, &doc, doc.get_pages().iter());
+        doc.get_pages()
+            .into_values()
+            .zip(texts)
+            .map(|(p, t)| {
+                let d = doc.get_dictionary(p).unwrap();
+                let b = d.get(b"MediaBox").unwrap().as_array().unwrap();
+                let turned = d.get(b"Rotate").and_then(Object::as_i64).unwrap_or(0);
+                let size = (b[2].as_i64().unwrap(), b[3].as_i64().unwrap());
+                (size, turned, t.printed)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn merged_pages_keep_their_size_their_turn_and_their_fonts() {
+        let dir = Dir::new();
+        let a = dir.pdf("a.pdf", (595, 842), 90, &["First", "Second"]);
+        let b = dir.pdf("b.pdf", (420, 595), 0, &["Third"]);
+        let merged = merge_docs(&[a.clone(), b, a]).unwrap();
+        let large = (595, 842);
+        let expected = [
+            (large, 90, "First".to_string()),
+            (large, 90, "Second".into()),
+            ((420, 595), 0, "Third".into()),
+            (large, 90, "First".into()),
+            (large, 90, "Second".into()),
+        ];
+        assert_eq!(pages(&merged), expected);
+        let doc = Document::load_mem(&merged).unwrap();
+        let form = doc.catalog().unwrap().get(b"AcroForm").unwrap();
+        let form = form.as_dict().unwrap();
+        assert_eq!(form.get(b"Fields").unwrap().as_array().unwrap().len(), 3);
+        assert_eq!(form.get(b"DA").unwrap().as_str().unwrap(), b"a.pdf");
+    }
+
+    #[test]
+    fn pages_are_put_in_order_turned_and_really_gone() {
+        let dir = Dir::new();
+        let path = dir.pdf("a.pdf", (595, 842), 90, &["One", "Two", "Three"]);
+        // a bookmark to the page that goes
+        let mut doc = Document::load(&path).unwrap();
+        let second = doc.get_pages()[&2];
+        let mark = doc.add_object(dictionary! { "Title" => Object::string_literal("x"), "Dest" => vec![second.into(), "Fit".into()] });
+        let marks = doc.add_object(dictionary! { "Type" => "Outlines", "First" => mark });
+        doc.catalog_mut().unwrap().set("Outlines", marks);
+        doc.save(&path).unwrap();
+
+        let large = (595, 842);
+        let out = with_pages(&path, &[(3, 0), (1, 90), (1, 270)]).unwrap();
+        let expected = [
+            (large, 90, "Three".to_string()),
+            (large, 180, "One".into()),
+            (large, 0, "One".into()),
+        ];
+        assert_eq!(pages(&out), expected);
+        let out = without_pages(&path, &[2]).unwrap();
+        assert_eq!(pages(&out).len(), 2);
+        assert!(
+            out == without_pages(&path, &[2]).unwrap(),
+            "the same file each time, or it would not be known again"
+        );
+        let doc = Document::load_mem(&out).unwrap();
+        for o in doc.objects.values() {
+            let text = match o {
+                Object::Stream(s) => s.get_plain_content().unwrap_or_default(),
+                o => format!("{o:?}").into_bytes(),
+            };
+            assert!(!text.windows(3).any(|w| w == b"Two"), "{o:?}");
+        }
+        assert!(without_pages(&path, &[1, 2, 3]).is_err());
+        assert!(with_pages(&path, &[(0, 0)]).is_err());
+        assert!(with_pages(&path, &[(4, 0)]).is_err());
+        let turned = Document::load_mem(&rotated(&path, 270).unwrap()).unwrap();
+        for page in turned.get_pages().into_values() {
+            assert_eq!(crate::ingest::pdf_turns(&turned, page), 0);
         }
     }
 }

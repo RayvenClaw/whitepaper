@@ -88,3 +88,22 @@ If the rules of several correspondents match a new document it SHALL get the fir
 #### Scenario: Two rules
 - **WHEN** a letter mentions both "Acme" and "Stadtwerke", and each is the rule of a correspondent
 - **THEN** its correspondent is "Acme"
+
+### Requirement: Pages stay what they are
+When pages are merged, split, put in order, turned or deleted, each SHALL keep its size, the way it is turned, its fonts and pictures and what was filled in, also where the file says that for several pages together. Of deleted
+pages nothing SHALL stay in the file. A page SHALL be able to come twice.
+
+#### Scenario: Files from a Mac
+- **WHEN** a PDF whose pages have their size in common, in A4, is merged with another one in A5
+- **THEN** the pages of the first are A4 and those of the second A5
+
+#### Scenario: Bookmark
+- **WHEN** a page is deleted that a bookmark leads to
+- **THEN** its text is not in the file any more
+
+### Requirement: Originals until their successors are there
+Documents that are to be deleted after merging or splitting SHALL go to the trash when everything that was made of them has been taken in, and stay if something of it was not. The original of a picture SHALL NOT be replaced by a PDF.
+
+#### Scenario: Full disk
+- **WHEN** a document is split in two with its original to be deleted, and one of the two cannot be stored
+- **THEN** the original is still there

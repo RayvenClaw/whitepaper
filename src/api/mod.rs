@@ -4046,6 +4046,72 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn originals_stay_until_all_that_is_made_of_them_is_there() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let page = crate::pdfgen::PdfPage {
+            img: image::DynamicImage::new_luma8(100, 140),
+            jpeg: None,
+            words: vec![],
+            size_pt: Some((595.0, 842.0)),
+            dpi: 72.0,
+        };
+        let mut pdf =
+            lopdf::Document::load_mem(&crate::pdfgen::build(&[page.clone(), page], "t").unwrap())
+                .unwrap();
+        for (n, page) in pdf.get_pages() {
+            let text = format!("Page number {n} of the contract");
+            crate::pdfgen::tests::write_text(&mut pdf, page, &text);
+        }
+        let mut b = vec![];
+        pdf.save_to(&mut b).unwrap();
+        let id = ingest(&st, "contract.pdf", &b).await;
+        let split = async |delete: bool| {
+            let b = json!({"documents": [id], "method": "split", "parameters": {"pages": "1,2", "delete_originals": delete}});
+            let uri = "/api/documents/bulk_edit/";
+            let (s, _, j) = call(&app, "POST", uri, Some(&t), Some(b), None).await;
+            assert_eq!(s, StatusCode::OK, "{j}");
+        };
+        let left = async || -> Vec<i64> {
+            crate::sql::scalar("SELECT id FROM documents WHERE deleted_at IS NULL ORDER BY id")
+                .fetch_all(&st.pool)
+                .await
+                .unwrap()
+        };
+        split(false).await;
+        work(&st).await;
+        assert_eq!(left().await, [id, id + 1, id + 2]);
+        // one of the two cannot be taken in
+        split(true).await;
+        let parts = std::fs::read_dir(st.cfg.data_dir.join("tmp")).unwrap();
+        let part = parts
+            .flatten()
+            .find(|f| f.path().extension().is_some_and(|e| e == "pdf"));
+        std::fs::remove_file(part.unwrap().path()).unwrap();
+        work(&st).await;
+        assert_eq!(left().await, [id, id + 1, id + 2, id + 3]);
+        split(true).await;
+        assert!(left().await.contains(&id), "nothing was made of it yet");
+        work(&st).await;
+        assert_eq!(left().await, [id + 1, id + 2, id + 3, id + 4, id + 5]);
+        let kept: Option<String> =
+            crate::sql::scalar("SELECT deleted_at FROM documents WHERE id = ?")
+                .bind(id)
+                .fetch_one(&st.pool)
+                .await
+                .unwrap();
+        assert!(kept.is_some(), "in the trash");
+
+        // a photo stays one
+        let png = include_bytes!("../../tests/fixtures/german_invoice.png");
+        let photo = ingest(&st, "photo.png", png).await;
+        let b = json!({"documents": [photo], "method": "edit_pdf", "parameters": {"update_document": true, "operations": [{"page": 1, "rotate": 90}]}});
+        let uri = "/api/documents/bulk_edit/";
+        let (s, _, _) = call(&app, "POST", uri, Some(&t), Some(b), None).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
     /// A letter with scans behind it, as people send them by mail.
     #[tokio::test]
     async fn scans_behind_a_page_of_text_are_read_too() {

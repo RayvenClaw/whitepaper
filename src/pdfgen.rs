@@ -179,6 +179,17 @@ impl Glyphs {
     }
 }
 
+/// The file of a PDF that was changed: without what nothing refers to any more.
+pub fn packed(mut doc: Document) -> Result<Vec<u8>> {
+    doc.prune_objects();
+    // the file says how many objects it has
+    doc.max_id = doc.objects.keys().map(|k| k.0).max().unwrap_or(0);
+    doc.compress();
+    let mut out = vec![];
+    doc.save_to(&mut out)?;
+    Ok(out)
+}
+
 /// What the font is called on the pages.
 pub const FONT: &str = "BlankText";
 
