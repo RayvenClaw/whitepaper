@@ -60,7 +60,7 @@ pub(super) struct Rest {
     held: Option<(usize, usize)>,
     notices: Vec<(i64, String)>,
     deadlines: Vec<(i64, String, String)>,
-    recent: Vec<Doc>,
+    recent: Arc<Vec<Doc>>,
 }
 
 /// A view and its number of documents, if the phone can tell.
@@ -128,7 +128,7 @@ impl Rest {
             held: Engine::held(s),
             notices: s.notices()?,
             deadlines,
-            recent: s.recent(length)?,
+            recent: same(&before.recent, s.recent(length)?),
         })
     }
 }
@@ -453,11 +453,12 @@ impl Ctl {
         self.thumbs.look_in(&r.root);
         let names = r.names.clone();
         let renamed = !Arc::ptr_eq(&self.names.replace(names.clone()), &names);
-        self.inbox.set(r.inbox.clone(), names.clone());
+        self.inbox.set(r.inbox.clone(), names.clone(), None);
+        self.recent.set(r.recent.clone(), names.clone(), None);
         ui.set_inbox_count(r.inbox.len() as i32);
         if let Some(docs) = v.docs {
             ui.set_doc_count(docs.len() as i32);
-            self.docs.set(docs, names);
+            self.docs.set(docs, names, Some(self.sorted_by(&v.filter)));
             // another question has another answer, and that is read from its beginning
             let mut asked = self.listed.borrow_mut();
             if *asked != v.filter {
@@ -485,7 +486,7 @@ impl Ctl {
         types.truncate(self.home_length());
         let types = types.iter().map(|e| pick_item(e, false)).collect();
         ui.set_types(fresh(ui.get_types(), types));
-        self.show_desk(&r.deadlines, &r.recent);
+        self.show_desk(&r.deadlines);
         self.show_home_parts();
         ui.set_library_empty(r.counts.docs == 0);
         self.show_filter();
@@ -504,6 +505,17 @@ impl Ctl {
         }
         self.show_state(&r);
         self.show_widget(&r);
+    }
+
+    /// What the list is really sorted by: a view has an order of its own, which counts until the user chooses another one.
+    pub(super) fn sorted_by(&self, f: &Filter) -> Order {
+        let own = (f.view.filter(|_| f.order == Order::Created))
+            .and_then(|id| self.raw_one("saved_views", id))
+            .and_then(|v| {
+                let by = v["sort_field"].as_str()?;
+                Order::ALL.into_iter().find(|o| o.field().0 == by)
+            });
+        own.unwrap_or(f.order)
     }
 
     fn show_views(&self, l: Counted) {
@@ -537,7 +549,7 @@ impl Ctl {
             desk.get_home_deadlines() && desk.get_deadlines().row_count() > 0,
             desk.get_home_views() && ui.get_views().row_count() > 0,
             desk.get_home_types() && ui.get_types().row_count() > 0,
-            desk.get_home_recent() && desk.get_recent().row_count() > 0,
+            desk.get_home_recent() && ui.get_recent_docs().row_count() > 0,
         ];
         let parts = (self.home_order().into_iter())
             .filter(|p| has[*p as usize])

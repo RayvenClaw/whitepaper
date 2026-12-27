@@ -7,7 +7,7 @@ mod server;
 
 use screen::{Screen, init};
 use server::Server;
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 use std::path::PathBuf;
 use whitepaper_app::{Page, Ui, phone::Event};
 use whitepaper_mobile_core::{scan::PdfWriter, sync::Connection, util};
@@ -119,7 +119,7 @@ fn a_day_with_the_app() {
 
     srv.state().views = vec![
         serde_json::json!({"id": 1, "name": "Inbox", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 5, "value": "true"}]}),
-        serde_json::json!({"id": 2, "name": "Bicycle", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 0, "value": "bicycle"}]}),
+        serde_json::json!({"id": 2, "name": "Bicycle", "sort_field": "title", "sort_reverse": true, "filter_rules": [{"rule_type": 0, "value": "bicycle"}]}),
         serde_json::json!({"id": 3, "name": "Amount over 100", "sort_field": "created", "sort_reverse": true, "filter_rules": [{"rule_type": 36, "value": "over 100"}]}),
     ];
 
@@ -321,6 +321,8 @@ fn a_day_with_the_app() {
     s.shot("07b-views");
     s.tap("View Bicycle");
     s.wait("1 document");
+    // it is sorted by title, so that is what stands above, and not a month
+    assert_eq!(ui().get_docs().row_data(0).unwrap().head, "I");
     s.tap("View");
     // only the server can tell what is in this one, and it did so with the sync
     s.tap("View Amount over 100");
@@ -381,7 +383,6 @@ fn a_day_with_the_app() {
     });
     s.shot("08-document");
     let before = ui().get_view_pages();
-    use slint::Model;
     assert_eq!(before.row_count(), 7);
     s.wait("Page 1 of 7");
     s.tap("Next page");
@@ -661,6 +662,50 @@ fn a_day_with_the_app() {
     s.tap("Documents");
     s.pump(200);
     s.shot("21-documents-dark");
+
+    // ---- the same documents as pages beside each other ----
+    s.tap("Settings");
+    s.scroll_tap("Light");
+    s.ctl.back();
+    s.tap("Documents");
+    s.tap("Show as pages");
+    s.pump(400);
+    let first = |i: usize| ui().get_docs().row_data(i).unwrap().title.to_string();
+    let (a, b) = (s.find(&first(0)).unwrap(), s.find(&first(1)).unwrap());
+    let (a, b) = (a.absolute_position(), b.absolute_position());
+    assert!(a.y == b.y && a.x < b.x, "side by side: {a:?} {b:?}");
+    s.shot("21b-pages");
+    s.narrow("21b-pages");
+    s.stretched("21b-pages");
+    s.hold((a.x + 60.0, a.y + 60.0), 600);
+    assert!(ui().get_ticking() && ui().get_ticked() == 1);
+    s.tap(&first(1));
+    assert_eq!(ui().get_ticked(), 2);
+    s.tap("Cancel");
+    s.tap(&first(1));
+    s.until("opened", |_| ui().get_page() == Page::Document);
+    assert_eq!(ui().get_doc_title(), first(1).as_str());
+    s.ctl.back();
+    s.tap("Show as a list");
+    s.wait("Show as pages");
+
+    // ---- what the licences want said ----
+    s.tap("Settings");
+    s.scroll_tap("About");
+    s.wait("ABSOLUTELY NO WARRANTY");
+    s.shot("21c-about");
+    s.narrow("21c-about");
+    s.tap("Licence");
+    s.wait("GNU GENERAL PUBLIC LICENSE");
+    s.shot("21d-licence");
+    s.narrow("21d-licence");
+    s.ctl.back();
+    s.tap("Works of others");
+    s.wait("notices.py");
+    s.ctl.back();
+    assert_eq!(ui().get_page(), Page::About);
+    s.ctl.back();
+    s.ctl.back();
 
     // ---- backup, encrypted; then a new phone without a server ----
     s.tap("Settings");

@@ -4,6 +4,7 @@ description = "Library, sync, upload queue, scanning and backup of the whitepape
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
 
 [dependencies]
 age = "0.13.0"

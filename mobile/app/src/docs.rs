@@ -17,10 +17,10 @@ use whitepaper_mobile_core::{
     util,
 };
 
-/// Pictures that are kept: about a dozen screens full.
-const CACHED: usize = 150;
-/// How many pixels wide they are: as on the sharpest screens, and no more, as each is kept uncompressed.
-const WIDTH: u32 = 240;
+/// How many pixels wide pictures are, as on the sharpest screens and no more, as each is kept uncompressed; and how many
+/// are kept: about a dozen screens full of small ones, and half as much memory again for large ones.
+const SMALL: (u32, usize) = (240, 150);
+const LARGE: (u32, usize) = (480, 56);
 /// Pictures that wait to be made: more than fit on any screen.
 const WAITING: usize = 24;
 /// More changes than this at once, and the list is drawn anew.
@@ -92,6 +92,7 @@ struct Wanted {
     id: i64,
     rev: Option<String>,
     path: PathBuf,
+    width: u32,
 }
 
 struct Thumb {
@@ -110,6 +111,7 @@ pub struct Thumbs {
     asked: Arc<Mutex<Vec<Wanted>>>,
     workers: [Worker; 2],
     turn: Cell<usize>,
+    size: Cell<(u32, usize)>,
 }
 
 impl Thumbs {
@@ -122,7 +124,18 @@ impl Thumbs {
             asked: Default::default(),
             workers: [Worker::new("thumbnails 1"), Worker::new("thumbnails 2")],
             turn: Default::default(),
+            size: Cell::new(SMALL),
         }
+    }
+
+    /// The list of documents shows them larger now, or smaller again. True if that is something new.
+    pub fn enlarge(&self, yes: bool) -> bool {
+        let size = if yes { LARGE } else { SMALL };
+        let new = self.size.replace(size) != size;
+        if new {
+            self.forget();
+        }
+        new
     }
 
     /// Where the files are; a restored backup has them elsewhere.
@@ -168,6 +181,7 @@ impl Thumbs {
                 id: d.id,
                 rev: d.thumb.clone(),
                 path: self.file(d.id),
+                width: self.size.get().0,
             });
             while asked.len() > WAITING {
                 // scrolled past: asked for again when it comes back
@@ -179,7 +193,7 @@ impl Thumbs {
         self.workers[self.turn.get()].run(
             move || {
                 let w = asked.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
-                let i = render::thumbnail(&w.path, WIDTH).ok();
+                let i = render::thumbnail(&w.path, w.width).ok();
                 Some((w, i.map(|i| to_buffer(&i))))
             },
             |c, r| {
@@ -188,6 +202,7 @@ impl Thumbs {
                 {
                     c.docs.redraw(w.id);
                     c.inbox.redraw(w.id);
+                    c.recent.redraw(w.id);
                 }
             },
         );
@@ -196,6 +211,9 @@ impl Thumbs {
 
     /// False if it is not wanted any more.
     fn keep(&self, w: &Wanted, picture: Option<Image>) -> bool {
+        if w.width != self.size.get().0 {
+            return false;
+        }
         let mut ready = self.ready.borrow_mut();
         let Some(t) = ready.get_mut(&w.id).filter(|t| t.rev == w.rev) else {
             return false;
@@ -204,7 +222,7 @@ impl Thumbs {
         let mut order = self.order.borrow_mut();
         order.retain(|id| *id != w.id);
         order.push_back(w.id);
-        if order.len() > CACHED
+        if order.len() > self.size.get().1
             && let Some(old) = order.pop_front()
         {
             ready.remove(&old);
@@ -222,6 +240,8 @@ pub struct DocModel {
     thumbs: Rc<Thumbs>,
     /// The list of the inbox rather than of all documents.
     inbox: bool,
+    /// What the documents are sorted by, if those that have it in common shall lie together.
+    order: Cell<Option<Order>>,
     notify: ModelNotify,
 }
 
@@ -233,14 +253,19 @@ impl DocModel {
             ticked: Default::default(),
             thumbs,
             inbox,
+            order: Default::default(),
             notify: Default::default(),
         }
     }
 
     /// Show these documents. Rows that stay the same are not touched, so that a finger on one of them stays on it,
     /// and the list keeps its place unless it is another list altogether.
-    pub fn set(&self, new: Arc<Vec<Doc>>, names: Arc<Names>) {
+    pub fn set(&self, new: Arc<Vec<Doc>>, names: Arc<Names>, order: Option<Order>) {
         let old = self.docs.replace(new.clone());
+        if self.order.replace(order) != order {
+            self.names.replace(names);
+            return self.notify.reset();
+        }
         let renamed = {
             let before = self.names.replace(names.clone());
             !Arc::ptr_eq(&before, &names) && before != names
@@ -264,6 +289,12 @@ impl DocModel {
         if come > 0 {
             self.notify.row_added(head, come);
         }
+        // beside one that is new, gone or different another card may begin or end
+        let mut changed = vec![false; new.len() + 2];
+        if gone + come > 0 {
+            changed[head] = true;
+            changed[head + come + 1] = true;
+        }
         for i in (0..head).chain(new.len() - tail..new.len()) {
             let was = if i < head {
                 i
@@ -271,8 +302,12 @@ impl DocModel {
                 i + old.len() - new.len()
             };
             if renamed || old[was] != new[i] {
-                self.notify.row_changed(i);
+                changed[i..i + 3].fill(true);
             }
+        }
+        // each stands one further on, so that the first has one before it
+        for i in (0..new.len()).filter(|i| changed[i + 1]) {
+            self.notify.row_changed(i);
         }
     }
 
@@ -302,16 +337,26 @@ impl DocModel {
 
     /// What the list has at this place, for whoever scrolls past quickly: a month, a letter, a name.
     pub fn word(&self, i: usize, order: Order) -> String {
+        self.common(i, order).unwrap_or_else(|| {
+            let n = self.docs.borrow().len();
+            if i < n {
+                format!("{} of {n}", i + 1)
+            } else {
+                String::new()
+            }
+        })
+    }
+
+    /// What a document has in common with those beside it when they are sorted so; `None` if that says nothing.
+    fn common(&self, i: usize, order: Order) -> Option<String> {
         let docs = self.docs.borrow();
-        let Some(d) = docs.get(i) else {
-            return String::new();
-        };
+        let d = docs.get(i)?;
         let names = self.names.borrow();
         let name = |kind, id: Option<i64>| -> String {
             (id.and_then(|i| names.get(kind, i)))
                 .map_or("–".into(), |e| e.name.chars().take(20).collect())
         };
-        match order {
+        Some(match order {
             Order::Title => d
                 .title
                 .chars()
@@ -323,11 +368,21 @@ impl DocModel {
             Order::Type => name("document_types", d.document_type),
             Order::Asn => d.asn.map_or("–".into(), |n| n.to_string()),
             // a row does not know these
-            Order::Modified | Order::Storage | Order::Pages => {
-                format!("{} of {}", i + 1, docs.len())
-            }
+            Order::Modified | Order::Storage | Order::Pages => return None,
             Order::Created | Order::Relevance => util::month(&d.created),
-        }
+        })
+    }
+
+    /// The word above a document, and whether it is the first and the last one on its card.
+    fn place(&self, i: usize) -> (String, bool, bool) {
+        // a serial number has nothing in common with the next, and what fits best comes from any month
+        let order = (self.order.get()).filter(|o| !matches!(o, Order::Asn | Order::Relevance));
+        let word = |i| order.and_then(|o| self.common(i, o));
+        let (own, n) = (word(i), self.docs.borrow().len());
+        let first = i == 0 || word(i - 1) != own;
+        let last = i + 1 >= n || word(i + 1) != own;
+        let head = own.filter(|_| first).unwrap_or_default();
+        (head, first, last)
     }
 
     /// These are ticked, the others are not.
@@ -342,7 +397,8 @@ impl DocModel {
         }
     }
 
-    fn row(&self, d: &Doc) -> DocRow {
+    fn row(&self, i: usize, d: &Doc) -> DocRow {
+        let (head, first, last) = self.place(i);
         let names = self.names.borrow();
         let name = |kind, id: Option<i64>| -> SharedString {
             (id.and_then(|i| names.get(kind, i)))
@@ -372,6 +428,9 @@ impl DocModel {
             pending: d.pending,
             more: d.more.as_str().into(),
             ticked: self.ticked.borrow().contains(&d.id),
+            head: head.into(),
+            first,
+            last,
         }
     }
 }
@@ -385,7 +444,7 @@ impl Model for DocModel {
 
     fn row_data(&self, i: usize) -> Option<DocRow> {
         let docs = self.docs.borrow().clone();
-        docs.get(i).map(|d| self.row(d))
+        docs.get(i).map(|d| self.row(i, d))
     }
 
     fn model_tracker(&self) -> &dyn ModelTracker {
@@ -418,6 +477,7 @@ mod tests {
         model.set(
             Arc::new(vec![Doc::default(), doc]),
             Arc::new(Names::new(vec![("correspondents", vec![company])])),
+            None,
         );
         for (order, word) in [
             (Order::Created, "Nov 2026"),
@@ -433,5 +493,80 @@ mod tests {
         // nothing is known of the first one, and there is no third
         assert_eq!(model.word(0, Order::Created), "");
         assert_eq!(model.word(2, Order::Title), "");
+    }
+
+    /// Which rows a list is told to draw anew.
+    #[derive(Default)]
+    struct Told(RefCell<Vec<usize>>);
+    impl i_slint_core::model::ModelChangeListener for Told {
+        fn row_changed(self: std::pin::Pin<&Self>, i: usize) {
+            self.0.borrow_mut().push(i);
+        }
+        fn row_added(self: std::pin::Pin<&Self>, _: usize, _: usize) {}
+        fn row_removed(self: std::pin::Pin<&Self>, _: usize, _: usize) {}
+        fn reset(self: std::pin::Pin<&Self>) {}
+    }
+
+    #[test]
+    fn what_belongs_together_lies_on_one_card() {
+        let model = DocModel::new(false, Rc::new(Thumbs::new()));
+        let doc = |id, day: &str| Doc {
+            id,
+            created: day.into(),
+            ..Default::default()
+        };
+        let mut l = vec![
+            doc(1, "2026-12-24"),
+            doc(2, "2026-12-03"),
+            doc(3, "2026-11-30"),
+            doc(4, "2026-10-01"),
+            doc(5, "2026-10-01"),
+        ];
+        let show = |l: &[Doc], order| {
+            model.set(Arc::new(l.to_vec()), Default::default(), order);
+            (0..l.len()).map(|i| model.place(i)).collect::<Vec<_>>()
+        };
+        let at = |word: &str, first, last| (word.to_string(), first, last);
+        assert_eq!(
+            show(&l, Some(Order::Created)),
+            [
+                at("Dec 2026", true, false),
+                at("", false, true),
+                at("Nov 2026", true, true),
+                at("Oct 2026", true, false),
+                at("", false, true),
+            ]
+        );
+        // where there is nothing in common there is one card, without a word
+        for order in [None, Some(Order::Pages), Some(Order::Relevance)] {
+            let l = show(&l, order);
+            assert_eq!(
+                (&l[0], &l[2], &l[4]),
+                (
+                    &at("", true, false),
+                    &at("", false, false),
+                    &at("", false, true)
+                )
+            );
+        }
+        show(&l, Some(Order::Created));
+        let told = Box::pin(i_slint_core::model::ModelChangeListenerContainer::<Told>::default());
+        (model.model_tracker()).attach_peer(told.as_ref().model_peer());
+        let told = || told.0.take();
+        // the first of a month goes: the next one gets its word, and the one before is still the last of its own
+        l.remove(3);
+        assert_eq!(
+            show(&l, Some(Order::Created))[3],
+            at("Oct 2026", true, true)
+        );
+        assert_eq!(told(), [2, 3]);
+        // another date: the ones on both sides may have to change
+        l[1].created = "2026-11-30".into();
+        let now = show(&l, Some(Order::Created));
+        assert_eq!(
+            (&now[0], &now[2]),
+            (&at("Dec 2026", true, true), &at("", false, true))
+        );
+        assert_eq!(told(), [0, 1, 2]);
     }
 }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bar">#f7faf9</color>
+    <color name="bar">#eaf0ee</color>
     <color name="widget">#eff4f2</color>
     <color name="widget_text">#171d1c</color>
     <!-- what is seen until the first frame is drawn -->

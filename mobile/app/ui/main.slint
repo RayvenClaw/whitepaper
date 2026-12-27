@@ -1,11 +1,11 @@
-import { AboutSlint, Palette } from "std-widgets.slint";
-import { Typing, Theme, ThemeChoice, Motion, Room, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, Banner, TopBar, Scroll, NavRow, Way, Turn, BusyLine, Tap, Watch, ListView, BottomSheet, SheetRow } from "widgets.slint";
-import { Desk, Line, Chooser, MemoPage, LetterPage, FilePage, ContactsPage, ContactPage, TasksPage, TrashPage, LogPage, EmergencyPage, InstancesPage, HeadersPage, LookPage, FilingPage, WritingPage, LockPage, NotifyPage, NewsPage, LockScreen } from "more.slint";
+import { Palette } from "std-widgets.slint";
+import { Typing, Theme, ThemeChoice, Motion, Room, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, Banner, TopBar, Scroll, NavRow, IconTile, Count, Way, Turn, BusyLine, Tap, Watch, ListView, BottomSheet, SheetRow } from "widgets.slint";
+import { Desk, Line, Chooser, MemoPage, LetterPage, FilePage, ContactsPage, ContactPage, TasksPage, TrashPage, LogPage, EmergencyPage, InstancesPage, HeadersPage, LegalPage, LookPage, FilingPage, WritingPage, LockPage, NotifyPage, NewsPage, LockScreen } from "more.slint";
 import { Panel, PanelPage, CellView, Cell, Block, CellKind } from "panel.slint";
 export { Typing, Theme, ThemeChoice, Palette, Desk, Line, Panel, Cell, Block, CellKind, Icons }
 
 export enum Page { connect, home, documents, labels, inbox, document, edit, scan, corners, uploads, settings, backup, about,
-    memo, letter, file, contacts, contact, tasks, trash, log, emergency, instances, headers, look, filing, writing, security, notify, news, storage, panel }
+    memo, letter, file, contacts, contact, tasks, trash, log, emergency, instances, headers, look, filing, writing, security, notify, news, storage, panel, legal }
 // what slides in from below, over the page
 export enum Sheet { none, add, filter, sort, views }
 export struct Day { number: int, iso: string, inside: bool, today: bool, selected: bool }
@@ -17,6 +17,8 @@ export struct DocRow {
     thumb: image, has-thumb: bool, on-phone: bool, keep: bool, pending: bool,
     // further facts chosen in the settings; and whether it is ticked
     more: string, ticked: bool,
+    // what begins with it, e.g. a month; and whether it is the first and the last of that
+    head: string, first: bool, last: bool,
 }
 export struct UploadRow { id: int, name: string, detail: string, state: UploadState, progress: float }
 export struct PickItem { id: int, name: string, count: int, color: color, has-color: bool, selected: bool }
@@ -112,6 +114,7 @@ export global Ui {
     in property <int> inbox-count;
     in property <[PickItem]> types;
     in property <[DocRow]> inbox-docs;
+    in property <[DocRow]> recent-docs;
     in-out property <int> labels-tab;
     in property <[PickItem]> labels;
     callback labels-show(int);
@@ -333,6 +336,9 @@ export global Ui {
     callback backup-set-passphrase(string);
     callback backup-stop;
 
+    // about: where the source code is, if the build knows
+    in property <string> source;
+
     callback go(Page);
     callback back;
 }
@@ -346,49 +352,62 @@ component TagChip inherits Rectangle {
     t := Text { x: 8px; width: parent.width - 16px; text: root.tag.name; color: root.tag.fg; font-size: min(0.75rem, 14px); font-weight: 500; overflow: elide; vertical-alignment: center; height: parent.height; }
 }
 
+// Where one is on a page that has several sides.
 component Tabs inherits Rectangle {
     in property <[string]> options;
     in property <int> current;
     callback selected(int);
-    property <length> step: self.width / max(1, root.options.length);
-    height: 48px;
+    height: 56px;
     vertical-stretch: 0;
     background: Theme.bg;
-    for o[i] in root.options: Rectangle {
-        x: i * root.step;
-        width: root.step;
-        background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
-        animate background { duration: Motion.touch; }
-        accessible-role: tab;
-        accessible-label: o;
-        accessible-item-selected: i == root.current;
-        accessible-action-default => { ta.clicked(); }
-        Text { width: parent.width - 8px; horizontal-alignment: center; text: o; color: i == root.current ? Theme.accent-text : Theme.muted; animate color { duration: Motion.state; } font-size: 0.9375rem; font-weight: 600; overflow: elide; }
-        ta := Tap { clicked => { root.selected(i); } }
-    }
-    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.border; }
-    // slides to the one that is chosen
-    Rectangle {
-        x: (root.current + 0.2) * root.step;
-        y: parent.height - 3px;
-        width: root.step * 0.6;
-        height: 3px;
-        border-radius: 1.5px;
-        background: Theme.accent;
-        animate x { duration: Motion.state; easing: Motion.rest; }
-    }
+    Segments { x: 12px; y: 2px; width: parent.width - 24px; options: root.options; current: root.current; selected(i) => { root.selected(i); } }
 }
 
-// One document: the page itself, then its name and what it is, as calm text.
+// The picture of a first page, or a sign for one.
+component Cover inherits Rectangle {
+    in property <DocRow> doc;
+    // it was not there yet when it came into view
+    property <bool> late;
+    init => { root.late = !root.doc.has-thumb; }
+    border-radius: 6px;
+    background: white;
+    clip: true;
+    if root.doc.has-thumb: Image {
+        property <float> seen;
+        animate seen { duration: Motion.state; }
+        init => { self.seen = 1; }
+        source: root.doc.thumb;
+        width: parent.width;
+        height: parent.height;
+        image-fit: cover;
+        vertical-alignment: top;
+        opacity: root.late ? self.seen : 1;
+    }
+    if !root.doc.has-thumb: Icon { source: Icons.doc; tint: #899390; }
+    Rectangle { border-radius: 6px; border-width: 1px; border-color: #00000024; }
+}
+
+// Whether something is ticked.
+component Tick inherits Rectangle {
+    in property <bool> on;
+    width: 26px;
+    height: 26px;
+    border-radius: 13px;
+    border-width: root.on ? 0px : 2px;
+    border-color: Theme.border-control;
+    background: root.on ? Theme.accent : Theme.surface;
+    animate background { duration: Motion.touch; }
+    if root.on: Icon { width: 18px; height: 18px; source: Icons.check; tint: Theme.accent-contrast; }
+}
+
+// One document: the page itself, then its name and what it is, as calm text. Those of one month, or of whatever the list is
+// sorted by, lie together on one card.
 component DocItem inherits Rectangle {
     in property <DocRow> doc;
     in property <bool> with-check;
     in property <bool> ticking;
     property <bool> with-tags: root.doc.pending || (Desk.show-tags && root.doc.tags.length > 0);
     property <bool> lines-more: Desk.show-who && root.doc.who != "";
-    // its picture was not there yet when it came into view
-    property <bool> late;
-    init => { root.late = !root.doc.has-thumb; }
     callback clicked;
     callback checked;
     // a finger stays on it
@@ -416,34 +435,53 @@ component DocItem inherits Rectangle {
     // still there: it could not be done
     Timer { interval: 3s; running: root.leaving; triggered => { root.leaving = false; root.from = 0px; root.gone = 0; } }
     // grows with the font size of the system
-    property <length> full: (Desk.compact ? 28px + 2.5rem + (root.lines-more ? 1.125rem : 0px) + (root.with-tags ? 28px : 0px) : max(124px, 72px + 3.25rem)) + (root.doc.snippet != "" ? 2.25rem : 0px) + (root.doc.more != "" ? 1.25rem : 0px);
-    height: root.full * (1 - max(0, root.gone * 2 - 1));
+    property <length> full: (Desk.compact ? 20px + 2.5rem + (root.lines-more ? 1.125rem : 0px) + (root.with-tags ? 28px : 0px) : max(112px, 60px + 3.25rem)) + (root.doc.snippet != "" ? 2.25rem : 0px) + (root.doc.more != "" ? 1.25rem : 0px);
+    // the word above it, and the room between one card and the next
+    property <length> above: root.doc.head != "" ? 1.25rem + 22px : root.doc.first ? 6px : 0px;
+    property <length> gap: Theme.pad * 0.75;
+    height: root.above + root.full * (1 - max(0, root.gone * 2 - 1)) + (root.doc.last ? 6px : 0px);
     clip: root.gone > 0;
     accessible-role: list-item;
     accessible-label: root.doc.title;
     accessible-item-selected: root.doc.ticked;
     accessible-action-default => { root.clicked(); }
+    if root.doc.head != "": Text {
+        accessible-role: none;
+        x: root.gap + 6px;
+        y: 14px;
+        width: parent.width - 2 * self.x;
+        height: 1.25rem;
+        text: root.doc.head;
+        color: Theme.accent-text;
+        font-size: 0.875rem;
+        font-weight: 700;
+        overflow: elide;
+        vertical-alignment: center;
+    }
     // what it uncovers
     if root.pushed > 0px || root.gone > 0: Rectangle {
-        x: Theme.pad;
-        y: 5px;
-        width: parent.width - 2 * Theme.pad;
-        height: root.full - 10px;
-        border-radius: 16px;
+        x: root.gap;
+        y: root.above;
+        width: parent.width - 2 * root.gap;
+        height: root.full;
+        border-radius: Theme.round;
         background: root.enough || root.gone > 0 ? Theme.accent : Theme.accent-soft;
         animate background { duration: Motion.touch; }
         opacity: 1 - max(0, root.gone * 2 - 1);
-        Icon { x: 22px; source: Icons.check; tint: root.enough || root.gone > 0 ? Theme.accent-contrast : Theme.accent-text; }
+        Icon { x: 24px; source: Icons.check; tint: root.enough || root.gone > 0 ? Theme.accent-contrast : Theme.accent-text; }
     }
     Rectangle {
-        x: Theme.pad + max(root.pushed, root.from + (root.width - root.from) * min(1, root.gone * 1.6));
-        y: 5px;
-        width: parent.width - 2 * Theme.pad;
-        height: root.full - 10px;
-        border-radius: 16px;
+        property <bool> alone: root.pushed > 0px || root.gone > 0;
+        x: root.gap + max(root.pushed, root.from + (root.width - root.from) * min(1, root.gone * 1.6));
+        y: root.above;
+        width: parent.width - 2 * root.gap;
+        height: root.full;
+        border-top-left-radius: root.doc.first || self.alone ? Theme.round : 0px;
+        border-top-right-radius: self.border-top-left-radius;
+        border-bottom-left-radius: root.doc.last || self.alone ? Theme.round : 0px;
+        border-bottom-right-radius: self.border-bottom-left-radius;
         background: ta.pressed ? Theme.pressed : root.doc.ticked ? Theme.accent-soft : Theme.surface;
         animate background { duration: Motion.touch; }
-        clip: true;
         ta := Tap {
             property <bool> long;
             changed pressed => { if (self.pressed) { self.long = false; } }
@@ -451,31 +489,11 @@ component DocItem inherits Rectangle {
             clicked => { if (!self.long && root.push == 0px && abs(self.mouse-y - self.pressed-y) < 12px) { root.clicked(); } }
         }
         Timer { interval: 400ms; running: root.can-hold && ta.pressed && !ta.long; triggered => { ta.long = true; root.held(); } }
-        if !Desk.compact: Rectangle {
-            x: 10px;
-            y: 10px;
-            width: 70px;
-            height: 94px;
-            border-radius: 8px;
-            background: white;
-            clip: true;
-            if root.doc.has-thumb: Image {
-                property <float> seen;
-                animate seen { duration: Motion.state; }
-                init => { self.seen = 1; }
-                source: root.doc.thumb;
-                width: parent.width;
-                height: parent.height;
-                image-fit: cover;
-                vertical-alignment: top;
-                opacity: root.late ? self.seen : 1;
-            }
-            if !root.doc.has-thumb: Icon { source: Icons.doc; tint: #899390; }
-        }
+        if !Desk.compact: Cover { x: 14px; y: 14px; width: 62px; height: 84px; doc: root.doc; }
         VerticalLayout {
-            x: Desk.compact ? 16px : 94px;
-            width: parent.width - self.x - (root.with-check || root.ticking ? 60px : 16px);
-            padding-top: 12px;
+            x: Desk.compact ? 16px : 92px;
+            width: parent.width - self.x - (root.with-check || root.ticking ? 62px : 16px);
+            padding-top: Desk.compact ? 9px : 13px;
             spacing: 3px;
             alignment: start;
             HorizontalLayout {
@@ -512,32 +530,69 @@ component DocItem inherits Rectangle {
                 }
             }
         }
-        if root.ticking: Rectangle {
-            x: parent.width - self.width - 20px;
-            width: 26px;
-            height: 26px;
-            border-radius: 13px;
-            border-width: root.doc.ticked ? 0px : 2px;
-            border-color: Theme.border-control;
-            background: root.doc.ticked ? Theme.accent : Theme.accent.transparentize(1);
-            animate background { duration: Motion.touch; }
-            if root.doc.ticked: Icon { width: 18px; height: 18px; source: Icons.check; tint: Theme.accent-contrast; }
+        if !root.doc.last && !self.alone: Rectangle {
+            x: Desk.compact ? 16px : 92px;
+            y: parent.height - 1px;
+            width: parent.width - self.x - 16px;
+            height: 1px;
+            background: Theme.border;
         }
+        if root.ticking: Tick { x: parent.width - self.width - 20px; on: root.doc.ticked; }
         if root.with-check: Rectangle {
             x: parent.width - self.width - 12px;
-            width: 40px;
-            height: 40px;
-            border-radius: 20px;
+            width: 42px;
+            height: 42px;
+            border-radius: Theme.radius;
             background: ca.pressed ? Theme.pressed : Theme.accent-soft;
             accessible-role: button;
             accessible-label: "Done with " + root.doc.title;
             accessible-action-default => { root.leave(0px); }
             animate background { duration: Motion.touch; }
             Icon { width: 20px; height: 20px; source: Icons.check; tint: Theme.accent-text; }
-            // a finger needs more room than the circle takes
-            ca := Tap { x: -10px; y: -14px; width: 62px; height: 68px; clicked => { if (root.push == 0px) { root.leave(0px); } } }
+            // a finger needs more room than the tile takes
+            ca := Tap { x: -10px; y: -13px; width: 64px; height: 68px; clicked => { if (root.push == 0px) { root.leave(0px); } } }
         }
     }
+}
+
+// The same as a page one could pick up, for who knows a document by its looks.
+component DocCell inherits Rectangle {
+    in property <DocRow> doc;
+    in property <bool> ticking;
+    in property <length> page;
+    callback clicked;
+    callback held;
+    accessible-role: list-item;
+    accessible-label: root.doc.title;
+    accessible-item-selected: root.doc.ticked;
+    accessible-action-default => { root.clicked(); }
+    Rectangle {
+        border-radius: Theme.radius;
+        background: ta.pressed ? Theme.pressed : root.doc.ticked ? Theme.accent-soft : Theme.surface;
+        animate background { duration: Motion.touch; }
+    }
+    ta := Tap {
+        property <bool> long;
+        changed pressed => { if (self.pressed) { self.long = false; } }
+        clicked => { if (!self.long && abs(self.mouse-y - self.pressed-y) < 12px) { root.clicked(); } }
+    }
+    Timer { interval: 400ms; running: !root.ticking && ta.pressed && !ta.long; triggered => { ta.long = true; root.held(); } }
+    Cover { x: 8px; y: 8px; width: parent.width - 16px; height: root.page; doc: root.doc; }
+    VerticalLayout {
+        x: 10px;
+        y: root.page + 16px;
+        width: parent.width - 20px;
+        spacing: 2px;
+        alignment: start;
+        Text { text: root.doc.title; color: Theme.text; font-size: 0.875rem; font-weight: 600; overflow: elide; }
+        HorizontalLayout {
+            spacing: 6px;
+            Text { horizontal-stretch: 1; text: root.doc.pending ? "Not sent yet" : root.doc.date; color: root.doc.pending ? Theme.warn : Theme.muted; font-size: 0.75rem; overflow: elide; vertical-alignment: center; }
+            if root.doc.keep: Icon { width: 14px; height: 14px; source: Icons.pin; tint: Theme.accent; }
+            if !root.doc.on-phone: Icon { width: 14px; height: 14px; source: Icons.cloud; tint: Theme.muted; }
+        }
+    }
+    if root.ticking: Tick { x: parent.width - self.width - 14px; y: 14px; on: root.doc.ticked; }
 }
 
 component BottomAction inherits Rectangle {
@@ -564,20 +619,35 @@ component MainBar inherits Rectangle {
     in property <string> title: "whitepaper";
     in property <string> note;
     in property <bool> with-search: true;
-    // of a list whose entries can be ticked
+    // of a list whose entries can be ticked, and looked at in two ways
     in property <bool> with-ticks;
-    height: 60px;
+    in property <bool> with-looks;
+    height: 64px;
     vertical-stretch: 0;
     background: Theme.bg;
     HorizontalLayout {
-        padding: 6px;
-        padding-left: Theme.pad;
-        Text { text: root.title; color: Theme.text; font-size: min(1.5rem, 30px); font-weight: 500; vertical-alignment: center; accessible-role: text; accessible-label: self.text; }
-        Text { text: root.note == "" ? "" : "  " + root.note; color: Theme.muted; font-size: min(1.125rem, 22px); vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        padding: 8px;
+        padding-left: 18px;
+        padding-right: 12px;
+        spacing: 2px;
+        Text { text: root.title; color: Theme.text; font-size: min(1.625rem, 30px); font-weight: 700; vertical-alignment: center; accessible-role: text; accessible-label: self.text; }
+        Rectangle {
+            horizontal-stretch: 1;
+            if root.note != "": Count {
+                x: 8px;
+                size: min(0.8125rem, 18px);
+                text: root.note;
+                ink: Theme.accent-text;
+                background: Theme.accent-soft;
+                // rather not at all than cut off, or over what is beside it
+                visible: self.width + 8px <= parent.width;
+            }
+        }
         if Ui.uploads-open > 0: IconButton { icon: Icons.upload; label: "Uploads"; badge: Ui.uploads-open; clicked => { Ui.go(Page.uploads); } }
         if root.with-search: IconButton { icon: Icons.search; label: "Search"; clicked => { Ui.search(); } }
         if root.with-ticks: IconButton { icon: Icons.check; label: "Select documents"; tint: Ui.ticking ? Theme.accent : Theme.text; clicked => { if (Ui.ticking) { Ui.tick-end(); } else { Ui.tick-start(); } } }
-        IconButton { icon: Icons.plus; label: "Add"; clicked => { Ui.sheet = Sheet.add; } }
+        if root.with-looks: IconButton { icon: Desk.grid ? Icons.list : Icons.grid; label: Desk.grid ? "Show as a list" : "Show as pages"; clicked => { Desk.set("row-grid", Desk.grid ? "0" : "1"); } }
+        @children
         IconButton { icon: Icons.gear; label: "Settings"; clicked => { Ui.go(Page.settings); } }
     }
 }
@@ -596,29 +666,63 @@ component TopBanner inherits Banner {
     second-clicked => { Ui.banner-second-clicked(); }
 }
 
+// How much there is of something, in large figures. The one that asks for attention stands out.
 component StatCard inherits Rectangle {
     in property <image> icon;
     in property <string> number;
     in property <string> text;
+    in property <string> hint;
+    in property <bool> strong;
     callback clicked;
-    height: 116px;
+    property <color> ink: root.strong ? Theme.on-header : Theme.text;
+    height: 5.25rem + 52px;
     preferred-width: 100px;
     horizontal-stretch: 1;
-    border-radius: 16px;
-    background: ta.pressed ? Theme.pressed : Theme.surface;
+    border-radius: Theme.round;
+    background: root.strong ? (ta.pressed ? Theme.header.darker(20%) : Theme.header) : ta.pressed ? Theme.pressed : Theme.surface;
     animate background { duration: Motion.touch; }
     accessible-role: button;
     accessible-label: root.number + " " + root.text;
     accessible-action-default => { ta.clicked(); }
     ta := Tap { clicked => { root.clicked(); } }
     VerticalLayout {
-        padding: 14px;
-        spacing: 4px;
+        padding: Theme.pad;
         alignment: space-between;
-        HorizontalLayout { alignment: start; Icon { source: root.icon; tint: Theme.accent; } }
-        Text { text: root.number; color: Theme.text; font-size: 1.625rem; font-weight: 700; }
-        Text { text: root.text; color: Theme.muted; font-size: 0.8125rem; }
+        HorizontalLayout {
+            Text { text: root.number; color: root.ink; font-size: 2.25rem; font-weight: 700; overflow: elide; horizontal-stretch: 1; }
+            VerticalLayout { alignment: start; Icon { source: root.icon; tint: root.strong ? Theme.on-header : Theme.accent; } }
+        }
+        VerticalLayout {
+            spacing: 2px;
+            Text { text: root.text; color: root.ink; font-size: 1rem; font-weight: 600; overflow: elide; }
+            Text { text: root.hint; color: root.strong ? Theme.on-header : Theme.muted; opacity: root.strong ? 0.85 : 1; font-size: 0.8125rem; overflow: elide; }
+        }
     }
+}
+
+// The way to something new, with one tap.
+component QuickAction inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> label;
+    callback clicked;
+    horizontal-stretch: 1;
+    preferred-width: 50px;
+    height: 56px + 8px + min(1.1rem, 20px);
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { ta.clicked(); }
+    Rectangle {
+        y: 0;
+        width: min(56px, parent.width - 4px);
+        height: 56px;
+        border-radius: 18px;
+        background: ta.pressed ? Theme.pressed : Theme.accent-soft;
+        animate background { duration: Motion.touch; }
+        Icon { source: root.icon; tint: Theme.accent-text; }
+    }
+    Text { accessible-role: none; y: 64px; width: parent.width; text: root.text; color: Theme.text; font-size: min(0.8125rem, 14px); font-weight: 500; horizontal-alignment: center; overflow: elide; }
+    ta := Tap { clicked => { root.clicked(); } }
 }
 
 component CountRow inherits Rectangle {
@@ -630,8 +734,10 @@ component CountRow inherits Rectangle {
     in property <string> label: root.text;
     in property <bool> enabled: true;
     callback clicked;
-    height: 48px;
-    border-radius: 8px;
+    // how much of all it is, drawn below its name; less than 0: not at all
+    in property <float> share: -1;
+    height: 52px;
+    border-radius: Theme.radius;
     background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
     animate background { duration: Motion.touch; }
     opacity: root.enabled ? 1 : 0.5;
@@ -644,21 +750,25 @@ component CountRow inherits Rectangle {
         spacing: 14px;
         VerticalLayout {
             alignment: center;
-            if root.has-dot: Rectangle { width: 20px; height: 20px; border-radius: 10px; background: root.dot; }
-            if !root.has-dot: Icon { width: 20px; height: 20px; source: root.icon; tint: Theme.muted; }
+            if root.has-dot: Rectangle { width: 36px; height: 36px; border-radius: 11px; background: root.dot; border-width: 1px; border-color: #00000018; }
+            if !root.has-dot: IconTile { size: 36px; icon: root.icon; }
         }
-        Text { text: root.text; color: Theme.text; font-size: 1rem; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
-        if root.enabled: VerticalLayout {
+        VerticalLayout {
+            horizontal-stretch: 1;
             alignment: center;
-            Rectangle {
-                width: max(26px, n.preferred-width + 14px);
-                height: 24px;
-                border-radius: 12px;
-                background: transparent;
-                n := Text { text: root.count; color: Theme.muted; font-size: 0.8125rem; font-weight: 600; }
+            spacing: 5px;
+            Text { text: root.text; color: Theme.text; font-size: 1rem; font-weight: 500; overflow: elide; }
+            if root.share >= 0: Rectangle {
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.surface-2;
+                Rectangle { x: 0; width: parent.width * clamp(root.share, 0.02, 1); border-radius: 2px; background: Theme.accent; }
             }
         }
-        VerticalLayout { alignment: center; Icon { width: 18px; height: 18px; source: Icons.next; tint: Theme.muted; } }
+        if root.enabled: VerticalLayout {
+            alignment: center;
+            Count { size: 0.8125rem; text: root.count; ink: Theme.muted; background: Theme.surface-2; }
+        }
     }
 }
 
@@ -722,7 +832,7 @@ component HomePage inherits VerticalLayout {
     // counts the taps on the tab that is chosen already
     in property <int> again;
     changed again => { if (Ui.page == Page.home) { list.scroll-to({ x: 0px, y: 0px }, ScrollBehavior.smooth); } }
-    MainBar { }
+    MainBar { with-search: false; }
     SyncLine { }
     if Ui.banner != "": TopBanner { }
     Rectangle {
@@ -736,10 +846,36 @@ component HomePage inherits VerticalLayout {
                 width: 100%;
                 height: 100%;
                 slack: 1px;
+                spacing: 16px;
+                Rectangle {
+                    height: 54px;
+                    border-radius: Theme.round;
+                    background: st.pressed ? Theme.pressed : Theme.surface;
+                    animate background { duration: Motion.touch; }
+                    accessible-role: button;
+                    accessible-label: "Search";
+                    accessible-action-default => { st.clicked(); }
+                    HorizontalLayout {
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        spacing: 12px;
+                        VerticalLayout { alignment: center; Icon { source: Icons.search; tint: Theme.accent; } }
+                        Text { accessible-role: none; text: "Search your documents"; color: Theme.muted; font-size: 1rem; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                    }
+                    st := Tap { clicked => { Ui.search(); } }
+                }
                 HorizontalLayout {
-                    spacing: 14px;
-                    StatCard { icon: Icons.doc; number: Ui.total; text: Ui.total == 1 ? "Document" : "Documents"; clicked => { Ui.view-open(0); } }
-                    StatCard { icon: Icons.inbox; number: Ui.inbox-count; text: "Inbox"; clicked => { Ui.go(Page.inbox); } }
+                    spacing: 12px;
+                    StatCard { strong: Ui.inbox-count > 0; icon: Icons.inbox; number: Ui.inbox-count; text: "Inbox"; hint: Ui.inbox-count > 0 ? "To look through" : "All done"; clicked => { Ui.go(Page.inbox); } }
+                    StatCard { icon: Icons.doc; number: Ui.total; text: Ui.total == 1 ? "Document" : "Documents"; hint: "In your archive"; clicked => { Ui.view-open(0); } }
+                }
+                if Ui.total > 0: HorizontalLayout {
+                    spacing: 4px;
+                    QuickAction { icon: Icons.scan; text: "Scan"; label: "New scan"; clicked => { Ui.go(Page.scan); } }
+                    QuickAction { icon: Icons.upload; text: "Files"; label: "New files"; clicked => { Ui.add-files(); } }
+                    QuickAction { icon: Icons.qr; text: "Receipt"; label: "New receipt"; clicked => { Ui.scan-receipt(); } }
+                    QuickAction { icon: Icons.note; text: "Memo"; label: "New memo"; clicked => { Ui.go(Page.memo); } }
+                    QuickAction { icon: Icons.mail; text: "Letter"; label: "New letter"; clicked => { Ui.go(Page.letter); } }
                 }
                 if Ui.uploads-open > 0: Card {
                     CountRow { text: "Uploads on their way"; icon: Icons.upload; count: Ui.uploads-open; clicked => { Ui.go(Page.uploads); } }
@@ -763,44 +899,61 @@ component HomePage inherits VerticalLayout {
                     }
                 }
                 if Ui.total == 0 && !Ui.syncing: Card {
-                    Heading { text: "Start with a scan"; }
+                    title: "Start with a scan";
                     Muted { text: "Photograph a letter or add a file. It is kept here and filed on your server."; }
                     Button { text: "Scan document"; icon: Icons.camera; primary: true; clicked => { Ui.go(Page.scan); } }
                 }
                 // only those that are wanted and have something to show, in the order chosen
                 for part in Desk.home-parts: VerticalLayout {
                     if part == 0: Card {
+                        title: "Deadlines";
                         spacing: 2px;
-                        Heading { text: "Deadlines"; }
                         for l in Desk.deadlines: NavRow { icon: Icons.clock; tint: l.bad ? Theme.warn : Theme.accent; text: l.text; hint: l.hint; clicked => { Desk.act("open-doc", l.id); } }
                     }
                     if part == 1: Card {
+                        title: "Saved views";
+                        action: Ui.views.length > Ui.front-views.length ? "Show all" : "";
+                        action-label: "All views";
+                        acted => { Ui.go(Page.documents); Ui.sheet = Sheet.views; }
                         spacing: 2px;
-                        HorizontalLayout {
-                            Heading { text: "Saved views"; vertical-alignment: center; horizontal-stretch: 1; }
-                            if Ui.views.length > Ui.front-views.length: Rectangle {
-                                width: all.preferred-width + 24px;
-                                height: 40px;
-                                border-radius: 20px;
-                                background: av.pressed ? Theme.pressed : transparent;
-                                accessible-role: button;
-                                accessible-label: "All views";
-                                accessible-action-default => { av.clicked(); }
-                                all := Text { text: "Show all"; color: Theme.accent-text; font-size: 0.875rem; font-weight: 600; }
-                                av := Tap { clicked => { Ui.go(Page.documents); Ui.sheet = Sheet.views; } }
-                            }
-                        }
                         for v in Ui.front-views: CountRow { text: v.name; label: "Open view " + v.name; icon: Icons.filter; count: v.count; enabled: v.usable; clicked => { Ui.view-open(v.id); } }
                     }
                     if part == 2: Card {
+                        title: "Document types";
                         spacing: 2px;
-                        Heading { text: "Document types"; }
-                        for t in Ui.types: CountRow { text: t.name; icon: Icons.doc; count: t.count; clicked => { Ui.type-open(t.id); } }
+                        for t in Ui.types: CountRow { text: t.name; icon: Icons.doc; count: t.count; share: t.count / max(1, Ui.total); clicked => { Ui.type-open(t.id); } }
                     }
-                    if part == 3: Card {
-                        spacing: 2px;
-                        Heading { text: "Recently added"; }
-                        for l in Desk.recent: NavRow { icon: Icons.doc; text: l.text; hint: l.hint; clicked => { Desk.act("open-doc", l.id); } }
+                    if part == 3: VerticalLayout {
+                        HorizontalLayout { padding-left: 6px; padding-top: 6px; padding-bottom: 8px; Text { text: "Recently added"; color: Theme.accent-text; font-size: 0.875rem; font-weight: 700; } }
+                        // from one edge of the screen to the other
+                        shelf := Flickable {
+                            property <length> cell: 132px;
+                            height: 176px + 8px + 16px + 2.25rem + 8px;
+                            content-width: max(self.width, Ui.recent-docs.length * (self.cell + 10px) - 10px);
+                            content-height: self.height;
+                            for d[i] in Ui.recent-docs: Rectangle {
+                                x: i * (shelf.cell + 10px);
+                                width: shelf.cell;
+                                height: shelf.height;
+                                border-radius: Theme.radius;
+                                background: rt.pressed ? Theme.pressed : Theme.surface;
+                                animate background { duration: Motion.touch; }
+                                accessible-role: button;
+                                accessible-label: "Recently added: " + d.title;
+                                accessible-action-default => { rt.clicked(); }
+                                rt := Tap { clicked => { Desk.act("open-doc", d.id); } }
+                                Cover { x: 8px; y: 8px; width: parent.width - 16px; height: 168px; doc: d; }
+                                VerticalLayout {
+                                    x: 10px;
+                                    y: 184px;
+                                    width: parent.width - 20px;
+                                    spacing: 2px;
+                                    alignment: start;
+                                    Text { text: d.title; color: Theme.text; font-size: 0.875rem; font-weight: 600; overflow: elide; }
+                                    Text { text: d.who != "" ? d.who : d.date; color: Theme.muted; font-size: 0.75rem; overflow: elide; }
+                                }
+                            }
+                        }
                     }
                 }
                 HorizontalLayout {
@@ -815,7 +968,7 @@ component HomePage inherits VerticalLayout {
 component LabelsPage inherits VerticalLayout {
     // counts the taps on the tab that is chosen already
     in property <int> again;
-    MainBar { title: "Labels"; }
+    MainBar { title: "Labels"; if Ui.labels.length > 0: IconButton { icon: Icons.edit; label: "Add or change"; clicked => { Desk.open("labels"); } } }
     SyncLine { }
     Tabs { options: ["Tags", "Correspondents", "Types"]; current: Ui.labels-tab; selected(i) => { Ui.labels-show(i); } }
     Turn {
@@ -827,7 +980,6 @@ component LabelsPage inherits VerticalLayout {
             width: 100%;
             height: 100%;
             if Ui.labels.length == 0: VerticalLayout { vertical-stretch: 1; padding: 32px; spacing: 12px; alignment: start; Muted { text: "Nothing here yet."; horizontal-alignment: center; } Button { text: "Add or change"; clicked => { Desk.open("labels"); } } }
-            if Ui.labels.length > 0: HorizontalLayout { padding-left: 16px; padding-right: 12px; NavRow { icon: Icons.edit; text: "Add or change"; clicked => { Desk.open("labels"); } } }
             if Ui.labels.length > 0: host := Rectangle {
                 vertical-stretch: 1;
                 clip: true;
@@ -842,10 +994,24 @@ component LabelsPage inherits VerticalLayout {
                         changed tab => { self.content-y = 0; }
                         property <int> again: root.again;
                         changed again => { if (Ui.page == Page.labels) { self.ensure-row-visible(0, ScrollBehavior.smooth); } }
-                        for l in Ui.labels: Rectangle {
-                            height: 52px;
+                        for l[i] in Ui.labels: Rectangle {
+                            property <bool> first: i == 0;
+                            property <bool> last: i == Ui.labels.length - 1;
+                            height: 60px + (self.first ? 6px : 0px) + (self.last ? 16px : 0px);
                             width: host.width;
-                            CountRow { x: 16px; width: parent.width - 28px; text: l.name; has-dot: l.has-color; dot: l.color; icon: Ui.labels-tab == 0 ? Icons.label : Ui.labels-tab == 1 ? Icons.person : Icons.doc; count: l.count; clicked => { Ui.label-open(l.id); } }
+                            Rectangle {
+                                x: 12px;
+                                y: parent.first ? 6px : 0px;
+                                width: parent.width - 24px;
+                                height: 60px;
+                                background: Theme.surface;
+                                border-top-left-radius: parent.first ? Theme.round : 0px;
+                                border-top-right-radius: self.border-top-left-radius;
+                                border-bottom-left-radius: parent.last ? Theme.round : 0px;
+                                border-bottom-right-radius: self.border-bottom-left-radius;
+                                if i < Ui.labels.length - 1: Rectangle { x: 62px; y: parent.height - 1px; width: parent.width - self.x - 16px; height: 1px; background: Theme.border; }
+                            }
+                            CountRow { x: 24px; y: parent.first ? 10px : 4px; width: parent.width - 48px; text: l.name; has-dot: l.has-color; dot: l.color; icon: Ui.labels-tab == 0 ? Icons.label : Ui.labels-tab == 1 ? Icons.person : Icons.doc; count: l.count; clicked => { Ui.label-open(l.id); } }
                         }
                     }
                 }
@@ -867,7 +1033,7 @@ component InboxPage inherits VerticalLayout {
         spacing: 12px;
         HorizontalLayout {
             alignment: center;
-            Rectangle { width: 88px; height: 88px; border-radius: 44px; background: Theme.accent-soft; Icon { width: 40px; height: 40px; source: Icons.check; tint: Theme.accent-text; } }
+            IconTile { size: 96px; icon: Icons.check; }
         }
         Heading { text: "All done"; font-size: 1.25rem; horizontal-alignment: center; }
         Muted { text: "New documents show up here until you have checked them."; horizontal-alignment: center; }
@@ -933,7 +1099,8 @@ component ConnectPage inherits VerticalLayout {
     TopBar { title: Ui.has-library ? "Sign in" : "whitepaper"; can-go-back: Ui.has-library; back => { Ui.back(); } }
     Scroll {
         spacing: 16px;
-        Heading { text: Ui.pair-code != "" ? "Pair this phone" : "Connect to your server"; font-size: 1.375rem; }
+        HorizontalLayout { alignment: start; IconTile { size: 72px; icon: Ui.pair-code != "" ? Icons.phone : Icons.doc; } }
+        Heading { text: Ui.pair-code != "" ? "Pair this phone" : "Connect to your server"; font-size: 1.5rem; font-weight: 700; }
         Muted { text: Ui.pair-code != "" ? "One step is left, so that nobody in between can pass off as your server. In a terminal on the server, run this command with the code below." : "Your documents are copied to this phone, so you can read, search, scan and upload without a connection."; font-size: 0.9375rem; }
         if Ui.connect-error != "": Rectangle {
             background: Theme.danger-bg;
@@ -1023,18 +1190,18 @@ component Rail inherits Rectangle {
 component DocumentsPage inherits VerticalLayout {
     // counts the taps on the tab that is chosen already
     in property <int> again;
-    MainBar { title: "Documents"; note: Ui.doc-count < 0 ? "" : Ui.doc-count; with-search: false; with-ticks: Ui.doc-count > 0; }
+    MainBar { title: "Documents"; note: Ui.doc-count < 0 ? "" : Ui.doc-count; with-search: false; with-ticks: Ui.doc-count > 0; with-looks: Ui.doc-count > 0; }
     head := Rectangle {
         property <bool> wide: self.width > 640px;
-        height: self.wide ? 56px : 108px;
+        height: self.wide ? 58px : 112px;
         vertical-stretch: 0;
         Rectangle {
-            x: Theme.pad;
+            x: 12px;
             y: 4px;
             width: head.wide ? head.width * 0.45 : head.width - 2 * self.x;
-            height: 48px;
-            border-radius: 24px;
-            background: Theme.surface-2;
+            height: 50px;
+            border-radius: Theme.round;
+            background: Theme.surface;
             HorizontalLayout {
                 padding-left: 16px;
                 spacing: 2px;
@@ -1054,9 +1221,9 @@ component DocumentsPage inherits VerticalLayout {
         }
         Flickable {
             x: head.wide ? head.width * 0.45 + 12px : 0px;
-            y: head.wide ? 2px : 56px;
+            y: head.wide ? 2px : 57px;
             width: head.width - self.x;
-            height: 52px;
+            height: 54px;
             content-width: max(self.width, chips.preferred-width);
             content-height: self.height;
             chips := HorizontalLayout {
@@ -1099,7 +1266,7 @@ component DocumentsPage inherits VerticalLayout {
             Muted { text: Ui.library-empty ? "Scan or upload something, or sync with your server." : "Try fewer words or another filter."; horizontal-alignment: center; }
         }
     }
-    if Ui.doc-count > 0: host := Rectangle {
+    if Ui.doc-count > 0 && !Desk.grid: host := Rectangle {
         vertical-stretch: 1;
         clip: true;
         Pull {
@@ -1125,12 +1292,59 @@ component DocumentsPage inherits VerticalLayout {
             go(y) => { list.content-y = y; }
         }
     }
+    if Ui.doc-count > 0 && Desk.grid: wall := Rectangle {
+        property <int> columns: max(2, floor((self.width - 12px) / 190px));
+        property <length> cell: (self.width - 24px - (self.columns - 1) * 10px) / self.columns;
+        // as high as a page of A4, but its lower end says little
+        property <length> page: self.cell * 1.2;
+        property <length> line: self.page + 16px + 2.25rem + 8px;
+        vertical-stretch: 1;
+        clip: true;
+        Pull {
+            at-top: sheets.content-y >= 0;
+            width: 100%;
+            height: 100%;
+            sheets := ListView {
+                width: 100%;
+                height: 100%;
+                property <int> top: Ui.list-top;
+                changed top => { self.content-y = 0; }
+                property <int> again: root.again;
+                changed again => { if (Ui.page == Page.documents) { self.ensure-row-visible(0, ScrollBehavior.smooth); } }
+                for r in ceil(Ui.doc-count / wall.columns): Rectangle {
+                    width: wall.width;
+                    height: wall.line + 10px + (r == 0 ? 6px : 0px);
+                    for c in min(wall.columns, Ui.doc-count - r * wall.columns): DocCell {
+                        x: 12px + c * (wall.cell + 10px);
+                        y: r == 0 ? 6px : 0px;
+                        width: wall.cell;
+                        height: wall.line;
+                        page: wall.page;
+                        doc: Ui.docs[r * wall.columns + c];
+                        ticking: Ui.ticking;
+                        clicked => { Ui.open-doc(self.doc.id); }
+                        held => { Ui.hold-doc(self.doc.id); }
+                    }
+                }
+            }
+        }
+        Rail {
+            x: parent.width - self.width;
+            height: parent.height;
+            count: Ui.doc-count;
+            content-height: sheets.content-height;
+            content-y: sheets.content-y;
+            go(y) => { sheets.content-y = y; }
+        }
+    }
     if Ui.ticking: Rectangle {
         vertical-stretch: 0;
-        background: Theme.bar;
+        background: Theme.surface;
+        border-top-left-radius: Theme.round;
+        border-top-right-radius: Theme.round;
         VerticalLayout {
-            padding: 10px;
-            spacing: 6px;
+            padding: 12px;
+            spacing: 8px;
             Text { text: Ui.ticked == 1 ? "1 selected" : Ui.ticked + " selected"; color: Theme.text; font-size: 0.875rem; font-weight: 600; horizontal-alignment: center; accessible-role: text; accessible-label: self.text; }
             HorizontalLayout {
                 spacing: 8px;
@@ -1142,23 +1356,61 @@ component DocumentsPage inherits VerticalLayout {
     }
 }
 
+component AddTile inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> hint;
+    callback clicked;
+    horizontal-stretch: 1;
+    preferred-width: 100px;
+    border-radius: Theme.round;
+    background: ta.pressed ? Theme.pressed : Theme.surface;
+    animate background { duration: Motion.touch; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-value: root.hint;
+    accessible-action-default => { ta.clicked(); }
+    ta := Tap { clicked => { root.clicked(); } }
+    VerticalLayout {
+        padding: 14px;
+        spacing: 3px;
+        alignment: start;
+        HorizontalLayout { alignment: start; padding-bottom: 8px; IconTile { icon: root.icon; } }
+        Text { text: root.text; color: Theme.text; font-size: 0.9375rem; font-weight: 600; overflow: elide; }
+        Text { text: root.hint; color: Theme.muted; font-size: 0.8125rem; wrap: word-wrap; }
+    }
+}
+
 component AddSheet inherits BottomSheet {
     title: "Add to your archive";
     close => { Ui.sheet = Sheet.none; }
     at-top: rows.content-y >= 0px;
+    property <length> tile: 5.25rem + 72px;
     rows := Flickable {
         // more than fits on a phone lying on its side
-        height: min(root.space - 140px, 6 * 60px + 16px);
+        height: min(root.space - 140px, tiles.height + 16px);
         // a pixel more, so that a finger that pulls the sheet taps nothing
-        content-height: 6 * 60px + 17px;
-        VerticalLayout {
-            alignment: start;
-            SheetRow { icon: Icons.scan; text: "Scan document"; hint: "With the camera, several pages become one PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); } }
-            SheetRow { icon: Icons.image; text: "Scan from pictures"; hint: "Photos you have already taken"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); Ui.scan-pictures(); } }
-            SheetRow { icon: Icons.upload; text: "Add files"; hint: "PDF, pictures or text from this phone"; clicked => { Ui.sheet = Sheet.none; Ui.add-files(); } }
-            SheetRow { icon: Icons.qr; text: "Scan receipt"; hint: "Get it from the QR code on the till or the slip"; clicked => { Ui.sheet = Sheet.none; Ui.scan-receipt(); } }
-            SheetRow { icon: Icons.note; text: "Write a memo"; hint: "Text that is filed as a PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.memo); } }
-            SheetRow { icon: Icons.mail; text: "Write a letter"; hint: "With an address book, ready for the envelope"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.letter); } }
+        content-height: tiles.height + 17px;
+        tiles := VerticalLayout {
+            x: Theme.pad;
+            width: rows.width - 2 * Theme.pad;
+            height: 3 * root.tile + 20px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 10px;
+                AddTile { icon: Icons.scan; text: "Scan document"; hint: "Several pages become one PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); } }
+                AddTile { icon: Icons.image; text: "Scan from pictures"; hint: "Photos you have taken"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.scan); Ui.scan-pictures(); } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                AddTile { icon: Icons.upload; text: "Add files"; hint: "PDF, pictures or text"; clicked => { Ui.sheet = Sheet.none; Ui.add-files(); } }
+                AddTile { icon: Icons.qr; text: "Scan receipt"; hint: "By the QR code on it"; clicked => { Ui.sheet = Sheet.none; Ui.scan-receipt(); } }
+            }
+            HorizontalLayout {
+                spacing: 10px;
+                AddTile { icon: Icons.note; text: "Write a memo"; hint: "Text, filed as a PDF"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.memo); } }
+                AddTile { icon: Icons.mail; text: "Write a letter"; hint: "Ready for the envelope"; clicked => { Ui.sheet = Sheet.none; Ui.go(Page.letter); } }
+            }
         }
     }
 }
@@ -1430,7 +1682,30 @@ component Leaf inherits Watch {
     viewer := Viewer { x: root.off; width: parent.width; height: parent.height; still: root.swiping; }
 }
 
+component ToolButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback clicked;
+    horizontal-stretch: 1;
+    border-radius: Theme.radius;
+    background: ta.pressed ? Theme.pressed : root.on ? Theme.accent-soft : Theme.accent-soft.transparentize(1);
+    animate background { duration: Motion.touch; }
+    opacity: root.enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { ta.clicked(); }
+    Icon { y: 8px; source: root.icon; tint: root.on ? Theme.accent-text : Theme.text; }
+    Text { accessible-role: none; y: 35px; width: parent.width; text: root.text; color: root.on ? Theme.accent-text : Theme.muted; font-size: min(0.75rem, 13.5px); font-weight: 500; horizontal-alignment: center; overflow: elide; }
+    ta := Tap { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
 component DocumentPage inherits VerticalLayout {
+    // somebody is writing a note
+    in property <bool> keyboard;
     property <string> draft;
     // the next one was asked for, or the one before
     property <int> stepped;
@@ -1438,17 +1713,12 @@ component DocumentPage inherits VerticalLayout {
     TopBar {
         title: Ui.doc-title;
         back => { Ui.back(); }
-        if !Ui.doc-is-upload && Ui.doc-can-change: IconButton { icon: Icons.edit; label: "Edit"; clicked => { Ui.edit-doc(); } }
-        if !Ui.doc-is-upload: IconButton { icon: Icons.pin; label: Ui.doc-keep ? "No longer keep on this phone" : "Keep on this phone"; tint: Ui.doc-keep ? Theme.accent : Theme.muted; clicked => { Ui.toggle-keep(); } }
-        IconButton { icon: Icons.share; label: "Share"; enabled: Ui.doc-on-phone; clicked => { Ui.share-doc(); } }
-        if !Ui.doc-is-upload: IconButton { icon: Icons.settings; label: "More"; clicked => { Ui.doc-more(); } }
+        if Ui.doc-is-upload: IconButton { icon: Icons.share; label: "Share"; enabled: Ui.doc-on-phone; clicked => { Ui.share-doc(); } }
+        if !Ui.doc-is-upload && Ui.doc-place != "" && Ui.doc-tab == 1: IconButton { icon: Icons.prev; label: "Previous document"; enabled: Ui.doc-has-previous; clicked => { root.step(-1); } }
+        if !Ui.doc-is-upload && Ui.doc-place != "" && Ui.doc-tab == 1: IconButton { icon: Icons.next; label: "Next document"; enabled: Ui.doc-has-next; clicked => { root.step(1); } }
     }
     if !Ui.doc-is-upload: Tabs { options: ["Preview", "Details", "Content", "Notes"]; current: Ui.doc-tab; selected(i) => { Ui.doc-tab = i; } }
-    if !Ui.doc-is-upload && Ui.doc-processing: Rectangle {
-        vertical-stretch: 0;
-        background: Theme.warn-bg;
-        VerticalLayout { padding: 10px; padding-left: Theme.pad; Text { text: "The server is working on this document…"; color: Theme.warn; font-size: 0.875rem; wrap: word-wrap; accessible-role: text; accessible-label: self.text; } }
-    }
+    if !Ui.doc-is-upload && Ui.doc-processing: Banner { text: "The server is working on this document…"; }
     if !Ui.doc-is-upload && !Ui.doc-processing && Ui.doc-proposal != "" && Ui.doc-tab < 2: Banner { text: Ui.doc-proposal; action: "Look at it"; clicked => { Ui.open-proposal(); } }
     BusyLine { on: Ui.view-loading && Ui.doc-tab == 0; }
     Turn {
@@ -1477,29 +1747,40 @@ component DocumentPage inherits VerticalLayout {
             }
             if Ui.view-text.length > 0: LongText { width: 100%; height: 100%; pieces: Ui.view-text; }
             if Ui.view-problem == "" && Ui.view-text.length == 0 && Ui.view-pages.length > 0: Leaf { width: 100%; height: 100%; step(by) => { root.step(by); } }
+            if Ui.view-problem == "" && Ui.view-text.length == 0 && Ui.view-pages.length > 1: Rectangle {
+                y: parent.height - self.height - 12px;
+                width: pages.preferred-width;
+                height: 48px;
+                border-radius: 24px;
+                background: Theme.surface;
+                drop-shadow-blur: 12px;
+                drop-shadow-offset-y: 2px;
+                drop-shadow-color: Theme.shadow;
+                TouchArea { }
+                pages := HorizontalLayout {
+                    IconButton { icon: Icons.prev; label: "Previous page"; enabled: Ui.view-page > 1; clicked => { Ui.view-target = Ui.view-page - 2; Ui.view-jump += 1; } }
+                    Text { text: "Page " + Ui.view-page + " of " + Ui.view-pages.length; color: Theme.text; font-size: min(0.875rem, 19px); font-weight: 600; vertical-alignment: center; accessible-role: text; accessible-label: self.text; }
+                    IconButton { icon: Icons.next; label: "Next page"; enabled: Ui.view-page < Ui.view-pages.length; clicked => { Ui.view-target = Ui.view-page; Ui.view-jump += 1; } }
+                }
+            }
         }
         if Ui.doc-tab == 1: Scroll {
             width: 100%;
             height: 100%;
-            if Ui.doc-place != "": HorizontalLayout {
-                alignment: space-between;
-                IconButton { icon: Icons.prev; label: "Previous document"; enabled: Ui.doc-has-previous; clicked => { root.step(-1); } }
-                Text { text: Ui.doc-place; color: Theme.muted; font-size: 0.875rem; vertical-alignment: center; accessible-role: text; accessible-label: self.text; }
-                IconButton { icon: Icons.next; label: "Next document"; enabled: Ui.doc-has-next; clicked => { root.step(1); } }
-            }
+            if Ui.doc-place != "": Text { text: Ui.doc-place; color: Theme.muted; font-size: 0.875rem; horizontal-alignment: center; accessible-role: text; accessible-label: self.text; }
             if Ui.doc-suggestions.length > 0: Card {
+                title: "Suggestions";
                 spacing: 8px;
-                Heading { text: "Suggestions"; }
                 for t[i] in Ui.doc-suggestions: HorizontalLayout { alignment: start; Chip { text: t; label: "Take over " + t; icon: Icons.plus; clicked => { Ui.doc-suggestion(i); } } }
             }
-            if Ui.doc-in-inbox: Button { text: "Done, remove from inbox"; icon: Icons.check; primary: true; clicked => { Ui.reviewed(); } }
             if Ui.doc-tags.length > 0: Card {
-                Heading { text: "Tags"; }
+                title: "Tags";
                 for t in Ui.doc-tags: HorizontalLayout { alignment: start; TagChip { tag: t; } }
             }
             Card {
                 spacing: 10px;
                 for f in Ui.doc-facts: VerticalLayout {
+                    spacing: 2px;
                     Text { text: f.name; color: Theme.muted; font-size: 0.8125rem; font-weight: 600; }
                     Label { text: f.value; accessible-role: text; accessible-label: f.name + ": " + f.value; }
                 }
@@ -1524,22 +1805,30 @@ component DocumentPage inherits VerticalLayout {
             if Ui.doc-can-change: Button { text: "Add note"; primary: true; enabled: root.draft != ""; clicked => { Ui.add-note(root.draft); root.draft = ""; } }
         }
     }
-    if Ui.doc-tab == 0 && Ui.doc-in-inbox: Rectangle {
+    if Ui.doc-tab < 2 && Ui.doc-in-inbox: Rectangle {
         vertical-stretch: 0;
         background: Theme.bg;
-        HorizontalLayout { padding: 10px; padding-bottom: 0px; Button { text: "Done, remove from inbox"; icon: Icons.check; primary: true; clicked => { Ui.reviewed(); } } }
+        HorizontalLayout { padding: 12px; padding-bottom: 0px; Button { text: "Done, remove from inbox"; icon: Icons.check; primary: true; clicked => { Ui.reviewed(); } } }
     }
-    if Ui.doc-tab == 0 && Ui.view-pages.length > 1: Rectangle {
-        height: 52px;
+    if !Ui.doc-is-upload && !root.keyboard: Rectangle {
+        height: 76px;
         vertical-stretch: 0;
         background: Theme.bg;
-        HorizontalLayout {
-            padding-left: 8px;
-            padding-right: 8px;
-            alignment: space-between;
-            IconButton { icon: Icons.prev; label: "Previous page"; enabled: Ui.view-page > 1; clicked => { Ui.view-target = Ui.view-page - 2; Ui.view-jump += 1; } }
-            Text { text: "Page " + Ui.view-page + " of " + Ui.view-pages.length; color: Theme.text; font-size: 0.875rem; vertical-alignment: center; accessible-role: text; accessible-label: self.text; }
-            IconButton { icon: Icons.next; label: "Next page"; enabled: Ui.view-page < Ui.view-pages.length; clicked => { Ui.view-target = Ui.view-page; Ui.view-jump += 1; } }
+        Rectangle {
+            x: 12px;
+            y: 8px;
+            width: parent.width - 24px;
+            height: 60px;
+            border-radius: Theme.round;
+            background: Theme.surface;
+            HorizontalLayout {
+                padding: 4px;
+                spacing: 4px;
+                if Ui.doc-can-change: ToolButton { icon: Icons.edit; text: "Edit"; label: "Edit"; clicked => { Ui.edit-doc(); } }
+                ToolButton { icon: Icons.pin; text: Ui.doc-keep ? "Kept" : "Keep"; label: Ui.doc-keep ? "No longer keep on this phone" : "Keep on this phone"; on: Ui.doc-keep; clicked => { Ui.toggle-keep(); } }
+                ToolButton { icon: Icons.share; text: "Share"; label: "Share"; enabled: Ui.doc-on-phone; clicked => { Ui.share-doc(); } }
+                ToolButton { icon: Icons.settings; text: "More"; label: "More"; clicked => { Ui.doc-more(); } }
+            }
         }
     }
 }
@@ -1554,7 +1843,7 @@ component EditPage inherits VerticalLayout {
         PickField { icon: Icons.person; label: "Correspondent"; value: Ui.edit-correspondent; clearable: Ui.edit-correspondent != "None"; clicked => { Ui.pick("edit-correspondent"); } clear => { Ui.clear-edit("correspondent"); } }
         PickField { icon: Icons.doc; label: "Document type"; value: Ui.edit-type; clearable: Ui.edit-type != "None"; clicked => { Ui.pick("edit-type"); } clear => { Ui.clear-edit("type"); } }
         PickField { icon: Icons.label; label: "Tags"; value: Ui.edit-tags; clearable: Ui.edit-tags != "None"; clicked => { Ui.pick("edit-tags"); } clear => { Ui.clear-edit("tags"); } }
-        for c in Panel.edit: CellView { c: c; ground: Theme.bg; }
+        for c in Panel.edit: CellView { c: c; on-card: false; }
         Muted { text: "Changes made without a connection are sent later."; }
     }
     BottomAction {
@@ -1576,7 +1865,7 @@ component ScanPage_ inherits VerticalLayout {
             padding-top: 8px;
             padding-bottom: 8px;
             spacing: 14px;
-            HorizontalLayout { alignment: center; Icon { width: 72px; height: 72px; source: Icons.scan; tint: Theme.accent; } }
+            HorizontalLayout { alignment: center; IconTile { size: 96px; icon: Icons.scan; } }
             Label { text: "One photo per page. The sheet is found and straightened, also without a connection."; horizontal-alignment: center; }
         }
         if Ui.scan-pages.length > 0: grid := Rectangle {
@@ -1588,8 +1877,8 @@ component ScanPage_ inherits VerticalLayout {
                 y: floor(i / grid.columns) * (grid.cell * 1.38 + 12px);
                 width: grid.cell;
                 height: grid.cell * 1.38;
-                border-radius: 10px;
-                background: Theme.surface-2;
+                border-radius: Theme.radius;
+                background: Theme.surface;
                 clip: true;
                 accessible-role: button;
                 accessible-label: "Page " + (i + 1);
@@ -1741,7 +2030,7 @@ component UploadsPage inherits VerticalLayout {
         }
         for u in Ui.uploads: Rectangle {
             height: max(72px, ul.preferred-height);
-            border-radius: 16px;
+            border-radius: Theme.round;
             background: ua.pressed ? Theme.pressed : Theme.surface;
             animate background { duration: Motion.touch; }
             accessible-role: button;
@@ -1785,11 +2074,23 @@ component SettingsPage inherits VerticalLayout {
     TopBar { title: "Settings"; back => { Ui.back(); } }
     Scroll {
         Card {
-            Heading { text: "Server"; }
-            Label { text: Ui.account; accessible-role: text; accessible-label: self.text; }
+            HorizontalLayout {
+                spacing: 14px;
+                VerticalLayout { alignment: start; IconTile { size: 52px; icon: Icons.person; } }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    spacing: 3px;
+                    Text { text: Ui.account; color: Theme.text; font-size: 1.0625rem; font-weight: 700; wrap: char-wrap; accessible-role: text; accessible-label: self.text; }
+                    Muted { text: Ui.last-sync; }
+                }
+            }
             if Ui.door != "": Muted { text: Ui.door; }
-            Muted { text: Ui.last-sync; }
             Button { text: Ui.syncing ? "Syncing…" : "Sync now"; icon: Icons.sync; enabled: !Ui.syncing; clicked => { Ui.sync(); } }
+        }
+        Card {
+            title: "Server";
+            spacing: 0px;
             VerticalLayout {
                 NavRow { icon: Icons.task; text: "Tasks"; hint: "Processing on the server, failed uploads"; clicked => { Ui.go(Page.tasks); } }
                 NavRow { icon: Icons.settings; text: "Administration"; hint: "Users, server backup, settings, state, import"; clicked => { Desk.open("administration"); } }
@@ -1799,8 +2100,8 @@ component SettingsPage inherits VerticalLayout {
             }
         }
         Card {
+            title: "Documents";
             spacing: 0px;
-            Heading { text: "Documents"; }
             NavRow { icon: Icons.label; text: "Manage"; hint: "Labels, custom fields, saved views, share links"; clicked => { Desk.open("manage"); } }
             NavRow { icon: Icons.sync; text: "Sync and storage"; hint: Ui.keep-all ? "Every document is kept on this phone" : "Only opened and marked files are kept"; clicked => { Ui.go(Page.storage); } }
             NavRow { icon: Icons.scan; text: "Scanning and uploads"; hint: "Labels for new documents, quality, receipts"; clicked => { Ui.go(Page.filing); } }
@@ -1809,8 +2110,8 @@ component SettingsPage inherits VerticalLayout {
             NavRow { icon: Icons.trash; text: "Trash"; hint: "Bring back deleted documents"; clicked => { Ui.go(Page.trash); } }
         }
         Card {
+            title: "App";
             spacing: 0px;
-            Heading { text: "App"; }
             NavRow { icon: Icons.bell; text: "Notifications"; hint: "New documents and deadlines"; clicked => { Ui.go(Page.notify); } }
             NavRow { icon: Icons.lock; text: "Security"; hint: "App lock, screenshots, file picker"; clicked => { Ui.go(Page.security); } }
             NavRow { icon: Icons.view; text: "Lists and start page"; hint: "What they show, and how labels are sorted"; clicked => { Ui.go(Page.look); } }
@@ -1824,9 +2125,9 @@ component SettingsPage inherits VerticalLayout {
         }
         Card {
             spacing: 4px;
-            LinkRow { text: "Backup"; value: Ui.backup-line; clicked => { Ui.go(Page.backup); } }
-            LinkRow { text: "What's new"; clicked => { Ui.go(Page.news); } }
-            LinkRow { text: "About"; value: "whitepaper " + Ui.version; clicked => { Ui.go(Page.about); } }
+            NavRow { icon: Icons.backup; text: "Backup"; hint: Ui.backup-line; clicked => { Ui.go(Page.backup); } }
+            NavRow { icon: Icons.clock; text: "What's new"; clicked => { Ui.go(Page.news); } }
+            NavRow { icon: Icons.doc; text: "About"; hint: "Version " + Ui.version + ", licences"; clicked => { Ui.go(Page.about); } }
         }
         Button { text: "Sign out and erase this phone's copy"; danger: true; clicked => { Ui.sign-out(); } }
     }
@@ -1836,23 +2137,23 @@ component StoragePage inherits VerticalLayout {
     TopBar { title: "Sync and storage"; back => { Ui.back(); } }
     Scroll {
         Card {
+            title: "Files on this phone";
             spacing: 4px;
-            Heading { text: "Files on this phone"; }
             Muted { text: Ui.storage; }
             Choice { text: "Every document"; hint: "Everything can be read without a connection."; checked: Ui.keep-all; clicked => { Ui.set-keep-all(true); } }
             Choice { text: "Only opened and marked ones"; hint: "Details and text of the others stay searchable."; checked: !Ui.keep-all; clicked => { Ui.set-keep-all(false); } }
             Toggle { text: "Download over mobile data"; hint: "Uploads always use any connection."; checked: Ui.metered; toggled(v) => { Ui.set-metered(v); } }
         }
         Card {
-            Heading { text: "Sync"; }
+            title: "Sync";
             Toggle { text: "When the app opens"; checked: Desk.sync-start; toggled(v) => { Desk.set("sync_start", v ? "1" : "0"); } }
             Muted { text: "In the background, as far as Android allows it"; }
             Segments { options: ["Never", "1 h", "6 h", "Daily"]; current: Desk.sync-every == 0 ? 0 : Desk.sync-every == 1 ? 1 : Desk.sync-every == 6 ? 2 : 3; selected(i) => { Desk.set("sync_every", ["0", "1", "6", "24"][i]); } }
             VerticalLayout { NavRow { icon: Icons.clock; text: "Sync log"; hint: "What happened lately"; clicked => { Ui.go(Page.log); } } }
         }
         Card {
+            title: "Space";
             spacing: 0px;
-            Heading { text: "Space"; }
             NavRow { icon: Icons.folder; text: "Export as ZIP"; hint: "All files on this phone and their details, for any computer"; with-arrow: false; clicked => { Desk.act("export", ""); } }
             NavRow { icon: Icons.sync; text: "Get all files again"; hint: "If one is damaged or missing"; with-arrow: false; clicked => { Desk.act("get-again", ""); } }
             NavRow { icon: Icons.image; text: "Clear previews"; hint: "They come back with the next sync"; with-arrow: false; clicked => { Desk.act("clear-thumbs", ""); } }
@@ -1875,11 +2176,11 @@ component BackupPage inherits VerticalLayout {
             Button { text: "Stop"; clicked => { Ui.backup-stop(); } }
         }
         Card {
-            Field { ground: Theme.surface; label: "Passphrase"; input-type: InputType.password; placeholder: "Not encrypted"; hint: "Set one to encrypt your backups. An encrypted backup can only be restored with it, so keep it somewhere safe, not only on this phone."; text <=> Ui.passphrase; edited(t) => { Ui.backup-set-passphrase(t); } }
+            Field { on-card: true; label: "Passphrase"; input-type: InputType.password; placeholder: "Not encrypted"; hint: "Set one to encrypt your backups. An encrypted backup can only be restored with it, so keep it somewhere safe, not only on this phone."; text <=> Ui.passphrase; edited(t) => { Ui.backup-set-passphrase(t); } }
             Button { text: "Back up now"; primary: true; enabled: !Ui.backup-busy; clicked => { Ui.backup-now(); } }
         }
         Card {
-            Heading { text: "Automatic backups"; }
+            title: "Automatic backups";
             Segments { options: ["Off", "Daily", "Weekly"]; current: Ui.backup-every; selected(i) => { Ui.backup-set-every(i); } }
             if Ui.backup-every > 0: LinkRow { text: "Folder"; value: Ui.backup-folder; clicked => { Ui.backup-pick-folder(); } }
             if Ui.backup-every > 0: HorizontalLayout {
@@ -1896,12 +2197,23 @@ component BackupPage inherits VerticalLayout {
 component AboutPage inherits VerticalLayout {
     TopBar { title: "About"; back => { Ui.back(); } }
     Scroll {
-        Heading { text: "whitepaper " + Ui.version; font-size: 1.375rem; }
-        Muted { text: "Your document archive, on your phone. No tracking; the app talks only to the server you signed in to."; font-size: 0.9375rem; }
+        spacing: 16px;
+        VerticalLayout {
+            padding-top: 8px;
+            spacing: 12px;
+            HorizontalLayout { alignment: center; IconTile { size: 84px; icon: Icons.doc; } }
+            Heading { text: "whitepaper " + Ui.version; font-size: 1.375rem; font-weight: 700; horizontal-alignment: center; }
+            Muted { text: "Your document archive, on your phone. No tracking; the app talks only to the server you signed in to."; font-size: 0.9375rem; horizontal-alignment: center; }
+        }
         Card {
-            Heading { text: "Made with"; }
-            AboutSlint { height: 110px; }
-            Muted { text: "PDF pages are drawn by PDFium (BSD-3-Clause). The app also uses open-source Rust libraries under the MIT, Apache-2.0, BSD, ISC, Zlib and Unicode licences, and SQLite (public domain)."; }
+            title: "Free software";
+            Label { text: "You may use, share and change whitepaper under the terms of the GNU General Public License, version 3."; accessible-role: text; accessible-label: self.text; }
+            Muted { text: "It comes with ABSOLUTELY NO WARRANTY, to the extent permitted by law."; }
+            VerticalLayout {
+                NavRow { icon: Icons.doc; text: "Licence"; hint: "GNU General Public License, version 3"; clicked => { Desk.open("licence"); } }
+                NavRow { icon: Icons.label; text: "Works of others"; hint: "Slint, PDFium, SQLite and many more, with their licences"; clicked => { Desk.open("notices"); } }
+                if Ui.source != "": NavRow { icon: Icons.share; text: "Source code"; hint: Ui.source; clicked => { Desk.open("source"); } }
+            }
         }
     }
 }
@@ -1925,8 +2237,8 @@ component Picker inherits Rectangle {
         if Ui.pick-items.length > 0: ListView {
             vertical-stretch: 1;
             for it in Ui.pick-items: Rectangle {
-                height: 52px;
-                background: ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
+                height: 54px;
+                background: ta.pressed ? Theme.pressed : it.selected ? Theme.accent-soft : Theme.accent-soft.transparentize(1);
                 animate background { duration: Motion.touch; }
                 accessible-role: list-item;
                 accessible-label: it.name;
@@ -1937,9 +2249,9 @@ component Picker inherits Rectangle {
                     padding-left: Theme.pad;
                     padding-right: Theme.pad;
                     spacing: 12px;
-                    if it.has-color: VerticalLayout { alignment: center; Rectangle { width: 14px; height: 14px; border-radius: 7px; background: it.color; border-width: 1px; border-color: Theme.border-control; } }
+                    if it.has-color: VerticalLayout { alignment: center; Rectangle { width: 24px; height: 24px; border-radius: 8px; background: it.color; border-width: 1px; border-color: #00000018; } }
                     Text { text: it.name; color: Theme.text; font-size: 1rem; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; font-weight: it.selected ? 600 : 400; }
-                    if it.count > 0: Text { text: it.count; color: Theme.muted; font-size: 0.875rem; vertical-alignment: center; }
+                    if it.count > 0: Text { text: it.count; color: Theme.muted; font-weight: 600; font-size: 0.875rem; vertical-alignment: center; }
                     if it.selected: VerticalLayout { alignment: center; Icon { source: Icons.check; tint: Theme.accent; } }
                 }
             }
@@ -1981,10 +2293,11 @@ component Calendar inherits Over {
     open: Ui.calendar-open;
     outside => { Ui.calendar-close(); }
     Rectangle {
-        width: min(parent.width - 32px, 360px);
-        height: min(parent.height - 16px, box.preferred-height);
+        width: min(parent.width - 24px, 400px);
+        height: min(root.space - 16px, box.preferred-height);
+        y: root.space - self.height - 12px;
         background: Theme.surface;
-        border-radius: 24px;
+        border-radius: 28px;
         clip: true;
         TouchArea { }
         box := VerticalLayout {
@@ -2006,7 +2319,7 @@ component Calendar inherits Over {
                     y: floor(i / 7) * root.step + 1px;
                     width: root.step - 2px;
                     height: self.width;
-                    border-radius: self.width / 2;
+                    border-radius: self.width * 0.32;
                     background: d.selected ? Theme.accent : ta.pressed ? Theme.pressed : Theme.pressed.transparentize(1);
                     animate background { duration: Motion.touch; }
                     border-width: d.today && !d.selected ? 1px : 0px;
@@ -2033,19 +2346,20 @@ component Calendar inherits Over {
 component Dialog inherits Over {
     open: Ui.dialog-open;
     Rectangle {
-        width: min(parent.width - 40px, 420px);
-        height: min(parent.height - 24px, l.preferred-height);
+        width: min(parent.width - 24px, 440px);
+        height: min(root.space - 16px, l.preferred-height);
+        y: root.space - self.height - 12px;
         background: Theme.surface;
-        border-radius: 18px;
+        border-radius: 28px;
         clip: true;
         TouchArea { }
         l := VerticalLayout {
             padding: 20px;
             spacing: 14px;
-            Heading { text: Ui.dialog-title; font-size: 1.1875rem; accessible-role: text; accessible-label: self.text; }
+            Heading { text: Ui.dialog-title; font-size: 1.25rem; font-weight: 700; accessible-role: text; accessible-label: self.text; }
             if Ui.dialog-text != "": Label { text: Ui.dialog-text; accessible-role: text; accessible-label: self.text; }
-            if Ui.dialog-input: Field { ground: Theme.surface; label: "Passphrase"; input-type: InputType.password; text <=> Ui.dialog-value; accepted => { Ui.dialog-answer(true); } }
-            if Ui.dialog-field != "": Field { ground: Theme.surface; label: Ui.dialog-field; text <=> Ui.dialog-value; accepted => { Ui.dialog-answer(true); } }
+            if Ui.dialog-input: Field { on-card: true; label: "Passphrase"; input-type: InputType.password; text <=> Ui.dialog-value; accepted => { Ui.dialog-answer(true); } }
+            if Ui.dialog-field != "": Field { on-card: true; label: Ui.dialog-field; text <=> Ui.dialog-value; accepted => { Ui.dialog-answer(true); } }
             HorizontalLayout {
                 spacing: 10px;
                 if Ui.dialog-cancel != "": Button { text: Ui.dialog-cancel; clicked => { Ui.dialog-answer(false); } }
@@ -2062,31 +2376,50 @@ component Tab inherits Rectangle {
     in property <int> badge;
     callback clicked;
     horizontal-stretch: 1;
+    vertical-stretch: 1;
+    preferred-width: 60px;
+    preferred-height: 56px;
     accessible-role: tab;
     accessible-label: root.text;
     accessible-item-selected: root.current;
     accessible-action-default => { ta.clicked(); }
+    // both together in the middle, however high it is
+    face := Rectangle {
+        width: 100%;
+        height: 46px;
+        Icon { y: 2px; source: root.icon; tint: root.current ? Theme.accent : Theme.muted; }
+        Text { y: 28px; width: parent.width; text: root.text; color: root.current ? Theme.accent-text : Theme.muted; font-size: min(0.75rem, 12px); font-weight: root.current ? 700 : 500; horizontal-alignment: center; overflow: elide; }
+        if root.badge > 0: Count { x: parent.width / 2 + 6px; y: -3px; text: root.badge; }
+    }
+    // a line that grows out of the middle of the one that is chosen
     Rectangle {
-        y: 8px;
-        width: root.current || ta.pressed ? 60px : 36px;
-        height: 32px;
-        border-radius: 16px;
-        background: root.current ? Theme.accent-soft : ta.pressed ? Theme.pressed : Theme.accent-soft.transparentize(1);
-        animate width { duration: Motion.state; easing: Motion.rest; }
-        animate background { duration: Motion.state; }
-    }
-    Icon { y: 12px; source: root.icon; tint: root.current ? Theme.accent-text : Theme.muted; }
-    if root.badge > 0: Rectangle {
-        x: parent.width / 2 + 8px;
-        y: 3px;
-        width: max(17px, n.preferred-width + 8px);
-        height: 17px;
-        border-radius: 9px;
+        y: parent.height - 4px;
+        width: root.current ? 24px : 0px;
+        height: 3px;
+        border-radius: 1.5px;
         background: Theme.accent;
-        n := Text { text: root.badge; color: Theme.accent-contrast; font-size: 10px; font-weight: 700; }
+        animate width { duration: Motion.state; easing: Motion.rest; }
     }
-    Text { y: 44px; width: parent.width; text: root.text; color: root.current ? Theme.accent-text : Theme.muted; font-size: min(0.75rem, 13.5px); font-weight: root.current ? 600 : 400; horizontal-alignment: center; overflow: elide; }
     ta := Tap { clicked => { root.clicked(); } }
+}
+
+component AddTab inherits Rectangle {
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    preferred-width: 60px;
+    preferred-height: 56px;
+    accessible-role: button;
+    accessible-label: "Add";
+    accessible-action-default => { ta.clicked(); }
+    Rectangle {
+        width: 50px;
+        height: 50px;
+        border-radius: 17px;
+        background: ta.pressed ? Theme.accent.darker(20%) : Theme.accent;
+        animate background { duration: Motion.touch; }
+        Icon { width: 26px; height: 26px; source: Icons.plus; tint: Theme.accent-contrast; }
+    }
+    ta := Tap { clicked => { Ui.sheet = Sheet.add; } }
 }
 
 // A message at the lower edge, for a few seconds.
@@ -2094,7 +2427,7 @@ component Toast inherits Rectangle {
     in property <float> at;
     in property <string> text;
     height: max(48px, tt.preferred-height + 26px);
-    border-radius: 8px;
+    border-radius: Theme.radius;
     background: Theme.text;
     opacity: root.at;
     drop-shadow-blur: 8px;
@@ -2111,7 +2444,7 @@ component Toast inherits Rectangle {
             accessible-role: button;
             accessible-label: Ui.toast-action;
             accessible-action-default => { ua.clicked(); }
-            a := Text { text: Ui.toast-action; color: Theme.dark ? #00504c : #84d5ce; font-size: 0.9375rem; font-weight: 700; }
+            a := Text { text: Ui.toast-action; color: Theme.dark ? Theme.header : Theme.accent-soft; font-size: 0.9375rem; font-weight: 700; }
             ua := Tap { clicked => { Ui.toast-clicked(); } }
         }
     }
@@ -2134,6 +2467,12 @@ export component App inherits Window {
         bottom: self.keyboard ? max(0px, self.height - self.virtual-keyboard-position.y) : self.safe-area-insets.bottom,
     };
 
+    // a phone lying on its side has more room beside a page than below it
+    property <bool> side: self.width > self.height && self.height < 560px;
+    // what the bar with the main pages takes, at the lower edge or at the left one
+    property <length> bar-height: root.side ? 0px : 84px;
+    property <length> bar-width: root.side ? 96px : 0px;
+
     // ---- the pages ----
 
     // Pages one comes back to stay as they were left: the four main ones, the settings while one of theirs is open, and a
@@ -2145,13 +2484,18 @@ export component App inherits Window {
     property <bool> with-document;
     property <int> document-depth;
     property <Place> place: { page: Ui.page, depth: root.depth(Ui.page) };
-    changed place => { root.arrive(); stage.turn(Ui.page == Page.document ? root.document-depth : root.place.depth); }
+    changed place => {
+        // a field of the page before may have had the keyboard; the one for searching has just asked for it
+        if (Ui.page != Page.documents) { nobody.focus(); }
+        root.arrive(); stage.turn(Ui.page == Page.document ? root.document-depth : root.place.depth); }
     init => { root.arrive(); }
+
+    nobody := FocusScope { width: 0px; height: 0px; }
 
     pure function depth(p: Page) -> int {
         if (p == Page.home || p == Page.documents || p == Page.labels || p == Page.inbox || p == Page.connect) { return 0; }
         if (p == Page.document || p == Page.scan || p == Page.uploads || p == Page.settings || p == Page.memo || p == Page.letter) { return 1; }
-        if (p == Page.contacts || p == Page.log) { return 3; }
+        if (p == Page.contacts || p == Page.log || p == Page.legal) { return 3; }
         if (p == Page.contact) { return 4; }
         if (p == Page.panel) { return 10 + Panel.depth; }
         if (p == Page.corners && Ui.corner-server) { return 100; }
@@ -2173,17 +2517,17 @@ export component App inherits Window {
     }
 
     stage := Turn {
-        x: root.room.left;
+        x: root.room.left + (root.tabs && !root.keyboard ? root.bar-width : 0px);
         y: root.room.top;
-        width: root.width - root.room.left - root.room.right;
-        height: root.height - root.room.top - root.room.bottom - (root.tabs && !root.keyboard ? 68px : 0px);
+        width: root.width - self.x - root.room.right;
+        height: root.height - root.room.top - root.room.bottom - (root.tabs && !root.keyboard ? root.bar-height : 0px);
         clip: true;
         if Ui.page == Page.connect: ConnectPage { width: 100%; height: 100%; }
         DocumentsPage { width: 100%; height: 100%; visible: Ui.page == Page.documents; again: root.again; }
         if Ui.page == Page.home || root.with-home: HomePage { width: 100%; height: 100%; visible: Ui.page == Page.home; again: root.again; }
         if Ui.page == Page.labels || root.with-labels: LabelsPage { width: 100%; height: 100%; visible: Ui.page == Page.labels; again: root.again; }
         if Ui.page == Page.inbox || root.with-inbox: InboxPage { width: 100%; height: 100%; visible: Ui.page == Page.inbox; again: root.again; }
-        if Ui.page == Page.document || root.with-document: DocumentPage { width: 100%; height: 100%; visible: Ui.page == Page.document; }
+        if Ui.page == Page.document || root.with-document: DocumentPage { width: 100%; height: 100%; visible: Ui.page == Page.document; keyboard: root.keyboard; }
         if Ui.page == Page.settings || root.with-settings: SettingsPage { width: 100%; height: 100%; visible: Ui.page == Page.settings; }
         if Ui.page == Page.edit: EditPage { width: 100%; height: 100%; }
         if Ui.page == Page.scan: ScanPage_ { width: 100%; height: 100%; }
@@ -2210,6 +2554,16 @@ export component App inherits Window {
         if Ui.page == Page.notify: NotifyPage { width: 100%; height: 100%; }
         if Ui.page == Page.panel: PanelPage { width: 100%; height: 100%; }
         if Ui.page == Page.news: NewsPage { width: 100%; height: 100%; }
+        if Ui.page == Page.legal: LegalPage { width: 100%; height: 100%; }
+    }
+
+    // what goes on below the floating bar fades out above it
+    if root.tabs && !root.keyboard && !root.side && !Ui.ticking: Rectangle {
+        x: stage.x;
+        y: stage.y + stage.height - self.height;
+        width: stage.width;
+        height: 20px;
+        background: @linear-gradient(180deg, Theme.bg.transparentize(100%) 0%, Theme.bg 100%);
     }
 
     // ---- the tabs, behind the keyboard if there is one ----
@@ -2218,19 +2572,41 @@ export component App inherits Window {
     property <int> again;
     function choose(p: Page) { if (Ui.page == p) { root.again += 1; } else { Ui.go(p); } }
 
-    if root.tabs || bar.at > 0: Rectangle {
-        y: root.height - self.height * bar.at;
-        height: 68px + root.safe-area-insets.bottom;
-        background: Theme.bar;
+    if (root.tabs || bar.at > 0) && !root.side: Rectangle {
+        x: root.room.left + (root.width - root.room.left - root.room.right - self.width) / 2;
+        y: root.height - (root.safe-area-insets.bottom + 76px) * bar.at;
+        width: min(root.width - root.room.left - root.room.right - 24px, 520px);
+        height: 68px;
+        border-radius: 24px;
+        background: Theme.surface;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: Theme.shadow;
         TouchArea { }
-        Rectangle { y: 0; height: 1px; background: Theme.border; }
         HorizontalLayout {
-            y: 0;
-            height: 68px;
-            padding-left: root.room.left;
-            padding-right: root.room.right;
+            padding-left: 6px;
+            padding-right: 6px;
             Tab { icon: Icons.home; text: "Home"; current: Ui.page == Page.home; clicked => { root.choose(Page.home); } }
             Tab { icon: Icons.doc; text: "Documents"; current: Ui.page == Page.documents; clicked => { root.choose(Page.documents); } }
+            AddTab { }
+            Tab { icon: Icons.label; text: "Labels"; current: Ui.page == Page.labels; clicked => { root.choose(Page.labels); } }
+            Tab { icon: Icons.inbox; text: "Inbox"; badge: Ui.inbox-count; current: Ui.page == Page.inbox; clicked => { root.choose(Page.inbox); } }
+        }
+    }
+    if (root.tabs || bar.at > 0) && root.side: Rectangle {
+        x: (root.room.left + root.bar-width) * bar.at - self.width - 4px;
+        y: root.room.top + 8px;
+        width: 80px;
+        height: root.height - self.y - root.safe-area-insets.bottom - 8px;
+        border-radius: 24px;
+        background: Theme.surface;
+        TouchArea { }
+        VerticalLayout {
+            padding-top: 4px;
+            padding-bottom: 4px;
+            Tab { icon: Icons.home; text: "Home"; current: Ui.page == Page.home; clicked => { root.choose(Page.home); } }
+            Tab { icon: Icons.doc; text: "Documents"; current: Ui.page == Page.documents; clicked => { root.choose(Page.documents); } }
+            AddTab { }
             Tab { icon: Icons.label; text: "Labels"; current: Ui.page == Page.labels; clicked => { root.choose(Page.labels); } }
             Tab { icon: Icons.inbox; text: "Inbox"; badge: Ui.inbox-count; current: Ui.page == Page.inbox; clicked => { root.choose(Page.inbox); } }
         }
@@ -2272,7 +2648,7 @@ export component App inherits Window {
     toasts := Way { there: Ui.toast != ""; come: Motion.state; }
     if Ui.toast != "" || toasts.at > 0: Toast {
         x: root.room.left + (root.width - root.room.left - root.room.right - self.width) / 2;
-        y: root.height - root.room.bottom - self.height - 80px + (1 - toasts.at) * 16px;
+        y: root.height - root.room.bottom - self.height - 96px + (1 - toasts.at) * 16px;
         width: min(root.width - root.room.left - root.room.right - 24px, 460px);
         text: Ui.toast != "" ? Ui.toast : root.last-toast;
         at: toasts.at;

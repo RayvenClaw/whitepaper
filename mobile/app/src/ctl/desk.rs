@@ -12,7 +12,13 @@ use whitepaper_mobile_core::{
 /// For the page "What's new".
 const NEWS: [(&str, &str); 1] = [(
     "This version",
-    "• Faster and smoother: lists, search and documents are there at once, also with thousands of documents and \
+    "• A new look: the bar at the bottom floats, with + in its middle; what can be done with a document is below it, near your \
+       thumb; documents of one month lie together; questions come from below. On its side the phone has the bar at the left.\n\
+     • The start page has a search field, ways to everything new, and the latest documents as pages.\n\
+     • Look at your documents as large pages beside each other: the squares on top of the list.\n\
+     • What was moved to the trash can be taken back at once.\n\
+     • whitepaper is free software under the GNU General Public License. About has its text, and the licences of the works in it.\n\
+     • Faster and smoother: lists, search and documents are there at once, also with thousands of documents and \
        during a sync. What comes and goes moves, unless your phone is set to remove animations.\n\
      • Push a document in the inbox to the right when you are done with it. Hold one in the list to select several. \
        In a document, swipe to the next one. Enlarged pages are as sharp as the screen.\n\
@@ -36,8 +42,21 @@ const NEWS: [(&str, &str); 1] = [(
      • Labels for new documents, quality of scans, lists the way you like them, and a ZIP of all files.",
 )];
 
+/// The terms this app is published under.
+const LICENCE: &str = include_str!("../../../LICENSE");
+/// The licences of what is in it besides (notices.py).
+const NOTICES: &str = include_str!(concat!(env!("OUT_DIR"), "/notices.txt"));
+/// Where the source code is; empty if whoever built it did not say.
+pub(super) const SOURCE: &str = match option_env!("SOURCE_URL") {
+    Some(u) => u,
+    None => "",
+};
+
 /// The app is in front. Then there is no need to tell what can be seen.
 static VISIBLE: AtomicBool = AtomicBool::new(false);
+pub(super) fn in_front() -> bool {
+    VISIBLE.load(Ordering::Relaxed)
+}
 /// When it was last left, in seconds.
 static LEFT: AtomicI64 = AtomicI64::new(0);
 
@@ -127,6 +146,7 @@ pub(super) fn parent(p: Page) -> Option<Page> {
         | Page::News
         | Page::Storage => Page::Settings,
         Page::Log => Page::Storage,
+        Page::Legal => Page::About,
         _ => return None,
     })
 }
@@ -173,7 +193,7 @@ pub(super) fn widget(
 
 /// Tell about new documents and deadlines, and bring the widget up to date.
 pub(super) fn tell(s: &Store, phone: &dyn Phone) {
-    let seen = VISIBLE.load(Ordering::Relaxed);
+    let seen = in_front();
     let hide = s.flag("lock", false);
     for (title, text, doc) in s.news(&util::today(), seen).unwrap_or_default() {
         phone.notify(&title, if hide { "" } else { &text }, doc);
@@ -216,6 +236,11 @@ fn task_line(t: &Value) -> Line {
         "REVOKED" => "Not taken in".into(),
         _ => "Waiting".into(),
     };
+    // the first line of a success says which document it became; what did not work with it comes after that
+    let result = s("result");
+    let notes = (result.lines().skip(1))
+        .filter(|l| !bad && !l.trim().is_empty())
+        .fold(String::new(), |all, l| all + "\n" + l.trim());
     let doc = t["related_document"]
         .as_i64()
         .or_else(|| t["related_document"].as_str().and_then(|d| d.parse().ok()));
@@ -225,7 +250,7 @@ fn task_line(t: &Value) -> Line {
         ..line(
             doc.unwrap_or(0),
             &name,
-            &format!("{what} · {}", util::nice_time(&s("date_created"))),
+            &format!("{what} · {}{notes}", util::nice_time(&s("date_created"))),
         )
     }
 }
@@ -265,6 +290,9 @@ impl Ctl {
                 "taste" => c.open_taste(),
                 "facts" => c.open_facts(),
                 "home" => c.open_home(),
+                "licence" => c.open_legal("Licence", LICENCE),
+                "notices" => c.open_legal("Works of others", NOTICES),
+                "source" => c.ask_phone(|p| p.open_link(SOURCE)),
                 _ => {}
             }
         });
@@ -337,6 +365,13 @@ impl Ctl {
         ui.set_sync_start(s.flag("sync_start", true));
         ui.set_sync_every(number("sync_every", 6));
         ui.set_compact(s.flag("row-compact", false));
+        let grid = s.flag("row-grid", false);
+        ui.set_grid(grid);
+        if self.thumbs.enlarge(grid) {
+            for l in [&self.docs, &self.inbox, &self.recent] {
+                l.redraw_all();
+            }
+        }
         ui.set_show_who(s.flag("row-who", true));
         ui.set_show_kind(s.flag("row-kind", true));
         ui.set_show_tags(s.flag("row-tags", true));
@@ -1597,6 +1632,13 @@ impl Ctl {
         self.fill_headers();
     }
 
+    fn open_legal(self: &Rc<Self>, title: &str, text: &str) {
+        let l: Vec<SharedString> = paragraphs(text).into_iter().map(Into::into).collect();
+        self.desk_ui().set_legal_title(title.into());
+        (self.desk_ui()).set_legal(ModelRc::from(Rc::new(VecModel::from(l))));
+        self.go(Page::Legal);
+    }
+
     // ---- notifications ----
 
     fn fill_notify(&self) {
@@ -1618,12 +1660,8 @@ impl Ctl {
         self.desk_ui().set_lines(model(l));
     }
 
-    /// Fill the start page's own lists.
-    pub(super) fn show_desk(
-        &self,
-        deadlines: &[(i64, String, String)],
-        recent: &[whitepaper_mobile_core::store::Doc],
-    ) {
+    /// Fill what the start page says about deadlines.
+    pub(super) fn show_desk(&self, deadlines: &[(i64, String, String)]) {
         let (ui, today) = (self.desk_ui(), util::today());
         ui.set_deadlines(fresh(
             ui.get_deadlines(),
@@ -1640,25 +1678,6 @@ impl Ctl {
                         bad: *day <= today,
                         ..line(*id, title, &when)
                     }
-                })
-                .collect(),
-        ));
-        ui.set_recent(fresh(
-            ui.get_recent(),
-            recent
-                .iter()
-                .map(|d| {
-                    let who = self.name("correspondents", d.correspondent, "");
-                    let day = util::nice_date(&d.created);
-                    line(
-                        d.id,
-                        &d.title,
-                        &if who.is_empty() {
-                            day
-                        } else {
-                            format!("{who} · {day}")
-                        },
-                    )
                 })
                 .collect(),
         ));
@@ -1744,10 +1763,79 @@ impl Ctl {
 
 type Row = Line;
 
+/// A long text in pieces of a few paragraphs: only those on the screen are laid out. Lines that were broken to fit a
+/// terminal are put together again, as a phone is narrower than that.
+fn paragraphs(text: &str) -> Vec<String> {
+    let mut l: Vec<String> = vec![];
+    for p in text.split("\n\n").filter(|p| !p.trim().is_empty()) {
+        let lines: Vec<&str> = p.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let list = lines.iter().skip(1).any(|l| l.starts_with("Copyright"));
+        let long = !list && lines.iter().rev().skip(1).all(|l| l.chars().count() > 50);
+        let p = lines.join(if long { " " } else { "\n" });
+        match l.last_mut() {
+            Some(last) if last.len() + p.len() < 700 => {
+                last.push_str("\n\n");
+                last.push_str(&p);
+            }
+            _ => l.push(p),
+        }
+    }
+    l
+}
+
 fn contact_line(c: &desk::Contact) -> Line {
     let rest: Vec<&str> = c.address.lines().skip(1).map(str::trim).collect();
     Line {
         key: c.address.as_str().into(),
         ..line(0, c.name(), &rest.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_says_what_did_not_work() {
+        let hint = |status: &str, result: &str| {
+            let t = json!({"status": status, "result": result, "task_file_name": "a.pdf",
+                "date_created": "2020-01-02T10:00:00Z", "related_document": "4"});
+            let l = task_line(&t);
+            (l.on, l.bad, l.id, l.hint.to_string())
+        };
+        let done = "Success. New document id 4 created";
+        let when = util::nice_time("2020-01-02T10:00:00Z");
+        assert_eq!(
+            hint("SUCCESS", done),
+            (true, false, 4, format!("Done · {when}"))
+        );
+        let note = "The PDF is protected by a password, so its text cannot be read";
+        assert_eq!(
+            hint("SUCCESS", &format!("{done}\n{note}\nAnother one")).3,
+            format!("Done · {when}\n{note}\nAnother one")
+        );
+        // a failure is told once, as before
+        assert_eq!(
+            hint("FAILURE", "Not a PDF\nat all").3,
+            format!("Not a PDF\nat all · {when}")
+        );
+    }
+
+    #[test]
+    fn licences_are_readable_and_complete() {
+        let line = "Permission is hereby granted, free of charge, to any person";
+        let text = format!(
+            "Copyright (c) 2019-2026 Somebody with quite a long name, Inc.\nCopyright (c) 2019 Another\n\n{line}\n{line}\n\n  a list\n  of things\n"
+        );
+        assert_eq!(
+            paragraphs(&text),
+            [format!(
+                "Copyright (c) 2019-2026 Somebody with quite a long name, Inc.\nCopyright (c) 2019 Another\n\n{line} {line}\n\na list\nof things"
+            )]
+        );
+        let words = |s: &str| -> Vec<String> { s.split_whitespace().map(Into::into).collect() };
+        let l = paragraphs(LICENCE);
+        assert!(l.len() > 30);
+        assert_eq!(words(&l.join("\n")), words(LICENCE), "nothing is left out");
     }
 }

@@ -70,7 +70,7 @@
       "deadlineDays": ["\"deadline-missed\""],
       "hiddenColumns": ["\"row-who\"", "\"row-kind\"", "\"row-tags\""],
       "columns": ["\"row-fields\""],
-      "listView": ["\"row-compact\""],
+      "listView": ["\"row-compact\"", "\"row-grid\""],
       "ordering": ["\"order\""],
       "byUse": ["\"label_sort\""],
       "afterSave": ["Save, next"],
@@ -94,7 +94,7 @@
       "inbox": ["component InboxPage"],
       "views": ["Ui.front-views"],
       "types": ["Ui.types"],
-      "recent": ["Desk.recent"]
+      "recent": ["Ui.recent-docs"]
     },
     "column": {
       "preview": ["has-thumb"],
@@ -136,7 +136,7 @@
       "set_storage_path": ["\"Set storage path\""],
       "modify_custom_fields": ["fn open_bulk_field"],
       "reprocess": ["\"/api/documents/reprocess/\""],
-      "delete": ["s.delete_doc(id)"],
+      "delete": ["c.move_to_trash(ids)"],
       "set_permissions": ["\"method\": \"set_permissions\""],
       "clean_up": ["\"method\": \"clean_up\""],
       "delete_pages": ["\"method\": \"delete_pages\""],
@@ -160,7 +160,7 @@
     "choice: hiddenMenu": "The app has tabs instead of a menu at the side.",
     "choice: viewOrder": "Order of the menu at the side; the app lists views by name and shows those of the start page.",
     "choice: hiddenViews": "What the menu at the side leaves out; in the app every view can be opened.",
-    "choice: thumbs": "Sizes for wide tables; the app has previews or, with “Compact”, none.",
+    "choice: thumbs": "Sizes for wide tables; the app has small previews, none (“Compact”) or large ones (“Pages”).",
     "choice: pageSize": "The app's lists have no pages, they go on to the end.",
     "choice: previewSide": "On a phone the preview is a tab of its own.",
     "choice: openPanels": "On a phone notes, content and details are tabs, always one touch away.",

@@ -215,6 +215,8 @@ pub struct Ctl {
     pub thumbs: Rc<Thumbs>,
     pub docs: Rc<DocModel>,
     pub inbox: Rc<DocModel>,
+    /// Those added last, for the start page.
+    pub recent: Rc<DocModel>,
     /// What the screens know of the library, see library.rs.
     kept: library::Kept,
     rest: RefCell<Arc<library::Rest>>,
@@ -437,6 +439,7 @@ impl Ctl {
             pictures: Worker::new("pictures"),
             docs: Rc::new(DocModel::new(false, thumbs.clone())),
             inbox: Rc::new(DocModel::new(true, thumbs.clone())),
+            recent: Rc::new(DocModel::new(false, thumbs.clone())),
             thumbs,
             kept: Default::default(),
             rest: Default::default(),
@@ -492,6 +495,8 @@ impl Ctl {
         let ui = c.ui();
         ui.set_docs(ModelRc::from(c.docs.clone()));
         ui.set_inbox_docs(ModelRc::from(c.inbox.clone()));
+        ui.set_recent_docs(ModelRc::from(c.recent.clone()));
+        ui.set_source(desk::SOURCE.into());
         ui.set_scan_pages(ModelRc::from(c.scan_models.0.clone()));
         ui.set_version(
             option_env!("APP_VERSION")
@@ -618,7 +623,10 @@ impl Ctl {
         let w = Rc::downgrade(self);
         ui.on_word_at(move |i| {
             let c = w.upgrade();
-            let word = c.map(|c| c.docs.word(i.max(0) as usize, c.filter.borrow().order));
+            let word = c.map(|c| {
+                c.docs
+                    .word(i.max(0) as usize, c.sorted_by(&c.filter.borrow()))
+            });
             word.unwrap_or_default().into()
         });
         on!(on_tick_start, |c| {
@@ -890,22 +898,30 @@ impl Ctl {
 
     /// A message with something to do about it.
     fn toast_with(&self, text: &str, action: &str, f: impl FnOnce(&Rc<Ctl>) + 'static) {
-        self.toast(text);
+        // there is something to decide about, which takes longer than reading
+        self.toast_for(text, 8);
         self.ui().set_toast_action(action.into());
         *self.toast_do.borrow_mut() = Some(Box::new(f));
     }
 
     pub fn toast(&self, text: &str) {
+        self.toast_for(text, 5);
+    }
+
+    fn toast_for(&self, text: &str, seconds: u64) {
         self.ui().set_toast_action("".into());
         self.toast_do.take();
         self.ui().set_toast(text.into());
         let app = self.app.as_weak();
-        self.toast_timer
-            .start(TimerMode::SingleShot, Duration::from_secs(5), move || {
+        self.toast_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_secs(seconds),
+            move || {
                 if let Some(a) = app.upgrade() {
                     a.global::<Ui>().set_toast("".into());
                 }
-            });
+            },
+        );
     }
 
     fn ask_phone(&self, f: impl FnOnce(&dyn Phone) -> Result<()>) {
@@ -1951,11 +1967,10 @@ impl Ctl {
             c.pages.close();
             c.shown.set(Shown::Nothing);
             c.go(c.tab.get());
-            c.with_store(move |s| s.delete_doc(id), |c, r| c.after_edit(r));
+            c.move_to_trash(vec![id]);
         };
         if !self.flag("ask_trash", true) {
-            remove(self);
-            return self.toast("Moved to the trash.");
+            return remove(self);
         }
         self.ask(
             "Move to trash?",
@@ -1963,6 +1978,40 @@ impl Ctl {
             "Move to trash",
             true,
             remove,
+        );
+    }
+
+    /// It can be taken back at once, without a way to the trash.
+    fn move_to_trash(self: &Rc<Self>, ids: Vec<i64>) {
+        let gone = ids.clone();
+        self.with_store(
+            move |s| ids.iter().try_for_each(|id| s.delete_doc(*id)),
+            move |c, r| {
+                if r.is_ok() {
+                    let what = match gone.len() {
+                        1 => "Moved to the trash.".to_string(),
+                        n => format!("{n} documents moved to the trash."),
+                    };
+                    c.toast_with(&what, "Undo", move |c| {
+                        let e = c.engine.clone();
+                        std::thread::spawn(wrap(
+                            move || e.undelete(&gone),
+                            |c, r| match r {
+                                Ok(()) => {
+                                    c.refresh();
+                                    c.sync(false);
+                                }
+                                Err(e) => {
+                                    c.toast(&format!("Perhaps still in the trash. {e}"));
+                                    // an answer may have been lost on its way: see what the server has
+                                    c.sync(false);
+                                }
+                            },
+                        ));
+                    });
+                }
+                c.after_edit(r);
+            },
         );
     }
 
@@ -2890,6 +2939,7 @@ impl Ctl {
         if self.dates.replace(dates) != dates {
             self.docs.redraw_all();
             self.inbox.redraw_all();
+            self.recent.redraw_all();
         }
         self.app
             .global::<Theme>()
@@ -3084,6 +3134,14 @@ fn back_up_if_due(dir: &Path, phone: &dyn Phone) -> Result<()> {
     Ok(())
 }
 
+/// Android wants a background job to end, or this app has cancelled it because there is nothing left to send. The sync that
+/// is running may be one the user waits for: while the app is in front, it goes on.
+pub fn stop_background(e: &Engine) {
+    if !desk::in_front() {
+        e.stop();
+    }
+}
+
 /// What a background job does: sync, then a scheduled backup if one is due. Returns whether work is left.
 pub fn background(e: &Engine, phone: &dyn Phone) -> bool {
     let conn = phone.network();
@@ -3095,7 +3153,11 @@ pub fn background(e: &Engine, phone: &dyn Phone) -> bool {
         desk::tell(&s, phone);
     }
     // the open one first; trouble with one server's is no reason to leave out the others
-    let mut trouble = e.exclusive(|| back_up_if_due(&e.dir, phone)).err();
+    // and a sync that is running is stopped for it only if there is something to do
+    let due = e.store().is_ok_and(|s| backup::due(&s));
+    let mut trouble = due
+        .then(|| e.exclusive(|| back_up_if_due(&e.dir, phone)))
+        .and_then(Result::err);
     for dir in places::dirs(&places::base(&e.dir)) {
         if dir != e.dir {
             trouble = trouble.or(back_up_if_due(&dir, phone).err());

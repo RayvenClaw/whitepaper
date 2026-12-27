@@ -16,13 +16,14 @@ ignore = [
 [licenses]
 version = 2
 confidence-threshold = 0.9
+# whitepaper is published under GPL-3.0-only. A licence stands here only if what is under it may be part of such a work.
 allow = [
+    "GPL-3.0-only",
     "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
-    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "Unicode-3.0",
@@ -30,8 +31,8 @@ allow = [
 ]
 
 [licenses.private]
-# whitepaper itself (publish = false): only dependencies are checked.
-ignore = true
+# whitepaper itself is checked, too
+ignore = false
 
 [bans]
 multiple-versions = "allow"

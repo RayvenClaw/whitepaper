@@ -1253,6 +1253,31 @@ impl Store {
         self.queue_edit(doc, "delete", json!({}))
     }
 
+    /// Take deletions back that nobody has begun to send. Returns the documents this was too late for: the server may
+    /// have them in its trash by now.
+    pub fn undelete(&mut self, docs: &[i64]) -> Result<Vec<i64>> {
+        let tx = self.tx()?;
+        let mut late = vec![];
+        for &doc in docs {
+            let back = tx.execute(
+                "DELETE FROM edits WHERE doc = ? AND kind = 'delete' AND tried = 0",
+                [doc],
+            )?;
+            let sent: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM edits WHERE doc = ? AND kind = 'delete')",
+                [doc],
+                |r| r.get(0),
+            )?;
+            if back == 0 || sent {
+                late.push(doc);
+            } else {
+                refresh(&tx, doc)?;
+            }
+        }
+        tx.commit()?;
+        Ok(late)
+    }
+
     fn queue_edit(&mut self, doc: i64, kind: &str, body: Value) -> Result<()> {
         let tx = self.tx()?;
         // join with an edit of the same kind that has not been tried yet; one that was may be on its way
@@ -1300,10 +1325,10 @@ impl Store {
     }
 
     /// Commit "this is being sent" before it is: afterwards nothing is merged into it any more.
-    pub fn edit_tried(&self, id: i64) -> Result<()> {
-        self.db
-            .execute("UPDATE edits SET tried = 1 WHERE id = ?", [id])?;
-        Ok(())
+    /// False if it is not to be sent any more: it was taken back a moment ago.
+    pub fn edit_tried(&self, id: i64) -> Result<bool> {
+        let n = (self.db).execute("UPDATE edits SET tried = 1 WHERE id = ?", [id])?;
+        Ok(n > 0)
     }
 
     /// The edit reached the server (or was refused); `server` is the document's state there now.
@@ -2216,6 +2241,19 @@ pub mod tests {
         assert_eq!(s.counts().unwrap().docs, 2);
         assert_eq!(find(&s, "rechnung"), 2);
         assert!(s.detail(2).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_deletion_can_be_taken_back_until_it_is_sent() {
+        let (_d, mut s) = filled();
+        s.delete_doc(1).unwrap();
+        s.delete_doc(2).unwrap();
+        let waiting = s.edits(Some(1)).unwrap().remove(0);
+        assert!(s.edit_tried(s.edits(Some(2)).unwrap()[0].id).unwrap());
+        assert_eq!(s.undelete(&[1, 2]).unwrap(), [2], "too late for this one");
+        assert!(s.detail(1).unwrap().is_some() && s.detail(2).unwrap().is_none());
+        // whoever has read it already and is about to send it learns of it
+        assert!(!s.edit_tried(waiting.id).unwrap());
     }
 
     #[test]

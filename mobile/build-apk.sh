@@ -5,7 +5,8 @@
 #
 #   VERSION=v1.2.3 sh build-apk.sh OUT-unsigned.apk
 #
-# ABI=x86_64 builds for the emulator instead of phones (arm64-v8a).
+# ABI=x86_64 builds for the emulator instead of phones (arm64-v8a). SOURCE_URL is where the source code of this build is, for
+# the page "About": the licence wants whoever gets the app to be able to get that, too.
 # No Gradle: cargo builds the library, javac and d8 the few Java classes, aapt2 the resources.
 set -eu
 out=${1:?usage: build-apk.sh OUT.apk}
@@ -35,10 +36,20 @@ export "CARGO_TARGET_${up}_LINKER=$bin/$triple$api-clang"
 # must fail here, not when the app starts (Skia comes compiled, with an NDK at least as new as it needs)
 export "CARGO_TARGET_${up}_RUSTFLAGS=-Clink-arg=-Wl,-z,max-page-size=16384 -Clink-arg=-Wl,--no-undefined"
 export APP_VERSION="$name"
-cargo build --release --locked -p whitepaper-mobile --lib --target "$triple"
+export SOURCE_URL="${SOURCE_URL:-}"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# What the licences of everything in the app want to go along with it. Skia comes compiled, with the works in notices/ in it, and with
+# FreeType, libjpeg-turbo and zlib, which PDFium has as well. Always at the same place, or cargo builds anew
+export NOTICES="$CARGO_TARGET_DIR/notices-$triple.txt"
+python3 notices.py --package whitepaper-mobile --target "$triple" \
+	--also "Skia=notices/Skia.txt" --also "Expat=notices/Expat.txt" --also "libpng=notices/libpng.txt" --also "Wuffs=notices/Wuffs.txt" \
+	--also "VulkanMemoryAllocator=notices/VulkanMemoryAllocator.txt" \
+	--also "PDFium=$PDFIUM_DIR/licenses" >"$work/notices.txt"
+cmp -s "$work/notices.txt" "$NOTICES" || cp "$work/notices.txt" "$NOTICES"
+cargo build --release --locked -p whitepaper-mobile --lib --target "$triple"
+
 mkdir -p "$work/classes" "$work/apk/lib/$abi"
 "$tools/aapt2" compile --dir app/android/res -o "$work/res.zip"
 "$tools/aapt2" link -I "$jar" --manifest app/android/AndroidManifest.xml --java "$work/gen" \

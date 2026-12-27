@@ -79,10 +79,13 @@ jobs:
           git archive HEAD:mobile | docker run $SANDBOX $CACHE \
             --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777,size=2g "$IMAGE" \
             sh -euc 'mkdir /tmp/src && tar -x -m -C /tmp/src && cd /tmp/src && sh check.sh build'
+      # The licence wants whoever gets the app to be able to get its source code: the app says where.
       - name: Build the APK
+        env:
+          SOURCE_URL: ${{ gitea.server_url }}/${{ gitea.repository }}/src/tag/${{ gitea.ref_name }}
         run: |
           set -eu
-          git archive HEAD:mobile | docker run $SANDBOX $CACHE -e VERSION "$IMAGE" \
+          git archive HEAD:mobile | docker run $SANDBOX $CACHE -e VERSION -e SOURCE_URL "$IMAGE" \
             sh -euc 'mkdir /tmp/src && tar -x -m -C /tmp/src && cd /tmp/src && sh build-apk.sh /tmp/app.apk >&2 && cat /tmp/app.apk' >unsigned.apk
       # Apart from the build and without a network: only Android's own tool sees the key.
       - name: Sign the APK

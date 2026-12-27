@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -102,6 +102,8 @@ pub struct Engine {
     running: Mutex<()>,
     /// Asked for while one was running: it goes round once more.
     again: AtomicBool,
+    /// So many want to have the library to themselves: no sync begins until they are done.
+    alone: AtomicUsize,
     progress: Arc<Mutex<Progress>>,
     listener: Arc<Listener>,
     /// Files being downloaded, so that opening a document and a sync never write the same one.
@@ -135,6 +137,7 @@ impl Engine {
             cancel: Default::default(),
             running: Mutex::new(()),
             again: AtomicBool::new(false),
+            alone: AtomicUsize::new(0),
             progress: Default::default(),
             listener: Arc::new(listener),
             busy: Default::default(),
@@ -391,6 +394,54 @@ impl Engine {
         f(&self.connect()?)
     }
 
+    /// Bring documents back that were moved to the trash a moment ago, wherever that has got to: still waiting here, on
+    /// its way, or done. The next sync fetches those the phone has forgotten already.
+    pub fn undelete(&self, docs: &[i64]) -> Net<()> {
+        let mut s = self.store()?;
+        let late = s.undelete(docs)?;
+        // an empty list would mean everything in the trash
+        if late.is_empty() {
+            return Ok(());
+        }
+        let on_its_way = |s: &Store| -> Net<bool> {
+            Ok((s.edits(None)?.iter()).any(|e| e.kind == "delete" && late.contains(&e.doc)))
+        };
+        // what is being sent just now is there in a moment, and cannot be brought back before
+        for _ in 0..100 {
+            if !self.progress().running || !on_its_way(&s)? {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let c = self.connect()?;
+        let restore = |ids: &[i64]| {
+            c.post(
+                "/api/trash/",
+                &json!({"documents": ids, "action": "restore"}),
+            )
+        };
+        match restore(&late) {
+            Ok(_) => {}
+            // one of them is not in the trash, because its deletion never got there: the others are
+            Err(NetError::Refused(400, _)) => {
+                for id in &late {
+                    match restore(&[*id]) {
+                        Ok(_) | Err(NetError::Refused(400, _)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        // one that was tried in vain shall not be tried again
+        for e in s.edits(None)? {
+            if e.kind == "delete" && late.contains(&e.doc) {
+                s.finish_edit(&e, None)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The server at its ordinary address, for what the port for paired phones does not serve: accounts, settings,
     /// backups, sharing. A paired phone reaches that address at home or over the VPN only, with the same
     /// key and token as elsewhere. Nothing of it is ever asked for through the public port.
@@ -480,8 +531,16 @@ impl Engine {
         find(&self.connect()?, query)
     }
 
-    /// Run `f` while no sync is running.
+    /// Run `f` while no sync is running. One that is asked for meanwhile comes after it.
     pub fn exclusive<T>(&self, f: impl FnOnce() -> T) -> T {
+        struct Alone<'a>(&'a AtomicUsize);
+        impl Drop for Alone<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.alone.fetch_add(1, Ordering::SeqCst);
+        let _alone = Alone(&self.alone);
         self.stop();
         let _g = lock(&self.running);
         self.cancel.store(false, Ordering::Relaxed);
@@ -490,17 +549,25 @@ impl Engine {
 
     // ---- sync ----
 
-    /// Sync now. If one is running it goes round again, and this returns `None` at once.
+    /// Sync now. If one is running it goes round again, and this returns `None` at once; if somebody has the library to
+    /// themselves, it waits.
     pub fn sync(&self, conn: Connection) -> Option<Outcome> {
         self.again.store(true, Ordering::SeqCst);
         let mut last = None;
         // the loop closes the gap between "nothing more to do" and letting go of the lock
         while self.again.load(Ordering::SeqCst) {
+            if self.alone.load(Ordering::SeqCst) > 0 {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
             let Ok(_g) = (match self.running.try_lock() {
                 Err(std::sync::TryLockError::Poisoned(p)) => Ok(p.into_inner()),
                 Err(std::sync::TryLockError::WouldBlock) => Err(()),
                 Ok(g) => Ok(g),
             }) else {
+                if self.alone.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
                 return last;
             };
             self.cancel.store(false, Ordering::Relaxed);
@@ -524,6 +591,10 @@ impl Engine {
                 let _ = self.remember(&out);
                 let failed = matches!(out, Outcome::Failed(_));
                 last = Some(out);
+                if failed && self.alone.load(Ordering::SeqCst) > 0 {
+                    // it was stopped for somebody else: what was asked for since comes after them
+                    break;
+                }
                 if failed {
                     self.again.store(false, Ordering::SeqCst);
                 }
@@ -589,7 +660,9 @@ impl Engine {
             self.check_cancel()?;
             self.report(|p| p.what = "Sending changes".into());
             let before = e.tried;
-            s.edit_tried(e.id)?;
+            if !s.edit_tried(e.id)? {
+                continue;
+            }
             match self.push_edit(c, &e, before) {
                 Ok(doc) => {
                     if e.kind == "delete" {

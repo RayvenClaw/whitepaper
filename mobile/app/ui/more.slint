@@ -1,5 +1,5 @@
 // Pages beside the library: writing, what the server is doing, the trash, the emergency folder, and settings.
-import { Theme, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, TopBar, Scroll, Area, NavRow, BusyLine, BottomSheet } from "widgets.slint";
+import { Theme, Icons, Label, Muted, Heading, Icon, IconButton, Button, Field, PickField, Chip, Toggle, Choice, Segments, Card, LinkRow, TopBar, Scroll, Area, NavRow, IconTile, ListView, BusyLine, BottomSheet } from "widgets.slint";
 
 // A line of a list: what it is about, more about it, and whether it can be used.
 export struct Line { id: int, key: string, text: string, hint: string, on: bool, bad: bool }
@@ -85,6 +85,8 @@ export global Desk {
     in property <bool> sync-start: true;
     in property <int> sync-every: 6;
     in property <bool> compact;
+    // all documents as pages beside each other
+    in property <bool> grid;
     in property <bool> show-who: true;
     in property <bool> show-kind: true;
     in property <bool> show-tags: true;
@@ -96,8 +98,10 @@ export global Desk {
     // deadlines, views, types, recent
     in property <[int]> home-parts;
     in property <[Line]> deadlines;
-    in property <[Line]> recent;
     in property <string> version;
+    // the licence, or those of others, in pieces
+    in property <string> legal-title;
+    in property <[string]> legal;
 }
 
 component Foot inherits Rectangle {
@@ -334,8 +338,8 @@ export component EmergencyPage inherits VerticalLayout {
             cursor(y) => { if (y + 24px > scroll.absolute-position.y + scroll.height) { scroll.content-y -= y + 24px - scroll.absolute-position.y - scroll.height; } }
         }
         if Desk.lines.length > 0: Card {
+            title: Desk.lines.length == 1 ? "1 document" : Desk.lines.length + " documents";
             spacing: 0px;
-            Heading { text: Desk.lines.length == 1 ? "1 document" : Desk.lines.length + " documents"; }
             for l in Desk.lines: NavRow { icon: l.bad ? Icons.cloud : Icons.doc; tint: l.bad ? Theme.warn : Theme.accent; text: l.text; hint: l.hint; clicked => { Desk.act("open-doc", l.id); } }
         }
         if Desk.emergency-tag != "" && Desk.lines.length == 0: Muted { text: "No document has this tag yet."; }
@@ -395,21 +399,29 @@ export component LookPage inherits VerticalLayout {
     Scroll {
         vertical-stretch: 1;
         Card {
+            title: "Documents in lists";
             spacing: 4px;
-            Heading { text: "Documents in lists"; }
-            Toggle { text: "Compact"; hint: "Without previews, more on one screen"; checked: Desk.compact; toggled(v) => { Desk.set("row-compact", v ? "1" : "0"); } }
+            Segments {
+                options: ["Previews", "Compact", "Pages"];
+                current: Desk.grid ? 2 : Desk.compact ? 1 : 0;
+                selected(i) => {
+                    Desk.set("row-grid", i == 2 ? "1" : "0");
+                    if (i < 2) { Desk.set("row-compact", i == 1 ? "1" : "0"); }
+                }
+            }
+            Muted { text: Desk.grid ? "Large first pages beside each other" : Desk.compact ? "Without previews, more on one screen" : "A small first page beside each name"; }
             Toggle { text: "Show correspondent"; checked: Desk.show-who; toggled(v) => { Desk.set("row-who", v ? "1" : "0"); } }
             Toggle { text: "Show document type"; checked: Desk.show-kind; toggled(v) => { Desk.set("row-kind", v ? "1" : "0"); } }
             Toggle { text: "Show tags"; checked: Desk.show-tags; toggled(v) => { Desk.set("row-tags", v ? "1" : "0"); } }
             NavRow { icon: Icons.view; text: "More facts"; hint: "Storage path, serial number, pages, custom fields"; clicked => { Desk.open("facts"); } }
         }
         Card {
-            Heading { text: "Sort labels by"; }
+            title: "Sort labels by";
             Segments { options: ["Name", "Most used"]; current: Desk.label-count ? 1 : 0; selected(i) => { Desk.set("label_sort", i == 1 ? "count" : "name"); } }
         }
         Card {
+            title: "On the start page";
             spacing: 4px;
-            Heading { text: "On the start page"; }
             Toggle { text: "Deadlines"; checked: Desk.home-deadlines; toggled(v) => { Desk.set("home-deadlines", v ? "1" : "0"); } }
             Toggle { text: "Saved views"; checked: Desk.home-views; toggled(v) => { Desk.set("home-views", v ? "1" : "0"); } }
             Toggle { text: "Document types"; checked: Desk.home-types; toggled(v) => { Desk.set("home-types", v ? "1" : "0"); } }
@@ -424,20 +436,20 @@ export component FilingPage inherits VerticalLayout {
     Scroll {
         vertical-stretch: 1;
         Card {
+            title: "New documents get";
             spacing: 14px;
-            Heading { text: "New documents get"; }
-            PickField { icon: Icons.label; label: "Tags"; value: Desk.up-tags; clearable: Desk.up-tags != "None"; clicked => { Desk.act("pick", "up-tags"); } clear => { Desk.act("clear-default", "tags"); } }
-            PickField { icon: Icons.person; label: "Correspondent"; value: Desk.up-correspondent; clearable: Desk.up-correspondent != "None"; clicked => { Desk.act("pick", "up-correspondent"); } clear => { Desk.act("clear-default", "correspondent"); } }
-            PickField { icon: Icons.doc; label: "Document type"; value: Desk.up-type; clearable: Desk.up-type != "None"; clicked => { Desk.act("pick", "up-type"); } clear => { Desk.act("clear-default", "type"); } }
+            PickField { on-card: true; icon: Icons.label; label: "Tags"; value: Desk.up-tags; clearable: Desk.up-tags != "None"; clicked => { Desk.act("pick", "up-tags"); } clear => { Desk.act("clear-default", "tags"); } }
+            PickField { on-card: true; icon: Icons.person; label: "Correspondent"; value: Desk.up-correspondent; clearable: Desk.up-correspondent != "None"; clicked => { Desk.act("pick", "up-correspondent"); } clear => { Desk.act("clear-default", "correspondent"); } }
+            PickField { on-card: true; icon: Icons.doc; label: "Document type"; value: Desk.up-type; clearable: Desk.up-type != "None"; clicked => { Desk.act("pick", "up-type"); } clear => { Desk.act("clear-default", "type"); } }
             Toggle { text: "Ask before uploading"; hint: "Set title, date and labels of files first. Otherwise they are uploaded right away."; checked: Desk.details; toggled(v) => { Desk.set("upload_details", v ? "1" : "0"); } }
         }
         Card {
+            title: "Receipts by QR code";
             spacing: 14px;
-            Heading { text: "Receipts by QR code"; }
-            PickField { icon: Icons.label; label: "Tags of receipts"; value: Desk.receipt-tags; clearable: Desk.receipt-tags != "None"; clicked => { Desk.act("pick", "receipt-tags"); } clear => { Desk.act("clear-default", "receipt"); } }
+            PickField { on-card: true; icon: Icons.label; label: "Tags of receipts"; value: Desk.receipt-tags; clearable: Desk.receipt-tags != "None"; clicked => { Desk.act("pick", "receipt-tags"); } clear => { Desk.act("clear-default", "receipt"); } }
         }
         Card {
-            Heading { text: "Scanned pages"; }
+            title: "Scanned pages";
             Segments { options: ["Colour", "Grey", "B/W", "Photo"]; current: Desk.scan-look; selected(i) => { Desk.set("scan_look", ["color", "gray", "bw", "photo"][i]); } }
             Segments { options: ["Small", "Normal", "Fine"]; current: Desk.scan-quality; selected(i) => { Desk.set("scan_quality", ["small", "normal", "fine"][i]); } }
             Muted { text: "Small files upload faster; fine ones keep the smallest print."; }
@@ -454,7 +466,7 @@ export component WritingPage inherits VerticalLayout {
     Scroll {
         vertical-stretch: 1;
         Card {
-            Heading { text: "Font"; }
+            title: "Font";
             Segments { options: ["Sans", "Serif", "Mono"]; current: Desk.write-font; selected(i) => { Desk.set("write-font", i); } }
             HorizontalLayout {
                 spacing: 8px;
@@ -501,7 +513,7 @@ export component NotifyPage inherits VerticalLayout {
             if Desk.notify: Toggle { text: "New documents"; checked: Desk.notify-new; toggled(v) => { Desk.set("notify_new", v ? "1" : "0"); } }
         }
         Card {
-            Heading { text: "Deadlines"; }
+            title: "Deadlines";
             Muted { text: Desk.lines.length == 0 ? "Create a custom field of the type date, e.g. “Due”, under Manage, and choose it here." : "The custom field that says until when something has to be done."; }
             for l in Desk.lines: Choice { text: l.text; checked: l.on; clicked => { Desk.set("deadline_field", l.key); } }
             if Desk.deadline-field != "": HorizontalLayout {
@@ -518,7 +530,22 @@ export component NewsPage inherits VerticalLayout {
     TopBar { title: "What's new"; back => { Desk.back(); } }
     Scroll {
         vertical-stretch: 1;
-        for l in Desk.lines: Card { spacing: 6px; Heading { text: l.text; } Muted { text: l.hint; font-size: 0.9375rem; } }
+        for l in Desk.lines: Card { title: l.text; Muted { text: l.hint; font-size: 0.9375rem; } }
+    }
+}
+
+// Text of any length: only what is on the screen is laid out.
+export component LegalPage inherits VerticalLayout {
+    TopBar { title: Desk.legal-title; back => { Desk.back(); } }
+    list := ListView {
+        vertical-stretch: 1;
+        for p in Desk.legal: VerticalLayout {
+            width: list.width;
+            padding-left: Theme.pad;
+            padding-right: Theme.pad;
+            padding-bottom: 12px;
+            Text { text: p; color: Theme.text; font-size: 0.8125rem; wrap: word-wrap; accessible-role: text; accessible-label: p; }
+        }
     }
 }
 
@@ -529,7 +556,7 @@ export component LockScreen inherits Rectangle {
         alignment: center;
         padding: 32px;
         spacing: 16px;
-        HorizontalLayout { alignment: center; Icon { width: 56px; height: 56px; source: Icons.lock; tint: Theme.accent; } }
+        HorizontalLayout { alignment: center; IconTile { size: 96px; icon: Icons.lock; } }
         Heading { text: "Locked"; font-size: 1.25rem; horizontal-alignment: center; }
         Button { text: "Unlock"; primary: true; clicked => { Desk.act("unlock", ""); } }
     }

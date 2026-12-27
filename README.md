@@ -40,9 +40,10 @@ docker compose logs whitepaper | grep password   # the password made up on the f
 [`mobile/`](mobile) is a native app in Rust (no web view). Every release has a signed APK: download `whitepaper-v….apk` from the
 release page on the phone and open it (Android 9 or newer, 64-bit ARM). It keeps working without a connection:
 
-* **At a glance**: four tabs. *Home* has the number of documents, the inbox, your saved views and document types with counts;
-  *Documents* the list with search, views, filters and sorting; *Labels* all tags, correspondents and types; *Inbox* what still has
-  to be checked, ticked off one by one, with an undo. **+** scans or adds files from everywhere, pulling a page down syncs, and holding the app's icon offers scan, add and search.
+* **At a glance**: four tabs. *Home* has a search field, the inbox and the number of documents, one tap to a scan, a memo or anything else new, your
+  saved views and document types with counts, and the latest documents as pages; *Documents* the list with search, views, filters and sorting, month by
+  month, with small previews, without any, or as large pages beside each other; *Labels* all tags, correspondents and types; *Inbox* what still has
+  to be checked, ticked off one by one, with an undo. **+** in the middle of the bar scans or adds files from everywhere, pulling a page down syncs, and holding the app's icon offers scan, add and search.
 * **Quick**: lists, labels and search are there at once, also with ten thousand documents and in the middle of a sync. Push a document in the inbox to the
   right when you are done with it, hold one in the list to select several, swipe to get from one document to the next. Enlarged pages are as sharp as the
   screen. A handle at the edge leads anywhere in a long list; a tap on the tab you are on leads back to its top.
@@ -252,3 +253,20 @@ PAPERLESS_BACKUP_PBS_PASSWORD=… whitepaper restore --pbs-snapshot host/whitepa
   --repository user@pbs@host:datastore --fingerprint aa:bb:… [--keyfile key.json] --to /restore
 PAPERLESS_DATA_DIR=/restore/data PAPERLESS_MEDIA_ROOT=/restore/media whitepaper serve
 ```
+
+## Licence
+
+whitepaper, that is the server, its web UI and the app, is free software: you may use, share and change it under the terms of the
+[GNU General Public License, version 3](LICENSE) (GPL-3.0-only). It comes with no warranty.
+
+It is version 3 only, not "or any later version", because the app is made with [Slint](https://slint.dev), which can be had under exactly that version. Works
+of others that are part of it are under licences that allow this. `cargo deny` checks that for every crate and fails on any other licence (`deny.toml`,
+`mobile/deny.toml`), and `npm test` for what is sent to browsers. Their notices are collected by [`mobile/notices.py`](mobile/notices.py) with every build. The app
+shows them under *About*, the web UI under *Settings → About*, and the image has them in `/usr/share/doc/whitepaper`.
+
+The image also has programs that whitepaper only starts, such as Tesseract and the Proxmox Backup client. They have terms of their own, in `/usr/share/doc/*/copyright`.
+
+Whoever hands on the app or the image has to offer its source code, too. `SOURCE_URL` tells `mobile/build-apk.sh` and `docker build` (`--build-arg SOURCE_URL=https://…`)
+where that is, for the pages *About* and for `whitepaper --version`; the workflows set it to the tag in the repository that runs them.
+
+whitepaper speaks the API of [paperless-ngx](https://github.com/paperless-ngx/paperless-ngx), which is under the GPL, too, but is not part of that project.

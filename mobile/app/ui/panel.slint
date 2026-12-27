@@ -60,7 +60,7 @@ component Swatch inherits Rectangle {
     callback clicked;
     width: 40px;
     height: 40px;
-    border-radius: 20px;
+    border-radius: 13px;
     border-width: root.chosen ? 3px : 1px;
     border-color: root.chosen ? Theme.text : Theme.border-control;
     background: root.tone;
@@ -74,7 +74,7 @@ component Swatch inherits Rectangle {
 
 export component CellView inherits VerticalLayout {
     in property <Cell> c;
-    in property <color> ground: Theme.surface;
+    in property <bool> on-card: true;
     callback cursor(length);
     vertical-stretch: 0;
     if c.kind == CellKind.text: Label { text: c.text; accessible-role: text; accessible-label: c.text; }
@@ -105,12 +105,10 @@ export component CellView inherits VerticalLayout {
     }
     if c.kind == CellKind.toggle: Toggle { text: c.text; hint: c.hint; checked: c.on; opacity: c.off ? 0.5 : 1; toggled(v) => { if (!c.off) { Panel.set(c.key, v ? "1" : ""); } } }
     if c.kind == CellKind.choice: Choice { text: c.text; hint: c.hint; checked: c.on; clicked => { Panel.set(c.key, c.value); } }
-    if c.kind == CellKind.field: Field { ground: root.ground; label: c.text; hint: c.hint; placeholder: c.options.length > 0 ? c.options[0] : ""; verbatim: c.on; enabled: !c.off; text: c.value; input-type: c.at == 1 ? InputType.number : c.at == 2 ? InputType.decimal : InputType.text; edited(t) => { Panel.typed(c.key, t); } }
-    if c.kind == CellKind.secret: Field { ground: root.ground; label: c.text; hint: c.hint; placeholder: c.options.length > 0 ? c.options[0] : ""; input-type: InputType.password; text: c.value; edited(t) => { Panel.typed(c.key, t); } }
-    if c.kind == CellKind.area: Area { ground: root.ground; label: c.text; placeholder: c.hint; lines: max(2, c.at); text: c.value; edited(t) => { Panel.typed(c.key, t); } cursor(y) => { root.cursor(y); } }
-    // what is chosen says little without what it is for
-    if c.kind == CellKind.pick && c.value != "": Text { accessible-role: none; text: c.text; color: Theme.muted; font-size: 0.75rem; font-weight: 500; wrap: word-wrap; }
-    if c.kind == CellKind.pick: PickField { icon: c.icon; label: c.text; value: c.value; filled: c.value != ""; clearable: c.second != ""; clicked => { if (!c.off) { Panel.act(c.key, ""); } } clear => { Panel.set(c.key, ""); } }
+    if c.kind == CellKind.field: Field { on-card: root.on-card; label: c.text; hint: c.hint; placeholder: c.options.length > 0 ? c.options[0] : ""; verbatim: c.on; enabled: !c.off; text: c.value; input-type: c.at == 1 ? InputType.number : c.at == 2 ? InputType.decimal : InputType.text; edited(t) => { Panel.typed(c.key, t); } }
+    if c.kind == CellKind.secret: Field { on-card: root.on-card; label: c.text; hint: c.hint; placeholder: c.options.length > 0 ? c.options[0] : ""; input-type: InputType.password; text: c.value; edited(t) => { Panel.typed(c.key, t); } }
+    if c.kind == CellKind.area: Area { on-card: root.on-card; label: c.text; placeholder: c.hint; lines: max(2, c.at); text: c.value; edited(t) => { Panel.typed(c.key, t); } cursor(y) => { root.cursor(y); } }
+    if c.kind == CellKind.pick: PickField { on-card: root.on-card; icon: c.icon; label: c.text; value: c.value; filled: c.value != ""; clearable: c.second != ""; clicked => { if (!c.off) { Panel.act(c.key, ""); } } clear => { Panel.set(c.key, ""); } }
     if c.kind == CellKind.segments: VerticalLayout {
         spacing: 4px;
         if c.text != "": Label { text: c.text; }
@@ -184,8 +182,8 @@ export component PanelPage inherits VerticalLayout {
             }
         }
         for b in Panel.blocks: Card {
+            title: b.title;
             spacing: 10px;
-            if b.title != "": Heading { text: b.title; accessible-role: text; accessible-label: b.title; }
             for c in b.cells: CellView { c: c; cursor(y) => { root.reach(y); } }
         }
     }

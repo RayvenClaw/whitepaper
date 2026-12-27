@@ -23,13 +23,16 @@ RUN set -eu; \
     rm -rf $ANDROID_NDK_ROOT/simpleperf $ANDROID_NDK_ROOT/sources/third_party
 
 # The PDF renderer, the same project the server's image uses, at a pinned release: one copy per
-# Android ABI for the APK and one for the tests on the build host.
+# Android ABI for the APK and one for the tests on the build host. The licences of what is in it go into the app (notices.py).
 RUN set -eu; mkdir -p /opt/pdfium; cd /opt/pdfium; \
     fetch() { curl -fsSL --retry 3 -o p.tgz "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8218/pdfium-$1.tgz"; \
               echo "$2  p.tgz" | sha256sum -c --quiet -; mkdir -p "$3"; tar xzf p.tgz -C "$3" --strip-components=1 lib/libpdfium.so; rm p.tgz; }; \
     fetch android-arm64 a6c7d074a41e049d61b6ca748fa87baed9da92db2e70f66e84cfd371db425aa3 arm64-v8a; \
     fetch android-x64 938d8a941e280c494900a64c81e9b3bb184a71774c02db9973d0040ac38c03b2 x86_64; \
-    fetch linux-x64 56a043d7a70a28d990a6dad6a72c84f7587d41c5ed763c830da58e06e3fcbc3b host
+    fetch linux-x64 56a043d7a70a28d990a6dad6a72c84f7587d41c5ed763c830da58e06e3fcbc3b host; \
+    curl -fsSL --retry 3 -o p.tgz "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8218/pdfium-android-arm64.tgz"; \
+    echo "a6c7d074a41e049d61b6ca748fa87baed9da92db2e70f66e84cfd371db425aa3  p.tgz" | sha256sum -c --quiet -; \
+    mkdir licenses; tar xzf p.tgz -C licenses --strip-components=1 licenses; tar xzfO p.tgz LICENSE >licenses/PDFium.txt; rm p.tgz
 
 RUN mkdir -p /cargo /target && chmod 1777 /cargo /target
 ENV CARGO_HOME=/cargo \

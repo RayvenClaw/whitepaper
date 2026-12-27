@@ -501,6 +501,82 @@ fn a_note_is_not_added_twice() {
 }
 
 #[test]
+fn a_deletion_is_taken_back_wherever_it_has_got_to() {
+    let s = Server::start();
+    for (id, t) in [(1, "One"), (2, "Two"), (3, "Three"), (4, "Four")] {
+        s.add(id, t);
+    }
+    let p = Phone::signed_in(&s);
+    p.sync();
+    let mut st = p.store();
+    // still here: the server never hears of it
+    st.delete_doc(1).unwrap();
+    p.e.undelete(&[1]).unwrap();
+    assert_eq!(s.hits("/api/trash/"), 0);
+    // two are in the trash, and it is not known whether the third is, because no answer came
+    st.delete_doc(2).unwrap();
+    st.delete_doc(3).unwrap();
+    p.sync();
+    assert_eq!(p.titles(), ["Four", "One"]);
+    assert_eq!(s.state().trash.len(), 2);
+    st.delete_doc(4).unwrap();
+    st.edit_tried(st.edits(None).unwrap()[0].id).unwrap();
+    p.e.undelete(&[2, 3, 4]).unwrap();
+    assert!(s.state().trash.is_empty() && st.edits(None).unwrap().is_empty());
+    p.sync();
+    assert_eq!(p.titles(), ["Four", "One", "Three", "Two"]);
+    // without a connection it stays in the trash, and the user is told
+    st.delete_doc(2).unwrap();
+    p.sync();
+    s.state().down = true;
+    assert!(p.e.undelete(&[2]).is_err());
+}
+
+#[test]
+fn a_sync_asked_for_while_the_library_is_taken_comes_later() {
+    let s = Server::start();
+    s.add(1, "One");
+    let p = Phone::signed_in(&s);
+    p.sync();
+    s.add(2, "Two");
+    let ms = std::time::Duration::from_millis;
+    std::thread::scope(|t| {
+        t.spawn(|| p.e.exclusive(|| std::thread::sleep(ms(300))));
+        std::thread::sleep(ms(100));
+        // asked twice, as the app and Android's job may do; one of them does it
+        let (a, b) = (t.spawn(|| p.e.sync(WIFI)), t.spawn(|| p.e.sync(WIFI)));
+        std::thread::sleep(ms(50));
+        assert_eq!(p.titles(), ["One"], "it waits");
+        let done = [a.join().unwrap(), b.join().unwrap()];
+        assert!(done.contains(&Some(Outcome::Done)), "{done:?}");
+    });
+    assert_eq!(p.titles(), ["One", "Two"]);
+}
+
+/// The undo comes at any moment of the sync that sends the deletion: before it, while it is sent, or while the list is read.
+#[test]
+fn a_deletion_is_taken_back_while_it_is_sent() {
+    let s = Server::start();
+    for (id, t) in [(1, "One"), (2, "Two"), (3, "Three")] {
+        s.add(id, t);
+    }
+    let p = Phone::signed_in(&s);
+    p.sync();
+    for ms in (0..60).step_by(2) {
+        p.store().delete_doc(2).unwrap();
+        std::thread::scope(|t| {
+            t.spawn(|| p.e.sync(WIFI));
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            p.e.undelete(&[2]).unwrap();
+            // as the app does it: if one is running still, that one goes round once more
+            p.e.sync(WIFI);
+        });
+        assert!(s.state().docs.contains_key(&2), "on the server, {ms} ms");
+        assert_eq!(p.titles(), ["One", "Three", "Two"], "after {ms} ms");
+    }
+}
+
+#[test]
 fn a_refused_edit_is_reported_and_undone() {
     let s = Server::start();
     s.add(1, "One");

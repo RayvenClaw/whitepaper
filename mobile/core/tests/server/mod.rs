@@ -246,7 +246,22 @@ impl Server {
             ("POST", ["api", "trash"]) => {
                 let b: Value = serde_json::from_slice(&body).unwrap();
                 let ids = b["documents"].as_array().unwrap().clone();
-                st.trash.retain(|d| !ids.contains(&d["id"]));
+                // like the real one: nothing at all if one of them is not there, and everything for an empty list
+                assert!(!ids.is_empty(), "this would empty the whole trash");
+                if !ids.iter().all(|i| st.trash.iter().any(|d| d["id"] == *i)) {
+                    let m = "Some documents in the list have not yet been deleted.";
+                    return answer(c, 400, &json!({"documents": [m]}));
+                }
+                let (back, stay) = std::mem::take(&mut st.trash)
+                    .into_iter()
+                    .partition(|d| ids.contains(&d["id"]));
+                st.trash = stay;
+                for d in back {
+                    // those a test has put there itself are only a name
+                    if b["action"] == "restore" && d.get("versions").is_some() {
+                        st.docs.insert(d["id"].as_i64().unwrap(), d);
+                    }
+                }
                 answer(c, 200, &json!({"result": "OK", "doc_ids": ids}))
             }
             ("GET", ["api", "saved_views"]) => {
@@ -362,7 +377,8 @@ impl Server {
                 match (m, rest) {
                     ("GET", []) => answer(c, 200, &d),
                     ("DELETE", []) => {
-                        st.docs.remove(&id);
+                        let d = st.docs.remove(&id);
+                        st.trash.extend(d);
                         c.shutdown_after(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                     }
                     ("PATCH", []) => {

@@ -1048,12 +1048,18 @@ impl Ctl {
         self.show_ticked();
     }
 
-    /// Change each of the ticked documents on the phone; it is sent like any other change, also later.
-    fn change_ticked(self: &Rc<Self>, f: impl Fn(&mut Store, i64) -> Result<()> + Send + 'static) {
+    /// Back to the list, where nothing is ticked any more; returns what was.
+    fn done_ticking(self: &Rc<Self>) -> Vec<i64> {
         let ids = self.ticked.borrow().clone();
         self.close_boards();
         self.stop_ticking();
         self.ui().set_page(Page::Documents);
+        ids
+    }
+
+    /// Change each of the ticked documents on the phone; it is sent like any other change, also later.
+    fn change_ticked(self: &Rc<Self>, f: impl Fn(&mut Store, i64) -> Result<()> + Send + 'static) {
+        let ids = self.done_ticking();
         self.with_store(
             move |s| {
                 for id in ids {
@@ -1168,7 +1174,10 @@ impl Ctl {
                             let b = json!({"documents": ids, "content": "archive", "compression": "deflated"});
                             c.save_from_server("/api/documents/bulk_download/".into(), Some(b), "documents.zip");
                         }
-                        "delete" => c.ask(&format!("Move {} to the trash?", count(n, "document")), "They can be brought back from there.", "Move to trash", true, |c| c.change_ticked(|s, id| s.delete_doc(id))),
+                        "delete" => c.ask(&format!("Move {} to the trash?", count(n, "document")), "They can be brought back from there.", "Move to trash", true, |c| {
+                            let ids = c.done_ticking();
+                            c.move_to_trash(ids);
+                        }),
                         _ => {}
                     }
                 }),

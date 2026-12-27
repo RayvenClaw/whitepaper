@@ -224,6 +224,31 @@ fn fingers() {
         s.find(&first).is_some() && y(s, &first) == at
     });
 
+    // ---- moved to the trash, one and several, and taken back at once ----
+    let all = Filter::default();
+    let there = |s: &Screen| s.engine.store().unwrap().count(&all).unwrap();
+    s.tap(&first);
+    s.tap("Details");
+    s.scroll_tap("Move to trash");
+    s.wait("Move to trash?");
+    s.tap("Move to trash");
+    s.until("gone", |s| there(s) == 399 && ui().get_doc_count() == 399);
+    s.wait("Moved to the trash.");
+    s.tap("Undo");
+    s.until("back", |s| there(s) == 400 && ui().get_doc_count() == 400);
+    assert_eq!(ui().get_docs().row_data(0).unwrap().title, first);
+    s.hold((150.0, at + 60.0), 600);
+    s.tap(&ui().get_docs().row_data(1).unwrap().title);
+    s.tap("Actions");
+    s.scroll_tap("Move to trash");
+    s.wait("Move 2 documents to the trash?");
+    s.tap("Move to trash");
+    s.until("both gone", |_| ui().get_doc_count() == 398);
+    s.wait("2 documents moved to the trash.");
+    assert!(!ui().get_ticking());
+    s.tap("Undo");
+    s.until("both back", |_| ui().get_doc_count() == 400);
+
     // ---- with the handle to the other end ----
     s.drag((200.0, 700.0), (200.0, 500.0));
     // it does not wait for anybody

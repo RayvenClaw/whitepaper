@@ -318,7 +318,7 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_stop<'a>(
     _: JClass<'a>,
 ) {
     if let Some(b) = BRIDGE.get() {
-        b.engine.stop();
+        ctl::stop_background(&b.engine);
     }
 }
 

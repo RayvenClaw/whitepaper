@@ -14,6 +14,8 @@ esac
 if [ "$stage" != build ]; then
 	cargo fmt --check
 	cargo deny --log-level error check
+	# a crate without a licence text shall show here, not when the APK is built
+	python3 notices.py --package whitepaper-mobile --target aarch64-linux-android >/dev/null
 fi
 if [ "$stage" != lint ]; then
 	cargo clippy --all-targets --locked -- -D warnings
