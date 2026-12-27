@@ -6,6 +6,7 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 
 ### Added
 
+- A [wiki](https://github.com/RayvenClaw/whitepaper/wiki) explains step by step how to use and run whitepaper.
 - The image says where to get the source code of the Debian and Proxmox programs in it: `/usr/share/doc/whitepaper/sources.txt`.
 - The notices of others' works, in the web UI, the app and the image, begin with where the source code of those works is, PDFium and Skia included.
 
