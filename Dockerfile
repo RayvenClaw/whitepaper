@@ -8,12 +8,12 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-# ---- pdfium (rasterising: thumbnails of text PDFs, scanned pages without an embedded image) ----
+# ---- pdfium (reads the text of PDFs, and draws their pages) ----
 FROM debian:trixie-slim AS pdfium
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /pdfium
-# a pinned release checked against its SHA-256, the same one as in docker/mobile.Dockerfile; with the licences of what is in it
+# a pinned release checked against its SHA-256, the same one as in docker/dev.Dockerfile and docker/mobile.Dockerfile; with the licences of what is in it
 RUN set -eu; \
     case "$TARGETARCH" in \
       arm64) arch=arm64 sum=5acb4dcb2110d5e9fbaea2c8ce2b604418e3ad3a2ca56802a880ae47856d3f4a;; \

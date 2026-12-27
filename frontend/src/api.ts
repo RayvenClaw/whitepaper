@@ -76,7 +76,14 @@ export interface Task {
   status: "pending" | "started" | "success" | "failure" | "revoked";
   date_created: string;
   input_data: { filename?: string } | null;
-  result_data: { document_id?: number; error_message?: string; reason?: string; duplicate_of?: number } | null;
+  result_data: {
+    document_id?: number;
+    error_message?: string;
+    reason?: string;
+    duplicate_of?: number;
+    /** What did not work although the document is there, such as a page that could not be read. */
+    notes?: string[];
+  } | null;
   related_document_ids: number[];
   acknowledged: boolean;
 }

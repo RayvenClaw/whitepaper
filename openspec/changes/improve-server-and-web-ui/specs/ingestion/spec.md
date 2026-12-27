@@ -42,3 +42,38 @@ While a scan is taken in, the server SHALL hold the pixels of one page at a time
 #### Scenario: Long scan
 - **WHEN** a PDF with 30 scanned pages in colour at 300 dpi is taken in
 - **THEN** the server needs less than 300 MB for it, and not more for 100 such pages
+
+### Requirement: Text of PDFs as people read it
+The text of a PDF SHALL be read by where its words are on the page: words stay apart and rows of a table stay in one line, whether the page is turned or cropped. Without the library that does this, the words SHALL be read as
+they come. PDFs an earlier version read SHALL be read again once, except those whose text somebody has changed.
+
+#### Scenario: Bill with a table
+- **WHEN** a PDF says "Grundpreis", "12" and "118,80 €" in three columns of a row
+- **THEN** the text of the document has them in one line
+
+#### Scenario: Corrected text
+- **WHEN** somebody corrected the text of a PDF before the update
+- **THEN** the corrected text stays
+
+### Requirement: Each page of a PDF for itself
+Whether a page is read by OCR SHALL be decided for each page: `skip` reads pages without text, `redo` also those whose text cannot be seen (which another program recognised), `force` all of them. A page that is neither cut nor cleaned
+up SHALL stay as it is in the archive version, with the recognised text over it.
+
+#### Scenario: Letter with scans
+- **WHEN** a PDF has a page of text and behind it two scans
+- **THEN** the text of all three pages can be searched, the first page is still text and the scans have the very same pictures
+
+#### Scenario: Password
+- **WHEN** a PDF cannot be opened without a password
+- **THEN** it is stored, and its task says why it has no text
+
+### Requirement: Recognised text in every language
+The text over a scan SHALL have all characters that were recognised, spaces between the words, and each word exactly in its place, so that programs find, mark and copy it, and a part split off or merged with others keeps it.
+
+#### Scenario: Split
+- **WHEN** a page with "Rechnung Nr. 2025" is split off a scan
+- **THEN** the new document has the text "Rechnung Nr. 2025"
+
+#### Scenario: Polish letter
+- **WHEN** a scan says "Zażółć gęślą jaźń" and Polish is installed for OCR
+- **THEN** its archive version can be searched for that

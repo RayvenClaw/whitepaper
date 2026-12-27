@@ -10,6 +10,8 @@ use crate::{
     error::{ApiError, ApiResult},
     ingest::{self, Src},
     looks::Looks,
+    ocr::Word,
+    pdfgen::{self, Glyphs},
     sheet::{self, Corners, WHOLE},
     sql::Pool,
     state::AppState,
@@ -21,7 +23,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use image::{DynamicImage, codecs::jpeg::JpegEncoder};
-use lopdf::{Dictionary, Document, Object, ObjectId, content::Content};
+use lopdf::{
+    Dictionary, Document, Object, ObjectId, Stream,
+    content::{Content, Operation},
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -174,6 +179,8 @@ struct Drawn {
     images: usize,
     /// The last image, if it is one of the page itself.
     id: Option<ObjectId>,
+    /// Where on the page it is.
+    at: Rect,
     /// Its size in points, and whether it stands upright.
     size: (f32, f32),
     upright: bool,
@@ -193,7 +200,7 @@ const MAX_CONTENT: usize = 64 << 20;
 const MAX_FORMS: usize = 500;
 
 /// Left, bottom, right, top.
-type Rect = [f32; 4];
+pub type Rect = [f32; 4];
 const UNIT: [(f32, f32); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
 
 /// The part of the graphics state that matters here.
@@ -310,10 +317,11 @@ impl Drawn {
 
     fn image(&mut self, now: &Pen, page_area: f32, id: Option<ObjectId>) {
         let m = now.at;
+        self.at = place(m, &UNIT);
         self.size = (m[0].hypot(m[1]), m[2].hypot(m[3]));
         self.upright =
             m[1].abs() + m[2].abs() < 0.01 * (m[0].abs() + m[3].abs()) && m[0] > 0.0 && m[3] > 0.0;
-        let seen = area(meet(place(m, &UNIT), now.clip));
+        let seen = area(meet(self.at, now.clip));
         self.whole = seen >= 0.97 * self.size.0 * self.size.1;
         if seen >= 0.9 * page_area {
             // covers everything drawn before
@@ -461,9 +469,24 @@ pub fn is_scan(doc: &Document, page: ObjectId) -> bool {
     any && Drawn::of(doc, page).is_ok_and(|d| d.is_scan(doc, page))
 }
 
+/// Whether the page has no text that can be seen: what it has is what a program recognised on a scan.
+pub fn only_hidden_text(doc: &Document, page: ObjectId) -> bool {
+    Drawn::of(doc, page).is_ok_and(|d| d.images > 0 && d.text < TEXT)
+}
+
 /// A page that is a scan or a photo as one picture. Corners refer to it. Fails for pages of text: they
 /// would lose their text.
 pub fn page_picture(doc: &Document, bytes: &[u8], idx: usize, page: ObjectId) -> Result<Src> {
+    page_picture_at(doc, bytes, idx, page).map(|p| p.0)
+}
+
+/// The same, and where on the page the picture is.
+pub fn page_picture_at(
+    doc: &Document,
+    bytes: &[u8],
+    idx: usize,
+    page: ObjectId,
+) -> Result<(Src, Rect)> {
     let d = Drawn::of(doc, page)?;
     if d.text >= TEXT {
         bail!("the page is text, not a picture");
@@ -477,15 +500,89 @@ pub fn page_picture(doc: &Document, bytes: &[u8], idx: usize, page: ObjectId) ->
             if w * h < 0.97 * shown.0 * shown.1 {
                 s.size_pt = Some((w, h));
             }
-            return Ok(s);
+            return Ok((s, d.at));
         }
     }
+    drawn(doc, bytes, idx, page)
+}
+
+/// Any page the way a reader shows it, and where on the page that is.
+pub fn drawn(doc: &Document, bytes: &[u8], idx: usize, page: ObjectId) -> Result<(Src, Rect)> {
+    let at = shown_box(doc, page).context("page has no size")?;
     let img = crate::render::render_page(bytes, idx as i32, 2480).context("rasterising failed")?;
-    Ok(Src {
-        img,
-        jpeg: None,
-        size_pt: Some(shown),
-    })
+    let size_pt = shown_size(doc, page);
+    Ok((
+        Src {
+            img,
+            jpeg: None,
+            size_pt,
+        },
+        at,
+    ))
+}
+
+/// Puts words over a page that stays as it is, for readers to find and mark them: nothing of it gets worse or larger, and
+/// links and bookmarks stay. The words are those of the picture `size` pixels large that shows the part `at` of the page
+/// after `turns` quarter turns; the page is turned the same way.
+pub fn lay_over(
+    doc: &mut Document,
+    page: ObjectId,
+    glyphs: &mut Glyphs,
+    words: &[Word],
+    size: (u32, u32),
+    at: Rect,
+    turns: u8,
+) -> Result<()> {
+    let turns = (ingest::pdf_turns(doc, page) + turns) % 4;
+    let (w, h) = (at[2] - at[0], at[3] - at[1]);
+    let (w, h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
+    // from where a reader sees it to where the page has it
+    let m: Matrix = match turns {
+        0 => [1.0, 0.0, 0.0, 1.0, at[0], at[1]],
+        1 => [0.0, 1.0, -1.0, 0.0, at[2], at[1]],
+        2 => [-1.0, 0.0, 0.0, -1.0, at[2], at[3]],
+        _ => [0.0, -1.0, 1.0, 0.0, at[0], at[3]],
+    };
+    let mut ops = vec![
+        Operation::new("Q", vec![]),
+        Operation::new("q", vec![]),
+        Operation::new("cm", m.iter().map(|v| (*v).into()).collect()),
+    ];
+    let scale = (w / size.0 as f32, h / size.1 as f32);
+    ops.extend(glyphs.layer(words, scale, h));
+    ops.push(Operation::new("Q", vec![]));
+    let before = Stream::new(Dictionary::new(), b"q".to_vec());
+    let mut after = Stream::new(Dictionary::new(), Content { operations: ops }.encode()?);
+    after.compress()?;
+
+    // these may be shared with other pages or inherited
+    let (own, others) = doc.get_page_resources(page)?;
+    let mut resources = match (own, others.first()) {
+        (Some(r), _) => r.clone(),
+        (None, Some(id)) => doc.get_dictionary(*id)?.clone(),
+        (None, None) => Dictionary::new(),
+    };
+    let mut fonts = dict_in(doc, &resources, b"Font")
+        .cloned()
+        .unwrap_or_default();
+    fonts.set(pdfgen::FONT, glyphs.font());
+    resources.set("Font", fonts);
+
+    let old = match doc.get_dictionary(page)?.get(b"Contents") {
+        Ok(o) => match (o, doc.dereference(o)?.1) {
+            (_, Object::Array(a)) => a.clone(),
+            (o, _) => vec![o.clone()],
+        },
+        Err(_) => vec![],
+    };
+    let mut contents = vec![doc.add_object(before).into()];
+    contents.extend(old);
+    contents.push(doc.add_object(after).into());
+    let d = doc.get_dictionary_mut(page)?;
+    d.set("Contents", contents);
+    d.set("Resources", resources);
+    d.set("Rotate", i64::from(turns) * 90);
+    Ok(())
 }
 
 /// The size on paper of a part of a page: every bit of it stays as large as it was.
@@ -746,7 +843,7 @@ pub async fn post(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pdfgen::{self, PdfPage};
+    use crate::pdfgen::PdfPage;
     use lopdf::{Stream, dictionary};
 
     fn scan(img: image::RgbImage, size: (f32, f32)) -> Document {
@@ -764,6 +861,66 @@ mod tests {
         let c = doc.add_object(Stream::new(dictionary! {}, content.as_bytes().to_vec()));
         doc.get_dictionary_mut(page).unwrap().set("Contents", c);
         page
+    }
+
+    #[test]
+    fn words_lie_over_the_page_wherever_it_is_and_however_it_is_turned() {
+        use crate::pdfgen::tests::{words, write_text};
+        // the first letter is 40 pixels from the left and its line ends 126 from the top, at half a point per pixel
+        let text = words(&["Hallo"]);
+        for (turned, more) in [(0, 0), (90, 0), (180, 0), (270, 0), (0, 1), (90, 3)] {
+            let page = PdfPage {
+                img: DynamicImage::new_luma8(10, 10),
+                jpeg: None,
+                words: vec![],
+                size_pt: Some((500.0, 700.0)),
+                dpi: 72.0,
+            };
+            let mut doc = Document::load_mem(&pdfgen::build(&[page], "t").unwrap()).unwrap();
+            let id = doc.get_pages()[&1];
+            write_text(&mut doc, id, "Seite");
+            let d = doc.get_dictionary_mut(id).unwrap();
+            d.set("MediaBox", vec![0.into(), 0.into(), 600.into(), 800.into()]);
+            d.set(
+                "CropBox",
+                vec![20.into(), 30.into(), 520.into(), 730.into()],
+            );
+            d.set("Rotate", turned);
+            let at = shown_box(&doc, id).unwrap();
+            let turns = (turned / 90 + i64::from(more)) % 4;
+            let size = if turns % 2 == 1 {
+                (1400, 1000)
+            } else {
+                (1000, 1400)
+            };
+            let mut glyphs = Glyphs::new(&mut doc);
+            lay_over(&mut doc, id, &mut glyphs, &text, size, at, more).unwrap();
+            glyphs.finish(&mut doc).unwrap();
+            let mut pdf = vec![];
+            doc.save_to(&mut pdf).unwrap();
+
+            assert_eq!(i64::from(ingest::pdf_turns(&doc, id)), turns);
+            let all = crate::render::letters(&pdf, 0);
+            let found: String = all
+                .iter()
+                .map(|l| l.0)
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            assert_eq!(found, "SeiteHallo", "turned by {turned}");
+            let (_, x, y) = all.iter().find(|l| l.0 == 'H').unwrap();
+            // the line of a font is a fifth of its size above the lower end
+            let (right, down) = (20.0, 63.0 - 0.2 * 13.0);
+            let expected = match turns {
+                0 => (20.0 + right, 730.0 - down),
+                1 => (20.0 + down, 30.0 + right),
+                2 => (520.0 - right, 30.0 + down),
+                _ => (520.0 - down, 730.0 - right),
+            };
+            assert!(
+                (x - expected.0).abs() < 0.1 && (y - expected.1).abs() < 0.1,
+                "turned by {turned}: {x} {y}, not {expected:?}"
+            );
+        }
     }
 
     #[test]

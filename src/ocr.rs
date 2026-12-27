@@ -14,6 +14,8 @@ pub struct Word {
     pub h: f32,
     /// How sure Tesseract is of it, 0.0–1.0.
     pub conf: f32,
+    /// Words of the same line have the same number.
+    pub line: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -169,6 +171,7 @@ fn parse_tsv(tsv: &str) -> PageOcr {
     let mut out = PageOcr::default();
     let (mut conf_sum, mut conf_n) = (0.0f32, 0u32);
     let mut cur: Option<(u32, u32, u32)> = None;
+    let mut lines = 0;
     for row in tsv.lines().skip(1) {
         let c: Vec<&str> = row.split('\t').collect();
         if c.len() < 12 || c[0] != "5" {
@@ -182,6 +185,7 @@ fn parse_tsv(tsv: &str) -> PageOcr {
         }
         let line = (num(2) as u32, num(3) as u32, num(4) as u32);
         if cur.is_some_and(|l| l != line) {
+            lines += 1;
             out.text.push('\n');
         } else if cur.is_some() {
             out.text.push(' ');
@@ -195,6 +199,7 @@ fn parse_tsv(tsv: &str) -> PageOcr {
             w: num(8),
             h: num(9),
             conf: conf / 100.0,
+            line: lines,
         });
         conf_sum += conf;
         conf_n += 1;

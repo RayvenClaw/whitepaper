@@ -3385,16 +3385,16 @@ mod tests {
                 w: 400.0,
                 h: 20.0,
                 conf: 0.9,
+                line: 0,
             }],
             dpi: 72.0,
         };
         let pages = [scan(page(0.0)), scan(page(0.0)), scan(page(0.0))];
         let mut pdf =
             lopdf::Document::load_mem(&crate::pdfgen::build(&pages, "t").unwrap()).unwrap();
-        let text = "BT /F1 12 Tf 50 700 Td (Diese Seite besteht aus echtem Text und bleibt.) Tj ET";
-        let c = pdf.add_object(lopdf::Stream::new(lopdf::dictionary! {}, text.into()));
         let first = pdf.get_pages()[&1];
-        pdf.get_dictionary_mut(first).unwrap().set("Contents", c);
+        let text = "Diese Seite besteht aus echtem Text und bleibt.";
+        crate::pdfgen::tests::write_text(&mut pdf, first, text);
         let mut b = vec![];
         pdf.save_to(&mut b).unwrap();
         let pid = ingest(&st, "mixed.pdf", &b).await;
@@ -3497,6 +3497,146 @@ mod tests {
         assert_eq!(n, 0);
     }
 
+    #[tokio::test]
+    async fn who_sends_a_pdf_with_a_password_is_told_why_it_has_no_text() {
+        use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let page = crate::pdfgen::PdfPage {
+            img: image::DynamicImage::new_luma8(100, 140),
+            jpeg: None,
+            words: vec![],
+            size_pt: Some((595.0, 842.0)),
+            dpi: 72.0,
+        };
+        let made = crate::pdfgen::build(&[page], "t").unwrap();
+        for (password, locked) in [("", false), ("secret", true)] {
+            let mut pdf = lopdf::Document::load_mem(&made).unwrap();
+            let first = pdf.get_pages()[&1];
+            let text = format!("A statement that can be read, password {password:?}");
+            crate::pdfgen::tests::write_text(&mut pdf, first, &text);
+            let id = lopdf::Object::string_literal("0123456789abcdef");
+            pdf.trailer.set("ID", vec![id.clone(), id]);
+            let how = EncryptionVersion::V2 {
+                document: &pdf,
+                owner_password: "owner",
+                user_password: password,
+                key_length: 128,
+                permissions: Permissions::PRINTABLE,
+            };
+            let how = EncryptionState::try_from(how).unwrap();
+            pdf.encrypt(&how).unwrap();
+            let mut b = vec![];
+            pdf.save_to(&mut b).unwrap();
+            let id = ingest(&st, &format!("statement{locked}.pdf"), &b).await;
+            let get = async |uri: String| call(&app, "GET", &uri, Some(&t), None, None).await.2;
+            let d = get(format!("/api/documents/{id}/")).await;
+            let tasks = get("/api/tasks/?version=10".into()).await;
+            let task = tasks.get("results").unwrap_or(&tasks)[0].to_string();
+            assert_eq!(task.contains("protected by a password"), locked, "{task}");
+            assert_eq!(d["content"] == text, !locked, "{d}");
+            assert_eq!(d["page_count"].is_null(), locked, "{d}");
+        }
+    }
+
+    /// A letter with scans behind it, as people send them by mail.
+    #[tokio::test]
+    async fn scans_behind_a_page_of_text_are_read_too() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let png = include_bytes!("../../tests/fixtures/german_invoice.png");
+        let scan = |img| crate::pdfgen::PdfPage {
+            img,
+            jpeg: None,
+            words: vec![],
+            size_pt: Some((595.0, 842.0)),
+            dpi: 72.0,
+        };
+        let invoice = image::load_from_memory(png).unwrap();
+        let empty = image::DynamicImage::new_luma8(100, 140);
+        let pages = [scan(empty.clone()), scan(invoice.clone()), scan(empty)];
+        let mut pdf =
+            lopdf::Document::load_mem(&crate::pdfgen::build(&pages, "t").unwrap()).unwrap();
+        let first = pdf.get_pages()[&1];
+        let text = "Diese Seite besteht aus echtem Text und bleibt.";
+        crate::pdfgen::tests::write_text(&mut pdf, first, text);
+        let mut b = vec![];
+        pdf.save_to(&mut b).unwrap();
+        let id = ingest(&st, "letter.pdf", &b).await;
+        let (_, _, d) = call(
+            &app,
+            "GET",
+            &format!("/api/documents/{id}/"),
+            Some(&t),
+            None,
+            None,
+        )
+        .await;
+        let content = d["content"].as_str().unwrap();
+        assert!(content.starts_with(text), "{content}");
+        assert!(content.contains("Rechnung"), "{content}");
+
+        // what readers get has the same text, and the pages are as they were
+        let a: String = crate::sql::scalar("SELECT archive_filename FROM documents WHERE id = ?")
+            .bind(id)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        let a = std::fs::read(st.cfg.archive_dir().join(a)).unwrap();
+        let doc = lopdf::Document::load_mem(&a).unwrap();
+        let texts = crate::render::page_texts(&a, &doc, doc.get_pages().iter());
+        let words = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(words(&texts.join(" ")), words(content));
+        let s = crate::ingest::pdf_page_image(&doc, doc.get_pages()[&2], None).unwrap();
+        assert!(s.img.to_luma8() == invoice.to_luma8(), "another picture");
+
+        // older versions read the first page only; that is made up for, unless somebody wrote something else
+        let put = async |id: i64, content: &str| {
+            crate::sql::query(
+                "UPDATE documents SET content = ?, archive_filename = NULL WHERE id = ?",
+            )
+            .bind(content)
+            .bind(id)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        };
+        let now = async |id: i64| -> String {
+            crate::sql::scalar("SELECT content FROM documents WHERE id = ?")
+                .bind(id)
+                .fetch_one(&st.pool)
+                .await
+                .unwrap()
+        };
+        for (before, after) in [(text, content), ("Corrected by hand", "Corrected by hand")] {
+            put(id, before).await;
+            crate::ingest::read_texts_again(&st).await.unwrap();
+            work(&st).await;
+            assert_eq!(now(id).await, after);
+        }
+        put(id, text).await;
+        crate::ingest::read_texts_again(&st).await.unwrap();
+        work(&st).await;
+
+        // taken out of it, the scan still has its words
+        let (s, _, _) = call(
+            &app,
+            "POST",
+            "/api/documents/bulk_edit/",
+            Some(&t),
+            Some(json!({"documents": [id], "method": "split", "parameters": {"pages": "1,2"}})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        work(&st).await;
+        let c: String = crate::sql::scalar("SELECT content FROM documents ORDER BY id DESC")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(words(&c), words(&texts[1]));
+    }
+
     /// A scan with a text layer, as scanner apps make them, between pages of real text.
     #[tokio::test]
     async fn a_scan_that_brings_its_text_is_cut_without_touching_the_other_pages() {
@@ -3510,6 +3650,7 @@ mod tests {
             w: 200.0,
             h: 20.0,
             conf: 0.9,
+            line: i as u32,
         };
         let scan = crate::pdfgen::PdfPage {
             img: image::DynamicImage::ImageRgb8(photo(TILTED, 80, false)),
@@ -3521,10 +3662,9 @@ mod tests {
         let mut pdf =
             lopdf::Document::load_mem(&crate::pdfgen::build(&[scan.clone(), scan], "t").unwrap())
                 .unwrap();
-        let text = "BT /F1 12 Tf 50 700 Td (Diese Seite besteht aus echtem Text und bleibt.) Tj ET";
-        let c = pdf.add_object(lopdf::Stream::new(lopdf::dictionary! {}, text.into()));
         let first = pdf.get_pages()[&1];
-        pdf.get_dictionary_mut(first).unwrap().set("Contents", c);
+        let text = "Diese Seite besteht aus echtem Text und bleibt.";
+        crate::pdfgen::tests::write_text(&mut pdf, first, text);
         let mut b = vec![];
         pdf.save_to(&mut b).unwrap();
         let id = ingest(&st, "app.pdf", &b).await;

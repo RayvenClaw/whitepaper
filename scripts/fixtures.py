@@ -27,14 +27,35 @@ BILL = [
 ]
 
 
-def bill(number, amount):
+ACME = [
+    ("-Bold", 52, "Acme Tools Ltd."),
+    ("", 32, "Invoice 4711 of March 20, 2025"),
+    ("", 32, "Dear Sir or Madam,"),
+    ("", 32, "thank you for your order. We have sent you three ladders."),
+    ("", 32, "The total amount is 249.00 EUR. Please pay within 14 days."),
+    ("", 32, "Yours faithfully, Acme"),
+]
+LEASE = [
+    ("-Bold", 52, "Mietvertrag"),
+    ("", 32, "zwischen Frau Meier als Vermieterin und Herrn Mustermann als Mieter,"),
+    ("", 32, "geschlossen am 01.09.2023 in München."),
+    ("", 32, "Die Wohnung hat drei Zimmer und einen Balkon. Die Miete beträgt 980 € im Monat."),
+    ("", 32, "Die Praxis des Zahnarztes im Erdgeschoss gehört nicht dazu."),
+]
+
+
+def sheet(lines, **values):
     page = Image.new("RGB", (1654, 2339), "white")
     draw, y = ImageDraw.Draw(page), 160
-    for weight, size, text in BILL:
+    for weight, size, text in lines:
         font = ImageFont.truetype(f"{FONTS}{weight}.ttf", size)
-        draw.text((150, y), text.format(number=number, amount=amount), font=font, fill=(20, 20, 20))
+        draw.text((150, y), text.format(**values), font=font, fill=(20, 20, 20))
         y += size * 2
     return page
+
+
+def bill(number, amount):
+    return sheet(BILL, number=number, amount=amount)
 
 
 def text_pdf(pages):
@@ -67,6 +88,15 @@ def main():
     bill("2025-0815", "853,50").save(to / "rechnung_stadtwerke.png", dpi=(200, 200))
     bill("2025-0816", "417,25").rotate(180).save(to / "rechnung_gedreht.png", dpi=(200, 200))
     report = ["Quarterly report, October 1, 2024", "The third quarter was better than the second.", "Revenue rose by four percent; costs stayed the same."]
+    bill("2025-0817", "99,10").save(to / "rechnung_stadtwerke.jpg", quality=88, dpi=(200, 200))
+    sheet(ACME).save(to / "invoice_acme.png", dpi=(200, 200))
+    sheet(LEASE).save(to / "mietvertrag.png", dpi=(200, 200))
+    bill("2025-0818", "120,00").save(to / "scan_stadtwerke.pdf", resolution=200)
+    bill("2025-0819", "77,70").save(to / "scan_two_pages.pdf", resolution=200, save_all=True, append_images=[sheet(ACME)])
+    (to / "notes.txt").write_text("Notes\n\nThree chairs for the office, ordered on 2025-02-03.\n", "utf-8")
+    (to / "readme.md").write_text("# Read me\n\nA text with *marks* and nothing to recognise in it.\n", "utf-8")
+    offer = ["Bericht vom 12.11.2024", "Bueroschraenke und Stuehle wurden geliefert.", "Alle Rechnungen sind bezahlt."]
+    (to / "bericht_text.pdf").write_bytes(text_pdf([offer]))
     (to / "quartalsbericht.pdf").write_bytes(text_pdf([report, ["Outlook", "We expect the fourth quarter to be like the third one."]]))
 
 

@@ -217,9 +217,80 @@ async fn read_missing_pages(st: &AppState) -> Result<()> {
     Ok(())
 }
 
+/// Up to version 0.9.1 the words of PDFs were strung together without a look at where they are, and pages without text were
+/// left out if another page had some. Reads those files again, but leaves alone what somebody has corrected since.
+pub async fn read_texts_again(st: &AppState) -> Result<()> {
+    let can_ocr = st.cfg.ocr_mode() == crate::config::OcrMode::Skip && engine(st).is_some();
+    let (mut last, mut better, mut again) = (0, 0, 0);
+    loop {
+        let rows: Vec<(i64, String, String)> = crate::sql::query_as(
+            "SELECT id, filename, content FROM documents WHERE id > ? AND mime_type = 'application/pdf' AND archive_filename IS NULL AND filename != '' AND deleted_at IS NULL ORDER BY id LIMIT 20",
+        )
+        .bind(last)
+        .fetch_all(&st.pool)
+        .await?;
+        let Some(end) = rows.last().map(|r| r.0) else {
+            break;
+        };
+        last = end;
+        for (id, name, content) in rows {
+            let path = st.cfg.originals_dir().join(name);
+            let old = content.clone();
+            let read = tokio::task::spawn_blocking(move || pdf_text_again(&path, &old)).await?;
+            match read {
+                // the file may be damaged, or gone; the next one need not be
+                Err(e) => tracing::debug!("document {id} not read again: {e:#}"),
+                Ok(None) => {}
+                Ok(Some((_, true))) if can_ocr => {
+                    enqueue_reprocess(st, id, None).await?;
+                    again += 1;
+                }
+                Ok(Some((text, _))) if text != content && !text.is_empty() => {
+                    // where only lines and spaces differ, the apps need not fetch it again
+                    let same = text.split_whitespace().eq(content.split_whitespace());
+                    let modified = (!same).then(|| chrono::Utc::now().to_rfc3339());
+                    // unless somebody changed it in the meantime
+                    crate::sql::query("UPDATE documents SET content = ?, modified = coalesce(?, modified) WHERE id = ? AND content = ?")
+                        .bind(text).bind(modified).bind(id).bind(content).execute(&st.pool).await?;
+                    if !same {
+                        crate::search::reindex_document(&st.pool, id).await?;
+                    }
+                    better += 1;
+                }
+                Ok(Some(_)) => {}
+            }
+        }
+    }
+    if better + again > 0 {
+        tracing::info!("texts of PDFs read again: {better} improved, {again} with scans to read");
+    }
+    Ok(())
+}
+
+/// The text of a PDF, and whether it has scans nobody has read. `None` if `old` is not what an older version read in it.
+fn pdf_text_again(path: &Path, old: &str) -> Result<Option<(String, bool)>> {
+    let bytes = std::fs::read(path)?;
+    let doc = lopdf::Document::load_mem(&bytes)?;
+    let pages = doc.get_pages();
+    let before: Vec<String> = pages
+        .keys()
+        .map(|n| crate::render::simple_text(&doc, *n))
+        .collect();
+    if before.join("\n").trim() != old {
+        return Ok(None);
+    }
+    let texts = crate::render::page_texts(&bytes, &doc, pages.iter());
+    let scans = texts
+        .iter()
+        .zip(pages.values())
+        .any(|(t, p)| !is_text(t) && crops::is_scan(&doc, *p));
+    Ok(Some((texts.join("\n").trim().to_string(), scans)))
+}
+
 async fn maintenance(st: AppState) {
     once(&st, "thumbs_shrunk", thumbs::shrink(&st)).await;
     once(&st, "tiff_pages_read", read_missing_pages(&st)).await;
+    once(&st, "pdf_texts_read", read_texts_again(&st)).await;
     loop {
         if let Err(e) = classifier::maybe_train(&st.pool).await {
             tracing::warn!("classifier training failed: {e:#}");
@@ -248,6 +319,14 @@ async fn worker(st: AppState) {
     }
 }
 
+/// What a task did.
+struct Done {
+    id: i64,
+    text: String,
+    /// What did not work, for the person who sent the document.
+    notes: Vec<String>,
+}
+
 /// Take the next task and do it. `false` if none is waiting.
 pub async fn work_once(st: &AppState) -> Result<bool> {
     let Some((id, payload, task_name)) = claim(st).await? else {
@@ -259,7 +338,15 @@ pub async fn work_once(st: &AppState) -> Result<bool> {
         consume(st, &payload).await
     };
     let (status, result, doc, data) = match res {
-        Ok((msg, doc)) => ("SUCCESS", msg, doc, doc.map(|d| json!({"document_id": d}))),
+        Ok(done) => {
+            let mut data = json!({"document_id": done.id});
+            let mut text = done.text;
+            if !done.notes.is_empty() {
+                text += &format!("\n{}", done.notes.join("\n"));
+                data["notes"] = json!(done.notes);
+            }
+            ("SUCCESS", text, Some(done.id), Some(data))
+        }
         Err(e) => {
             tracing::warn!("task {id} failed: {e:#}");
             let data = match e.downcast_ref::<Duplicate>() {
@@ -612,21 +699,35 @@ fn make_thumb(img: &DynamicImage) -> DynamicImage {
     ))
 }
 
+/// Whether this is the text of a page, and not just its number, or letters nobody can read because the file does not say
+/// which they are.
+fn is_text(text: &str) -> bool {
+    let (mut good, mut bad) = (0, 0);
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        match c {
+            '\u{E000}'..='\u{F8FF}' | '\u{FFFD}' => bad += 1,
+            c if c.is_control() => bad += 1,
+            _ => good += 1,
+        }
+    }
+    good >= 20 && good > 2 * bad
+}
+
 /// Size of a page after recognition: turned upright by a quarter, it turns with its image.
 fn turned_size(src: &Src, turns: u8) -> Option<(f32, f32)> {
     src.size_pt
         .map(|(w, h)| if turns % 2 == 1 { (h, w) } else { (w, h) })
 }
 
-/// How to cut a page that was just recognised, if it does not fit. `img` is the page as recognised, which
+/// How to cut a page that was just recognised, if it does not fit. `size` is that of the page as recognised, which
 /// may be turned; the corners are those of `src`.
 fn look_for_paper(
     src: &Src,
     o: &ocr::PageOcr,
-    img: &DynamicImage,
+    size: (u32, u32),
     eng: Option<&Engine>,
 ) -> Option<Corners> {
-    let (w, h) = (img.width() as f32, img.height() as f32);
+    let (w, h) = (size.0 as f32, size.1 as f32);
     let marks: Vec<sheet::Mark> = o
         .words
         .iter()
@@ -737,162 +838,131 @@ pub fn extract(
     };
     match mime {
         "application/pdf" => {
-            let doc = lopdf::Document::load_mem(bytes).context("reading PDF")?;
+            let mut doc = lopdf::Document::load_mem(bytes).context("reading PDF")?;
             let pages = doc.get_pages();
-            let n = pages.len() as i64;
-            let mut per_page: Vec<String> = vec![];
-            for num in pages.keys() {
-                per_page.push(doc.extract_text(&[*num]).unwrap_or_default());
+            if pages.is_empty() && doc.is_encrypted() {
+                notes.push("The PDF is protected by a password, so its text cannot be read".into());
             }
-            let has_text = |t: &String| t.chars().filter(|c| !c.is_whitespace()).count() >= 20;
-            let all_text = per_page.iter().all(has_text);
-            let thumb_from_img = pages
-                .values()
-                .next()
-                .and_then(|p| pdf_page_image(&doc, *p, None).ok())
-                .map(|s| make_thumb(&s.img));
-            let to_change = pages.keys().any(|n| chosen.changes(*n));
-            use crate::config::OcrMode::*;
-            if (all_text && mode != Force)
-                || mode == Off
-                || (mode == Skip && per_page.iter().any(has_text))
-            {
-                // nothing is read here, but a scan that brought its text may still be cut or cleaned up
-                let (mut new_doc, mut new_thumb) = (to_change.then(|| doc.clone()), None);
-                for (idx, (num, pid)) in pages.iter().enumerate() {
-                    match &mut new_doc {
-                        Some(out) if chosen.changes(*num) => {
-                            let done = (|| -> Result<_> {
-                                let s = crops::page_picture(&doc, bytes, idx, *pid)?;
-                                let s = chosen.sheet(*num, s);
-                                let (o, img, jpeg) = ocr_page(&s, *num, &mut notes);
-                                let size = turned_size(&s, o.turns);
-                                let thumb = make_thumb(&img);
-                                let mut only = Archive::new();
-                                only.add(o, img, jpeg, size)?;
-                                let (pdf, text, _) = only.finish(name)?;
-                                crops::replace_page(out, *pid, &pdf)?;
-                                Ok((text, thumb))
-                            })();
-                            match done {
-                                Ok((text, thumb)) => {
-                                    if !text.is_empty() {
-                                        per_page[idx] = text;
-                                    }
-                                    if idx == 0 {
-                                        new_thumb = Some(thumb);
-                                    }
-                                }
-                                Err(e) => notes.push(format!("page {num} not changed: {e:#}")),
-                            }
-                        }
-                        _ if !known.contains_key(num) && crops::is_scan(&doc, *pid) => {
-                            if let Ok(s) = crops::page_picture(&doc, bytes, idx, *pid)
-                                && let Some(c) = sheet::propose(&s.img, None)
-                            {
-                                crops.push((*num, c));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                let archive = match new_doc {
-                    Some(mut d) => {
-                        d.prune_objects();
-                        d.compress();
-                        let mut out = vec![];
-                        d.save_to(&mut out)?;
-                        Some(out)
-                    }
-                    None => None,
-                };
-                let text = per_page.join("\n").trim().to_string();
-                return Ok(Extracted {
-                    thumb: Some(
-                        new_thumb
-                            .or(thumb_from_img)
-                            .or_else(|| crate::render::render_page(bytes, 0, 500).ok())
-                            .unwrap_or_else(|| placeholder_thumb(&text)),
-                    ),
-                    content: text,
-                    pages: n,
-                    archive,
-                    confidence: None,
-                    notes,
-                    crops,
-                });
-            }
-            // scanned: OCR the embedded page images and write a searchable archive PDF
-            let mut archive = Archive::new();
+            let mut texts = crate::render::page_texts(bytes, &doc, pages.iter());
+            let mut glyphs = pdfgen::Glyphs::new(&mut doc);
+            let (mut thumb, mut changed, mut sure) = (None, false, vec![]);
             for (idx, (num, pid)) in pages.iter().enumerate() {
-                // prefer the embedded scan (lossless reuse); rasterise only pages that have none
-                let picture = crops::page_picture(&doc, bytes, idx, *pid);
+                use crate::config::OcrMode::*;
+                let had = !texts[idx].is_empty();
+                // each page for itself: a letter may come with scans behind it
+                let to_read = match mode {
+                    Off => false,
+                    Skip => !is_text(&texts[idx]),
+                    Redo => !is_text(&texts[idx]) || crops::only_hidden_text(&doc, *pid),
+                    Force => true,
+                };
+                let to_change = chosen.changes(*num);
+                if !to_read && !to_change {
+                    if !known.contains_key(num)
+                        && crops::is_scan(&doc, *pid)
+                        && let Ok(s) = crops::page_picture(&doc, bytes, idx, *pid)
+                        && let Some(c) = sheet::propose(&s.img, None)
+                    {
+                        crops.push((*num, c));
+                    }
+                    continue;
+                }
+                // the scan itself where there is one; other pages are drawn, to be read
+                let picture = crops::page_picture_at(&doc, bytes, idx, *pid);
                 let is_picture = picture.is_ok();
-                let src = picture.or_else(|e| {
-                    crate::render::render_page(bytes, idx as i32, 2480)
-                        .map(|img| Src {
-                            img,
-                            jpeg: None,
-                            size_pt: crops::shown_size(&doc, *pid),
-                        })
-                        .or_else(|_| pdf_page_image(&doc, *pid, None))
-                        .map_err(|r| anyhow!("{e:#}; {r:#}"))
+                let found = picture.or_else(|e| match to_read {
+                    true => {
+                        crops::drawn(&doc, bytes, idx, *pid).map_err(|d| anyhow!("{e:#}; {d:#}"))
+                    }
+                    false => Err(e),
                 });
-                match src {
-                    Ok(src) => {
-                        let src = match is_picture {
-                            true => chosen.sheet(*num, src),
-                            false => src,
-                        };
-                        // a page of text that could not be read as such is no picture to clean up
-                        let (o, img, jpeg) = match is_picture {
-                            true => ocr_page(&src, *num, &mut notes),
-                            false => ocr_page(&src, 0, &mut notes),
-                        };
-                        // corners are those of the page as it was sent, so not without its creases
-                        if is_picture
-                            && !known.contains_key(num)
-                            && !chosen.smooth(*num)
-                            && let Some(c) = look_for_paper(&src, &o, &img, eng.as_deref())
-                        {
-                            crops.push((*num, c));
-                        }
-                        let size = turned_size(&src, o.turns);
-                        archive.add(o, img, jpeg, size)?;
-                    }
+                let (src, at) = match found {
+                    Ok(f) => f,
                     Err(e) => {
-                        notes.push(format!("page not OCR'd: {e:#}"));
-                        return Ok(Extracted {
-                            content: per_page.join("\n").trim().to_string(),
-                            pages: n,
-                            archive: None,
-                            thumb: Some(placeholder_thumb("")),
-                            confidence: None,
-                            notes,
-                            crops,
-                        });
+                        let what = if to_change { "changed" } else { "OCR'd" };
+                        notes.push(format!("page {num} not {what}: {e:#}"));
+                        continue;
                     }
+                };
+                let to_change = to_change && is_picture;
+                // corners are those of the page as it was sent, so not without its creases
+                let look = is_picture && !known.contains_key(num) && !chosen.smooth(*num);
+                let mut paper = |src: &Src, o: &ocr::PageOcr, size| {
+                    if look && let Some(c) = look_for_paper(src, o, size, eng.as_deref()) {
+                        crops.push((*num, c));
+                    }
+                };
+                let o = if to_change || (had && matches!(mode, Redo | Force)) {
+                    // another picture, or the same without the text it had
+                    let src = if to_change {
+                        chosen.sheet(*num, src)
+                    } else {
+                        src
+                    };
+                    let (o, img, jpeg) =
+                        ocr_page(&src, if to_change { *num } else { 0 }, &mut notes);
+                    paper(&src, &o, (img.width(), img.height()));
+                    if idx == 0 {
+                        thumb = Some(make_thumb(&img));
+                    }
+                    let mut only = pdfgen::Pdf::new();
+                    only.add(&PdfPage {
+                        dpi: dpi_for(&img),
+                        img,
+                        jpeg,
+                        words: o.words.clone(),
+                        size_pt: turned_size(&src, o.turns),
+                    })?;
+                    crops::replace_page(&mut doc, *pid, &only.finish(name)?)?;
+                    changed = true;
+                    o
+                } else {
+                    let o = read(&src.img, &mut notes);
+                    let (w, h) = (src.img.width(), src.img.height());
+                    let size = if o.turns % 2 == 1 { (h, w) } else { (w, h) };
+                    paper(&src, &o, size);
+                    if idx == 0 {
+                        thumb = Some(make_thumb(&turned(&src.img, o.turns)));
+                    }
+                    if !o.words.is_empty() {
+                        crops::lay_over(&mut doc, *pid, &mut glyphs, &o.words, size, at, o.turns)?;
+                        changed = true;
+                    }
+                    o
+                };
+                if !o.words.is_empty() {
+                    sure.push(o.confidence);
+                    texts[idx] = o.text;
                 }
             }
-            let thumb = archive.thumb.take();
-            if eng.is_none() && !to_change {
-                return Ok(Extracted {
-                    content: String::new(),
-                    pages: n,
-                    archive: None,
-                    thumb,
-                    confidence: None,
-                    notes,
-                    crops,
-                });
-            }
-            let (archive, content, conf) = archive.finish(name)?;
+            let archive = match changed {
+                true => {
+                    glyphs.finish(&mut doc)?;
+                    doc.prune_objects();
+                    doc.compress();
+                    let mut out = vec![];
+                    doc.save_to(&mut out)?;
+                    Some(out)
+                }
+                false => None,
+            };
+            let content = texts.join("\n").trim().to_string();
+            let first = pages.values().next();
+            let thumb = thumb
+                .or_else(|| {
+                    let first = first.filter(|p| crops::is_scan(&doc, **p))?;
+                    Some(make_thumb(&pdf_page_image(&doc, *first, None).ok()?.img))
+                })
+                .or_else(|| crate::render::render_page(bytes, 0, 500).ok())
+                .or_else(|| Some(make_thumb(&pdf_page_image(&doc, *first?, None).ok()?.img)))
+                .unwrap_or_else(|| placeholder_thumb(&content));
             Ok(Extracted {
                 content,
-                pages: n,
-                archive: Some(archive),
-                thumb,
-                confidence: Some(conf),
+                pages: pages.len() as i64,
+                archive,
+                thumb: Some(thumb),
+                confidence: (!sure.is_empty())
+                    .then(|| sure.iter().sum::<f32>() / sure.len() as f32),
                 notes,
                 crops,
             })
@@ -914,7 +984,8 @@ pub fn extract(
                 let (o, img, jpeg) = ocr_page(&s, page, &mut notes);
                 if !known.contains_key(&page)
                     && !chosen.smooth(page)
-                    && let Some(c) = look_for_paper(&s, &o, &img, eng.as_deref())
+                    && let Some(c) =
+                        look_for_paper(&s, &o, (img.width(), img.height()), eng.as_deref())
                 {
                     crops.push((page, c));
                 }
@@ -1152,7 +1223,7 @@ pub async fn suggest(st: &AppState, u: &crate::auth::AuthUser, text: &str) -> Re
 }
 
 // ---- consume --------------------------------------------------------------------------------------------------------------------
-async fn consume(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)> {
+async fn consume(st: &AppState, payload: &Value) -> Result<Done> {
     let source = PathBuf::from(
         payload["source"]
             .as_str()
@@ -1174,6 +1245,7 @@ async fn consume(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)
     let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, mime, &n2, &Chosen::default()))
         .await??;
     let owner: Option<i64> = payload["owner"].as_i64();
+    let notes = ex.notes.clone();
     let id = store_document(
         st,
         &bytes,
@@ -1197,7 +1269,11 @@ async fn consume(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)
             .await?;
         let _ = tokio::fs::remove_file(&source).await;
     }
-    Ok((format!("Success. New document id {id} created"), Some(id)))
+    Ok(Done {
+        id,
+        text: format!("Success. New document id {id} created"),
+        notes,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1290,7 +1366,7 @@ async fn store_document(
     let asn = ov["archive_serial_number"].as_i64();
     let id = crate::sql::query("INSERT INTO documents (title, content, mime_type, checksum, archive_checksum, created, modified, added, filename, original_filename, archive_serial_number, correspondent_id, document_type_id, storage_path_id, owner_id, page_count, ocr_confidence) VALUES (?,?,?,?,?,?,?,?, '', ?,?,?,?,?,?,?,?)")
         .bind(&title).bind(&ex.content).bind(mime).bind(checksum).bind(&archive_checksum).bind(&created).bind(&now).bind(&now).bind(name)
-        .bind(asn).bind(a.correspondent).bind(a.document_type).bind(a.storage_path).bind(owner).bind(ex.pages).bind(ex.confidence)
+        .bind(asn).bind(a.correspondent).bind(a.document_type).bind(a.storage_path).bind(owner).bind((ex.pages > 0).then_some(ex.pages)).bind(ex.confidence)
         .execute(&mut *tx).await.map_err(|e| anyhow!("could not store document (duplicate archive serial number?): {e}"))?.last_insert_rowid();
     for t in &a.tags {
         crate::sql::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) VALUES (?,?)")
@@ -1360,7 +1436,7 @@ async fn store_document(
     Ok(id)
 }
 
-async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64>)> {
+async fn reprocess(st: &AppState, payload: &Value) -> Result<Done> {
     let id = payload["reprocess"]
         .as_i64()
         .ok_or_else(|| anyhow!("no document"))?;
@@ -1418,7 +1494,7 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
     let sum = |b: &[u8]| crate::enc::hex(Sha256::digest(b));
     let archive_sum = ex.archive.as_deref().map(sum);
     crate::sql::query("UPDATE documents SET content = ?, page_count = ?, ocr_confidence = ?, checksum = ?, archive_filename = ?, archive_checksum = CASE WHEN ? IS NULL THEN NULL ELSE coalesce(?, archive_checksum) END, modified = ? WHERE id = ?")
-        .bind(&ex.content).bind(ex.pages).bind(ex.confidence).bind(sum(&bytes)).bind(&archive).bind(&archive).bind(archive_sum)
+        .bind(&ex.content).bind((ex.pages > 0).then_some(ex.pages)).bind(ex.confidence).bind(sum(&bytes)).bind(&archive).bind(&archive).bind(archive_sum)
         .bind(chrono::Utc::now().to_rfc3339()).bind(id).execute(&st.pool).await?;
     if archive.is_none()
         && let Some(a) = old
@@ -1427,7 +1503,11 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<(String, Option<i64
     }
     drop(names);
     crate::search::reindex_document(&st.pool, id).await?;
-    Ok((format!("Success. Document {id} reprocessed"), Some(id)))
+    Ok(Done {
+        id,
+        text: format!("Success. Document {id} reprocessed"),
+        notes: ex.notes,
+    })
 }
 
 // ---- consume directory watcher ----------------------------------------------------------------------------------------------------------

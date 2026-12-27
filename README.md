@@ -12,8 +12,8 @@ docker compose logs whitepaper | grep password   # the password made up on the f
 * **API**: `/api/...` is paperless-ngx compatible (token / basic auth, pagination envelope, filters, API versions 1–9,
   `post_document`, bulk edit, share links, trash, tasks, custom fields, permissions). Deviations: [compat-exceptions.md](compat-exceptions.md).
 * **OCR**: every image and scanned PDF page is recognised by Tesseract (LSTM engine, German + English in the image, more languages
-  via `--build-arg OCR_LANGS="deu eng fra"`) and turned into a searchable PDF; the original is kept. Rotated pages are fixed
-  automatically. Fully offline.
+  via `--build-arg OCR_LANGS="deu eng fra"`) and turned into a searchable PDF; the original is kept. In a PDF with text and scans
+  only the scans are read. Rotated pages are fixed automatically. Fully offline.
 * **Cut to fit**: uploaded pictures and scanned PDF pages that show more than the paper (a photo of a letter on a table, black scanner
   margins) or lie crooked are noticed, and a cut that straightens them is proposed after the upload and on the document's page. One
   click accepts it; corners can be moved by hand, for any scanned page. The original file is never changed, so a cut can be undone.

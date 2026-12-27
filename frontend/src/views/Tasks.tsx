@@ -6,7 +6,9 @@ import { attempt, errMsg, fmtDateTime, Head, Link, Pager, Seg, toast } from "../
 const result = (t: Task) =>
   t.result_data?.error_message ??
   t.result_data?.reason ??
-  (t.result_data?.document_id ? `Created document #${t.result_data.document_id}` : "");
+  (t.result_data?.document_id
+    ? [`Created document #${t.result_data.document_id}`, ...(t.result_data.notes ?? [])].join(". ")
+    : "");
 
 type Show = "all" | "open" | "failed";
 const TASKS = "/api/tasks/?acknowledged=false";

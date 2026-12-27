@@ -4,7 +4,8 @@
 - [x] 1.2 Names that fit the file system; verify: unit test
 - [x] 1.3 Classifier learns from checked documents only, in little memory; verify: unit test
 - [x] 1.4 All pages of TIFF files; verify: unit tests, files as office scanners make them, documents taken in before
-- [x] 1.5 One page in memory at a time; verify: highest memory with 30 pages in colour, 1647 MB before and 213 MB after
+- [x] 1.5 One page in memory at a time; verify: highest memory with 30 pages in colour, 1647 MB before and 178 MB after
+- [x] 1.6 Text of PDFs by place, OCR for each page, text over the page as it was; verify: unit tests, three other programs read the same words, same pictures before and after, data of 0.9.1 updated
 - [x] 2.1 Bulk edits, trash, permissions and accounts in one transaction; verify: API tests with 300 documents and one that may not be changed
 - [x] 2.2 Migration 0013; verify: query plans in a test, an older database updated in a test, benchmark with 12 000 documents
 - [x] 2.3 Search: labels of choices, words on later lines, ss and ß; verify: API test
