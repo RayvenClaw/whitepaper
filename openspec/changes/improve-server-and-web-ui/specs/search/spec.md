@@ -26,3 +26,10 @@ A word that is split at the end of a line SHALL be found as a whole. Documents a
 #### Scenario: Long word
 - **WHEN** a letter has "Jahresab-" at the end of a line and "rechnung" at the start of the next
 - **THEN** a search for "Jahresabrechnung" finds it
+
+### Requirement: Choices that change
+When a choice of a custom field is renamed or removed, or a field deleted, documents SHALL be found by what they have now only.
+
+#### Scenario: Renamed choice
+- **WHEN** the choice "Red" is renamed "Crimson"
+- **THEN** documents that have it are found by "Crimson" and no longer by "Red"

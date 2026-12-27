@@ -32,7 +32,7 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | Search (`query`) | SQLite FTS5 syntax subset (phrases, AND/OR/NOT, `prefix*`, `field:`), not Tantivy syntax; `text`/`title_search` supported. A word also finds longer ones that begin with it ("Rechnung": "Rechnungen"), upstream those with the same stem; phrases in quotes and what follows NOT are taken literally | Different engine |
 | `result` and `result_data` of tasks | A task that succeeded may say what did not work, such as a page that could not be read: in `result` on further lines, and as `notes` in `result_data` | Upstream only logs it |
 | API tokens in exporter bundles | Not exported by paperless-ngx, so migrated clients sign in again | Upstream limitation |
-| Storage path / filename templates | `{var}`, `{{ var }}` and un-nested `{% if var %}…{% else %}…{% endif %}`; no filters, loops or `elif` | Subset implemented |
+| Storage path / filename templates | `{var}`, `{{ var }}` and un-nested `{% if var %}…{% else %}…{% endif %}`, with the variables of paperless-ngx except `custom_fields`, `tag_name_list` and the parts of `document`; no filters, loops or `elif`. Others are refused (400), and named when they come with an import | Subset implemented |
 | Barcodes, ASN separator pages, mail fetching, OIDC | Not implemented | Deliberately dropped |
 | `POST /api/trash/` with `"documents": []` | Does nothing | A lost selection must not delete the whole trash; without `documents` it is all of it, as upstream |
 

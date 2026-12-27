@@ -2349,6 +2349,76 @@ mod tests {
         assert_eq!((s, left), (StatusCode::OK, 0));
     }
 
+    #[tokio::test]
+    async fn views_are_taken_whole_or_not_at_all() {
+        let (app, _st, _d) = app().await;
+        let t = login(&app).await;
+        let (ann, anns) = account(&app, &t, "ann", json!(["view_savedview"])).await;
+        let send = async |method: &str, uri: &str, b: Value| {
+            let (s, _, j) = call(&app, method, uri, Some(&t), Some(b), None).await;
+            (s, j)
+        };
+        let all = json!({
+            "name": " Bills ", "sort_field": "created", "sort_reverse": true, "page_size": 50, "display_mode": "table", "display_fields": ["title"],
+            "filter_rules": [{"rule_type": 6, "value": 3}, {"rule_type": 7}], "set_permissions": {"view": {"users": [ann]}},
+        });
+        let (s, v) = send("POST", "/api/saved_views/", all).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        assert_eq!(
+            (
+                &v["name"],
+                &v["filter_rules"],
+                &v["page_size"],
+                &v["display_fields"]
+            ),
+            (
+                &json!("Bills"),
+                &json!([{"rule_type": 6, "value": "3"}, {"rule_type": 7, "value": null}]),
+                &json!(50),
+                &json!(["title"])
+            )
+        );
+        let uri = format!("/api/saved_views/{}/", v["id"]);
+        let (s, _, _) = call(&app, "GET", &uri, Some(&anns), None, None).await;
+        assert_eq!(s, StatusCode::OK, "shared with her");
+        for (field, bad) in [
+            ("name", json!(null)),
+            ("name", json!(" ")),
+            ("filter_rules", json!("x")),
+            ("filter_rules", json!([{"value": "1"}])),
+            ("filter_rules", json!([{"rule_type": 6, "value": [1]}])),
+            ("page_size", json!(0)),
+            ("page_size", json!("x")),
+            ("display_mode", json!("x")),
+            ("display_fields", json!([1])),
+            ("sort_reverse", json!("yes")),
+            ("owner", json!([1])),
+            ("set_permissions", json!({"view": {"users": [999]}})),
+        ] {
+            // the good part of it comes first
+            let mut b = json!({"icon": "bank", "sort_field": "title"});
+            b[field] = bad;
+            let (s, j) = send("PATCH", &uri, b.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{b}: {j}");
+            assert!(j[field].is_array(), "{b}: {j}");
+        }
+        assert_eq!(
+            send("PATCH", &uri, json!({})).await.1,
+            v,
+            "nothing was changed"
+        );
+        let (s, v) = send(
+            "PATCH",
+            &uri,
+            json!({"page_size": null, "sort_field": null}),
+        )
+        .await;
+        assert_eq!(
+            (s, &v["page_size"], &v["sort_field"]),
+            (StatusCode::OK, &json!(null), &json!(null))
+        );
+    }
+
     /// Deleting a view that belongs to someone else is an error, not a silent success.
     #[tokio::test]
     async fn saved_view_delete_reports_what_it_did() {
@@ -2731,6 +2801,139 @@ mod tests {
         );
         let (_, _, d) = send("PATCH", "/api/documents/1/", json!({"owner": null})).await;
         assert!(d["owner"].is_null());
+    }
+
+    #[tokio::test]
+    async fn slips_in_options_permissions_and_templates_are_said() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let send = async |method: &str, uri: &str, b: Value| {
+            let (s, _, j) = call(&app, method, uri, Some(&t), Some(b), None).await;
+            (s, j)
+        };
+        let options = |l: Value| json!({"select_options": l});
+        for (uri, field, b) in [
+            (
+                "/api/custom_fields/",
+                "extra_data",
+                json!({"name": "a", "data_type": "select"}),
+            ),
+            (
+                "/api/custom_fields/",
+                "extra_data",
+                json!({"name": "a", "data_type": "select", "extra_data": options(json!([]))}),
+            ),
+            (
+                "/api/custom_fields/",
+                "extra_data",
+                json!({"name": "a", "data_type": "select", "extra_data": options(json!([{"label": " "}]))}),
+            ),
+            (
+                "/api/custom_fields/",
+                "extra_data",
+                json!({"name": "a", "data_type": "string", "extra_data": "x"}),
+            ),
+            (
+                "/api/groups/",
+                "permissions",
+                json!({"name": "a", "permissions": ["view_documents"]}),
+            ),
+            (
+                "/api/groups/",
+                "permissions",
+                json!({"name": "a", "permissions": "view_document"}),
+            ),
+            (
+                "/api/users/",
+                "user_permissions",
+                json!({"username": "a", "password": "long-enough-1", "user_permissions": ["nope"]}),
+            ),
+            ("/api/storage_paths/", "path", json!({"name": "a"})),
+            (
+                "/api/storage_paths/",
+                "path",
+                json!({"name": "a", "path": " "}),
+            ),
+            (
+                "/api/storage_paths/",
+                "path",
+                json!({"name": "a", "path": "{{ tittle }}"}),
+            ),
+        ] {
+            let (s, j) = send("POST", uri, b.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{b}: {j}");
+            assert!(j[field].is_array(), "{b}: {j}");
+        }
+
+        // what documents are found by follows the options of a field, and goes with it
+        document(&st, 1, None, "text/plain", "text").await;
+        let b = json!({"name": "Kind", "data_type": "select", "extra_data": options(json!(["Red", "Blue"]))});
+        let (s, f) = send("POST", "/api/custom_fields/", b).await;
+        assert_eq!(s, StatusCode::CREATED, "{f}");
+        let (red, blue) = (
+            &f["extra_data"]["select_options"][0]["id"],
+            &f["extra_data"]["select_options"][1]["id"],
+        );
+        let uri = format!("/api/custom_fields/{}/", f["id"]);
+        send(
+            "PATCH",
+            "/api/documents/1/",
+            json!({"custom_fields": [{"field": f["id"], "value": red}]}),
+        )
+        .await;
+        assert_eq!(found(&app, &t, "red").await, 1);
+        let renamed = json!([{"id": red, "label": "Crimson"}, {"id": blue, "label": "Blue"}]);
+        send("PATCH", &uri, json!({"extra_data": options(renamed)})).await;
+        assert_eq!(
+            (
+                found(&app, &t, "red").await,
+                found(&app, &t, "crimson").await
+            ),
+            (0, 1)
+        );
+        send(
+            "PATCH",
+            &uri,
+            json!({"extra_data": options(json!([{"id": blue, "label": "Blue"}]))}),
+        )
+        .await;
+        let (_, d) = send("PATCH", "/api/documents/1/", json!({})).await;
+        assert!(d["custom_fields"][0]["value"].is_null(), "{d}");
+        send(
+            "PATCH",
+            "/api/documents/1/",
+            json!({"custom_fields": [{"field": f["id"], "value": blue}]}),
+        )
+        .await;
+        assert_eq!(found(&app, &t, "blue").await, 1);
+        let (s, _, _) = call(&app, "DELETE", &uri, Some(&t), None, None).await;
+        assert_eq!(
+            (s, found(&app, &t, "blue").await),
+            (StatusCode::NO_CONTENT, 0)
+        );
+
+        // a template from elsewhere can stay, but not be made
+        crate::sql::query("INSERT INTO storage_paths (id, name, path, owner_id) VALUES (5, 'old', '{{ title|upper }}', 1)")
+            .execute(&st.pool).await.unwrap();
+        let (s, j) = send(
+            "PATCH",
+            "/api/storage_paths/5/",
+            json!({"name": "new", "path": "{{ title|upper }}"}),
+        )
+        .await;
+        assert_eq!((s, &j["name"]), (StatusCode::OK, &json!("new")), "{j}");
+        let (s, _) = send(
+            "PATCH",
+            "/api/storage_paths/5/",
+            json!({"path": "{{ title|lower }}"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let vars = crate::files::template_vars(&st, 1).await.unwrap().unwrap();
+        for v in vars.keys() {
+            assert_eq!(crate::files::check_template(&format!("{{{v}}}")), Ok(()));
+        }
+        assert_eq!(vars.len(), 22);
     }
 
     /// Something shared with a user can be changed as far as allowed, but not taken over or destroyed.

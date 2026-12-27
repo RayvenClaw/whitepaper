@@ -358,6 +358,14 @@ pub fn text_in(field: &str, v: &Value) -> ApiResult<String> {
     }
 }
 
+/// A name from a request, which cannot be blank.
+pub fn name_in(v: &Value) -> ApiResult<String> {
+    match text_in("name", v)?.trim() {
+        "" => Err(ApiError::field("name", "This field may not be blank.")),
+        n => Ok(n.to_string()),
+    }
+}
+
 /// Who is to own something. Only `null` means nobody: what nobody owns is seen by everybody, so anything that is no user is
 /// refused and not taken for that.
 pub async fn owner_in(pool: &crate::sql::Pool, v: &Value) -> ApiResult<Option<i64>> {

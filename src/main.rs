@@ -271,6 +271,9 @@ async fn main() -> Result<()> {
         Cmd::Serve => {
             let st = state_from_env().await?;
             check_ocr(&st.cfg)?;
+            if let Some(Err(e)) = st.cfg.filename_format().map(|f| files::check_template(&f)) {
+                tracing::warn!("not all of the template for the names of files is understood: {e}");
+            }
             auth::ensure_admin(&st.pool, &st.cfg).await?;
             api::import::clean_up(&st.cfg);
             ingest::spawn_background(st.clone());

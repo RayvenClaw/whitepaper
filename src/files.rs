@@ -84,6 +84,73 @@ pub fn render_template(tpl: &str, vars: &std::collections::HashMap<&str, String>
     render_vars(&resolve_conditionals(tpl, vars), vars)
 }
 
+/// What a template can have in braces.
+const VARIABLES: [&str; 22] = [
+    "created",
+    "created_year",
+    "created_year_short",
+    "created_month",
+    "created_month_name",
+    "created_month_name_short",
+    "created_day",
+    "added",
+    "added_year",
+    "added_year_short",
+    "added_month",
+    "added_month_name",
+    "added_month_name_short",
+    "added_day",
+    "title",
+    "correspondent",
+    "document_type",
+    "tag_list",
+    "owner_username",
+    "asn",
+    "original_name",
+    "doc_pk",
+];
+
+/// Whether all of a template will be understood. What is not is left out of the names of files, which nobody sees until
+/// the files are there.
+pub fn check_template(tpl: &str) -> Result<(), String> {
+    let known = |name: &str| {
+        let name = name.trim();
+        if let Some((_, filter)) = name.split_once('|') {
+            return Err(format!("Filters are not supported: |{}", filter.trim()));
+        }
+        match VARIABLES.contains(&name.strip_prefix("document.").unwrap_or(name)) {
+            true => Ok(()),
+            false => Err(format!(
+                "Invalid variable detected: {name:?}. There are {}.",
+                VARIABLES.join(", ")
+            )),
+        }
+    };
+    let mut rest = tpl;
+    while let Some(at) = rest.find('{') {
+        let (open, close) = match &rest[at..] {
+            r if r.starts_with("{{") => (2, "}}"),
+            r if r.starts_with("{%") => (2, "%}"),
+            _ => (1, "}"),
+        };
+        let inside = &rest[at + open..];
+        let end = inside
+            .find(close)
+            .ok_or_else(|| format!("{close:?} is missing."))?;
+        let what = inside[..end].trim();
+        match (close, what) {
+            ("%}", "else" | "endif") => {}
+            ("%}", _) => match what.strip_prefix("if ") {
+                Some(c) => known(c.trim().strip_prefix("not ").unwrap_or(c))?,
+                None => return Err(format!("Not supported: {{% {what} %}}")),
+            },
+            _ => known(what)?,
+        }
+        rest = &inside[end + close.len()..];
+    }
+    Ok(())
+}
+
 /// `{% if var %}a{% else %}b{% endif %}` (no nesting): keeps the branch selected by whether `var` has a value.
 fn resolve_conditionals(tpl: &str, vars: &std::collections::HashMap<&str, String>) -> String {
     let truthy = |name: &str| {
@@ -153,7 +220,7 @@ pub async fn template_vars(
     st: &AppState,
     id: i64,
 ) -> Result<Option<std::collections::HashMap<&'static str, String>>> {
-    let Some(r) = crate::sql::query("SELECT d.title, d.created, d.added, d.archive_serial_number AS asn, c.name AS corr, t.name AS dtype, u.username AS owner FROM documents d LEFT JOIN correspondents c ON c.id = d.correspondent_id LEFT JOIN document_types t ON t.id = d.document_type_id LEFT JOIN users u ON u.id = d.owner_id WHERE d.id = ?").bind(id).fetch_optional(&st.pool).await? else { return Ok(None) };
+    let Some(r) = crate::sql::query("SELECT d.title, d.created, d.added, d.original_filename, d.archive_serial_number AS asn, c.name AS corr, t.name AS dtype, u.username AS owner FROM documents d LEFT JOIN correspondents c ON c.id = d.correspondent_id LEFT JOIN document_types t ON t.id = d.document_type_id LEFT JOIN users u ON u.id = d.owner_id WHERE d.id = ?").bind(id).fetch_optional(&st.pool).await? else { return Ok(None) };
     let tags: Vec<String> = crate::sql::scalar("SELECT t.name FROM document_tags dt JOIN tags t ON t.id = dt.tag_id WHERE dt.document_id = ? ORDER BY t.name").bind(id).fetch_all(&st.pool).await?;
     let mut v = std::collections::HashMap::new();
     let created: String = r.get("created");
@@ -195,6 +262,13 @@ pub async fn template_vars(
         v.extend(names.into_iter().zip(values));
     }
     v.insert("title", r.get("title"));
+    v.insert("doc_pk", format!("{id:07}"));
+    let sent: Option<String> = r.get("original_filename");
+    let stem = sent.as_deref().and_then(|n| Path::new(n).file_stem());
+    v.insert(
+        "original_name",
+        stem.map_or_else(|| "-none-".into(), |s| s.to_string_lossy().into_owned()),
+    );
     v.insert(
         "correspondent",
         r.get::<Option<String>, _>("corr")
@@ -519,6 +593,30 @@ pub async fn purge_expired_trash(st: &AppState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mistakes_in_templates_are_found() {
+        for good in [
+            "",
+            "plain",
+            "{created_year}/{{ correspondent }}/{title}",
+            "{{document.title}}{% if asn %} {{ asn }}{% else %}-{% endif %}{% if not correspondent %}x{% endif %}",
+        ] {
+            assert_eq!(check_template(good), Ok(()), "{good}");
+        }
+        for (bad, why) in [
+            ("{{ nope }}", "nope"),
+            ("{{ title|upper }}", "|upper"),
+            ("{{ title }", "}}"),
+            ("{title", "}"),
+            ("{% for t in tags %}{% endfor %}", "for t in tags"),
+            ("{% if nope %}{% endif %}", "nope"),
+            ("{{ document.correspondent.name }}", "correspondent.name"),
+        ] {
+            let e = check_template(bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+    }
+
     #[test]
     fn files_are_given_away_under_a_name_that_says_what_they_are() {
         let name =

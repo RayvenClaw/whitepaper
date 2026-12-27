@@ -130,7 +130,10 @@ pub fn check_choice(key: &str, v: &Value, languages: Option<&[String]>) -> Resul
             }
         }
         "app_title" => short(48),
-        "filename_format" => short(500),
+        "filename_format" => {
+            short(500)?;
+            crate::files::check_template(v.as_str().unwrap_or_default())
+        }
         "empty_trash_delay" => match v.as_i64() {
             Some(1..=36_500) => Ok(()),
             _ => Err("Enter a number of days from 1 to 36500.".into()),

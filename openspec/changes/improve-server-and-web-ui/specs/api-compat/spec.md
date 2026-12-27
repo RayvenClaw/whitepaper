@@ -61,3 +61,15 @@ Files SHALL be given away under a name made of the document's date, its correspo
 #### Scenario: Photo of a bill
 - **WHEN** `IMG_2041.jpg` became the document "Bill May" of "Power Company" of 2 January 2025 and somebody downloads it
 - **THEN** the file is called "2025-01-02 Power Company Bill May.pdf"
+
+### Requirement: Slips are said
+A request with a value that cannot be taken as it is SHALL be answered with 400 and the name of the field, and SHALL change nothing: saved views with rules, columns or numbers that are none; fields with choices but no
+choices; permissions that do not exist; templates of storage paths with unknown variables. What is there already, e.g. from an import, SHALL NOT keep other things about the same object from being changed.
+
+#### Scenario: Mistyped variable
+- **WHEN** a storage path with the template `{{ correspondant }}/{{ title }}` is saved
+- **THEN** the answer is 400 and lists the variables there are, instead of files that are stored without a correspondent
+
+#### Scenario: Mistyped permission
+- **WHEN** a group gets the permission `view_documents`
+- **THEN** the answer is 400, instead of a group whose members see nothing

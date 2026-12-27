@@ -763,7 +763,7 @@ pub async fn run(
                         "INSERT INTO {table} (id, name, \"match\", matching_algorithm, is_insensitive, owner_id{col}) VALUES (?,?,?,?,?,?{ph})"
                     ))
                     .bind(id)
-                    .bind(name)
+                    .bind(&name)
                     .bind(s(f, "match"))
                     .bind(i(f, "matching_algorithm").unwrap_or(1))
                     .bind(b(f, "is_insensitive", true))
@@ -775,6 +775,11 @@ pub async fn run(
                     }
                     if table == "storage_paths" {
                         q = q.bind(s(f, "path"));
+                        if let Err(why) = crate::files::check_template(&s(f, "path")) {
+                            report.warnings.push(format!(
+                                "not all of the template of the storage path “{name}” is understood, names of its files lack that part: {why}"
+                            ));
+                        }
                     }
                     q.execute(&mut *tx).await?;
                     created.entry(kind).or_default().insert(id);

@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 // ---- token / profile --------------------------------------------------------------------
 pub async fn token(
@@ -437,6 +437,25 @@ fn perm_list(v: &Value) -> Vec<&str> {
         .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
         .unwrap_or_default()
 }
+/// Refuses permissions there are none of, except what an account or a group has already: a slip would grant nothing, and
+/// nobody would notice.
+fn known_perms(field: &str, wanted: &Value, current: &Value) -> ApiResult<()> {
+    let list = wanted.as_array();
+    if !wanted.is_null() && !list.is_some_and(|a| a.iter().all(Value::is_string)) {
+        return Err(ApiError::field(field, "Expected a list of items."));
+    }
+    let (had, all) = (perm_list(current), all_permissions());
+    match perm_list(wanted)
+        .into_iter()
+        .find(|p| !had.contains(p) && !all.iter().any(|a| a == p))
+    {
+        Some(p) => Err(ApiError::field(
+            field,
+            &format!("Object with codename={p} does not exist."),
+        )),
+        None => Ok(()),
+    }
+}
 /// Refuses permissions in `wanted` that are new (not in `current`) and that `u` does not hold.
 fn guard_grant(u: &AuthUser, wanted: &Value, current: &Value) -> ApiResult<()> {
     let had = perm_list(current);
@@ -465,14 +484,19 @@ async fn guard_escalation(
     target: Option<i64>,
     b: &Value,
 ) -> ApiResult<()> {
-    if u.is_superuser {
-        return Ok(());
-    }
     let refuse = |msg: &str| Err(ApiError::Detail(StatusCode::FORBIDDEN, msg.into()));
     let cur = match target {
         Some(id) => user_by_id(st, id).await?,
         None => Value::Null,
     };
+    known_perms(
+        "user_permissions",
+        &b["user_permissions"],
+        &cur["user_permissions"],
+    )?;
+    if u.is_superuser {
+        return Ok(());
+    }
     if cur["is_superuser"] == true {
         return refuse("Superusers can only be modified by other superusers");
     }
@@ -751,6 +775,7 @@ pub async fn groups_create(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::field("name", "This field is required."))?;
     let perms = b.get("permissions").cloned().unwrap_or(json!([]));
+    known_perms("permissions", &perms, &Value::Null)?;
     guard_grant(&u, &perms, &Value::Null)?;
     let id = crate::sql::query("INSERT INTO groups (name, permissions) VALUES (?,?)")
         .bind(name)
@@ -772,21 +797,26 @@ pub async fn groups_patch(
 ) -> ApiResult<Json<Value>> {
     u.require("change_group")?;
     let Json(cur) = groups_get(State(st.clone()), u.clone(), Path(id)).await?;
+    known_perms("permissions", &b["permissions"], &cur["permissions"])?;
     guard_grant(&u, &b["permissions"], &cur["permissions"])?;
-    if let Some(n) = b["name"].as_str() {
+    let name = b.get("name").map(name_in).transpose()?;
+    let mut tx = st.pool.begin().await?;
+    if let Some(n) = name {
         crate::sql::query("UPDATE groups SET name = ? WHERE id = ?")
             .bind(n)
             .bind(id)
-            .execute(&st.pool)
-            .await?;
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ApiError::field("name", "group with this name already exists."))?;
     }
     if let Some(p) = b.get("permissions").filter(|p| p.is_array()) {
         crate::sql::query("UPDATE groups SET permissions = ? WHERE id = ?")
             .bind(p.to_string())
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await?;
     }
+    tx.commit().await?;
     groups_get(State(st), u, Path(id)).await
 }
 pub async fn groups_delete(
@@ -804,21 +834,48 @@ pub async fn groups_delete(
 
 // ---- custom fields ---------------------------------------------------------------------------
 /// Select options are `{id, label}` objects (API v7+); options sent without an id get a generated one.
-fn normalize_extra(data_type: &str, extra: &Value) -> Value {
+fn normalize_extra(data_type: &str, extra: &Value) -> ApiResult<Option<Value>> {
+    if data_type != "select" {
+        return match extra {
+            Value::Null => Ok(None),
+            Value::Object(_) => Ok(Some(extra.clone())),
+            _ => Err(ApiError::field(
+                "extra_data",
+                "Invalid data. Expected a dictionary.",
+            )),
+        };
+    }
+    let wrong = || {
+        ApiError::field(
+            "extra_data",
+            "extra_data.select_options must be a valid list",
+        )
+    };
     let mut e = extra.clone();
-    if data_type == "select"
-        && let Some(opts) = e.get_mut("select_options").and_then(|o| o.as_array_mut())
-    {
-        for o in opts.iter_mut() {
-            if let Value::String(label) = o {
-                *o = json!({"label": label.clone()});
-            }
-            if o.get("id").is_none_or(|i| i.is_null()) {
-                o["id"] = uuid::Uuid::new_v4().simple().to_string()[..22].into();
-            }
+    let options = e.get_mut("select_options").and_then(|o| o.as_array_mut());
+    let options = options.filter(|o| !o.is_empty()).ok_or_else(wrong)?;
+    for o in options {
+        if let Value::String(label) = o {
+            *o = json!({"label": label.clone()});
+        }
+        if o["label"].as_str().is_none_or(|l| l.trim().is_empty()) {
+            return Err(wrong());
+        }
+        if o["id"].as_str().is_none_or(str::is_empty) {
+            o["id"] = uuid::Uuid::new_v4().simple().to_string()[..22].into();
         }
     }
-    e
+    Ok(Some(e))
+}
+
+/// Documents that have a value of this field: what they are found by changes with it.
+async fn cf_documents(st: &AppState, id: i64) -> ApiResult<Vec<i64>> {
+    Ok(
+        crate::sql::scalar("SELECT document_id FROM custom_field_instances WHERE field_id = ?")
+            .bind(id)
+            .fetch_all(&st.pool)
+            .await?,
+    )
 }
 
 const CF_TYPES: &[&str] = &[
@@ -913,10 +970,7 @@ pub async fn cf_create(
             &format!("\"{dt}\" is not a valid choice."),
         ));
     }
-    let extra = b
-        .get("extra_data")
-        .filter(|e| !e.is_null())
-        .map(|e| normalize_extra(dt, e).to_string());
+    let extra = normalize_extra(dt, &b["extra_data"])?.map(|e| e.to_string());
     let id = crate::sql::query(
         "INSERT INTO custom_fields (name, data_type, extra_data, created) VALUES (?,?,?,?)",
     )
@@ -939,30 +993,44 @@ pub async fn cf_patch(
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     u.require("change_customfield")?;
-    if let Some(n) = b["name"].as_str() {
+    let dt: Option<String> = crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&st.pool)
+        .await?;
+    let dt = dt.ok_or_else(ApiError::not_found)?;
+    let name = b.get("name").map(name_in).transpose()?;
+    let extra = match b.get("extra_data") {
+        Some(e) => Some(normalize_extra(&dt, e)?),
+        None => None,
+    };
+    let mut tx = st.pool.begin().await?;
+    if let Some(n) = name {
         crate::sql::query("UPDATE custom_fields SET name = ? WHERE id = ?")
             .bind(n)
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| {
                 ApiError::Fields(json!({"name": ["custom field with this name already exists."]}))
             })?;
     }
-    if let Some(e) = b.get("extra_data") {
-        let dt: String = crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?")
-            .bind(id)
-            .fetch_one(&st.pool)
-            .await?;
+    if let Some(extra) = extra {
         crate::sql::query("UPDATE custom_fields SET extra_data = ? WHERE id = ?")
-            .bind(if e.is_null() {
-                None
-            } else {
-                Some(normalize_extra(&dt, e).to_string())
-            })
+            .bind(extra.map(|e| e.to_string()))
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await?;
+        if dt == "select" {
+            // documents with an option that is gone have none
+            crate::sql::query("UPDATE custom_field_instances SET value = 'null' WHERE field_id = ?1 AND json_valid(value) AND json_extract(value, '$') NOT IN (SELECT json_extract(o.value, '$.id') FROM custom_fields f, json_each(f.extra_data, '$.select_options') o WHERE f.id = ?1)")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    if dt == "select" && b.get("extra_data").is_some() {
+        crate::search::reindex(&st.pool, &cf_documents(&st, id).await?).await?;
     }
     cf_get(State(st), u, Path(id)).await
 }
@@ -972,10 +1040,12 @@ pub async fn cf_delete(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     u.require("delete_customfield")?;
+    let had = cf_documents(&st, id).await?;
     crate::sql::query("DELETE FROM custom_fields WHERE id = ?")
         .bind(id)
         .execute(&st.pool)
         .await?;
+    crate::search::reindex(&st.pool, &had).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1051,54 +1121,92 @@ async fn sv_read(st: &AppState, u: &AuthUser, ver: ApiVersion, id: i64) -> ApiRe
     .ok_or_else(ApiError::not_found)?;
     Ok(sv_json(&r, u, ver.0))
 }
-async fn sv_apply(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
-    for (f, col) in [
-        ("name", "name"),
-        ("icon", "icon"),
-        ("sort_field", "sort_field"),
-        ("display_mode", "display_mode"),
-    ] {
-        if let Some(v) = b.get(f) {
-            crate::sql::query(format!("UPDATE saved_views SET {col} = ? WHERE id = ?"))
-                .bind(v.as_str())
-                .bind(id)
-                .execute(&st.pool)
-                .await?;
-        }
+/// The columns a request sets, all of them checked before one is written.
+fn sv_columns(b: &Value) -> ApiResult<Map<String, Value>> {
+    let mut out = Map::new();
+    let wrong = |field: &str, what: &str| Err(ApiError::field(field, what));
+    for (field, v) in obj(b)? {
+        let v = match (field.as_str(), v) {
+            ("name", v) => match text_in("name", v)?.trim() {
+                "" => return wrong("name", "This field may not be blank."),
+                n => json!(n),
+            },
+            ("display_mode", Value::String(m))
+                if !["table", "smallCards", "largeCards"].contains(&m.as_str()) =>
+            {
+                return wrong("display_mode", &format!("\"{m}\" is not a valid choice."));
+            }
+            ("icon" | "sort_field" | "display_mode", Value::Null) => Value::Null,
+            ("icon" | "sort_field" | "display_mode", v) => text_in(field, v)?.into(),
+            ("show_on_dashboard" | "show_in_sidebar" | "sort_reverse", v) => match v.as_bool() {
+                Some(on) => json!(i64::from(on)),
+                None => return wrong(field, "Must be a valid boolean."),
+            },
+            ("page_size", Value::Null) => Value::Null,
+            ("page_size", v) => match v.as_i64() {
+                Some(n) if n >= 1 => json!(n),
+                Some(_) => {
+                    return wrong(field, "Ensure this value is greater than or equal to 1.");
+                }
+                None => return wrong(field, "A valid integer is required."),
+            },
+            ("display_fields", Value::Null) => Value::Null,
+            ("display_fields", Value::Array(a)) if a.iter().all(Value::is_string) => {
+                v.to_string().into()
+            }
+            ("display_fields", _) => return wrong(field, "Expected a list of items."),
+            ("filter_rules", Value::Array(rules)) => {
+                let mut kept = vec![];
+                for r in rules {
+                    let Some(kind) = r["rule_type"].as_i64().filter(|k| *k >= 0) else {
+                        return wrong(field, "rule_type: A valid integer is required.");
+                    };
+                    let value = match &r["value"] {
+                        Value::Null => Value::Null,
+                        v => text_in(field, v)?.into(),
+                    };
+                    kept.push(json!({"rule_type": kind, "value": value}));
+                }
+                Value::Array(kept).to_string().into()
+            }
+            ("filter_rules", _) => return wrong(field, "Expected a list of items."),
+            _ => continue,
+        };
+        out.insert(field.clone(), v);
     }
-    for f in ["show_on_dashboard", "show_in_sidebar", "sort_reverse"] {
-        if let Some(v) = b[f].as_bool() {
-            crate::sql::query(format!("UPDATE saved_views SET {f} = ? WHERE id = ?"))
-                .bind(v as i64)
-                .bind(id)
-                .execute(&st.pool)
-                .await?;
-        }
+    Ok(out)
+}
+/// Writes what a request sets, of a view that is there. `owner` if it is to be changed.
+async fn sv_write(
+    tx: &mut crate::sql::Conn,
+    id: i64,
+    columns: Map<String, Value>,
+    owner: Option<Option<i64>>,
+    b: &Value,
+) -> ApiResult<()> {
+    if !columns.is_empty() {
+        let sets: Vec<String> = columns
+            .keys()
+            .map(|c| format!("{c} = json_extract(?1, '$.{c}')"))
+            .collect();
+        crate::sql::query(format!(
+            "UPDATE saved_views SET {} WHERE id = ?2",
+            sets.join(", ")
+        ))
+        .bind(Value::Object(columns).to_string())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     }
-    if let Some(v) = b.get("filter_rules") {
-        crate::sql::query("UPDATE saved_views SET filter_rules = ? WHERE id = ?")
-            .bind(v.to_string())
+    if let Some(owner) = owner {
+        crate::sql::query("UPDATE saved_views SET owner_id = ? WHERE id = ?")
+            .bind(owner)
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await?;
     }
-    if let Some(v) = b.get("page_size") {
-        crate::sql::query("UPDATE saved_views SET page_size = ? WHERE id = ?")
-            .bind(v.as_i64())
-            .bind(id)
-            .execute(&st.pool)
-            .await?;
-    }
-    if let Some(v) = b.get("display_fields") {
-        crate::sql::query("UPDATE saved_views SET display_fields = ? WHERE id = ?")
-            .bind(if v.is_null() {
-                None
-            } else {
-                Some(v.to_string())
-            })
-            .bind(id)
-            .execute(&st.pool)
-            .await?;
+    if let Some(sp) = b.get("set_permissions") {
+        share(&mut *tx, "savedview", &[id], sp, false).await?;
     }
     Ok(())
 }
@@ -1109,17 +1217,23 @@ pub async fn sv_create(
     Json(b): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     u.require("add_savedview")?;
-    let name = b["name"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ApiError::field("name", "This field is required."))?;
-    let id = crate::sql::query("INSERT INTO saved_views (name, owner_id) VALUES (?,?)")
+    let columns = sv_columns(&b)?;
+    let Some(name) = columns.get("name").and_then(|n| n.as_str()) else {
+        return Err(ApiError::field("name", "This field is required."));
+    };
+    let owner = match b.get("owner") {
+        Some(o) => owner_in(&st.pool, o).await?,
+        None => Some(u.id),
+    };
+    check_perms(&st.pool, b.get("set_permissions")).await?;
+    let mut tx = st.pool.begin().await?;
+    let id = crate::sql::query("INSERT INTO saved_views (name) VALUES (?)")
         .bind(name)
-        .bind(u.id)
-        .execute(&st.pool)
+        .execute(&mut *tx)
         .await?
         .last_insert_rowid();
-    sv_apply(&st, id, &b).await?;
+    sv_write(&mut tx, id, columns, Some(owner), &b).await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(sv_read(&st, &u, ver, id).await?)))
 }
 pub async fn sv_patch(
@@ -1141,7 +1255,16 @@ pub async fn sv_patch(
     if can == 0 {
         return Err(ApiError::forbidden());
     }
-    sv_apply(&st, id, &b).await?;
+    guard_sharing(&st.pool, &u, "savedview", "saved_views", id, &b).await?;
+    let columns = sv_columns(&b)?;
+    let owner = match b.get("owner") {
+        Some(o) => Some(owner_in(&st.pool, o).await?),
+        None => None,
+    };
+    check_perms(&st.pool, b.get("set_permissions")).await?;
+    let mut tx = st.pool.begin().await?;
+    sv_write(&mut tx, id, columns, owner, &b).await?;
+    tx.commit().await?;
     Ok(Json(sv_read(&st, &u, ver, id).await?))
 }
 pub async fn sv_delete(

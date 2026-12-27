@@ -18,6 +18,7 @@
 - [x] 3.1 Errors as JSON, forms at `/api/token/`, caching rules; verify: API tests
 - [x] 3.2 Guards for the last superuser, usernames, the status page and suggestions; verify: API tests
 - [x] 3.6 Owners, permissions and texts that cannot be understood are refused; verify: API test over every way to set them, answers compared with paperless-ngx 3.6.0
+- [x] 3.7 Saved views, choices, permissions and templates are checked before anything is written; verify: API tests, the same requests sent to paperless-ngx 3.6.0
 - [x] 3.4 Addresses in the log of failed sign-ins; verify: unit test, a server behind Docker's network
 - [x] 3.5 Backups whose files and database belong together, checked on disk; verify: unit test that renames and removes files meanwhile, 12 000 documents in a read-only container (8.7 s, before 10.4 s and 201 MB in memory)
 - [x] 3.3 Backups on the days clocks change and after a restart; verify: unit tests

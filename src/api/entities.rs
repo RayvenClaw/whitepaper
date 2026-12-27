@@ -69,6 +69,19 @@ const MATCH: &[(&str, Ty)] = &[
     ("is_insensitive", Ty::Bool),
 ];
 
+/// Whether files can be named by this template.
+fn check_path(path: &Value) -> ApiResult<()> {
+    let wrong = |why: &str| ApiError::field("path", why);
+    let path = match path {
+        Value::Null => return Err(wrong("This field is required.")),
+        p => text_in("path", p)?,
+    };
+    if path.trim().is_empty() {
+        return Err(wrong("This field may not be blank."));
+    }
+    crate::files::check_template(&path).map_err(|e| wrong(&e))
+}
+
 impl Entity {
     fn columns(&self) -> impl Iterator<Item = &(&'static str, Ty)> {
         self.extra.iter().chain(MATCH.iter())
@@ -440,6 +453,9 @@ impl Entity {
             None => Some(u.id),
         };
         check_perms(&st.pool, body.get("set_permissions")).await?;
+        if self.kind == "storagepath" {
+            check_path(body.get("path").unwrap_or(&Value::Null))?;
+        }
         let name = body["name"].as_str().unwrap_or("").trim().to_string();
         self.check_unique(st, &name, owner, None).await?;
         let mut names: Vec<&str> = cols.iter().map(|(c, _)| *c).collect();
@@ -513,6 +529,18 @@ impl Entity {
             return Err(ApiError::forbidden());
         }
         guard_sharing(&st.pool, u, self.kind, self.table, id, &body).await?;
+        if self.kind == "storagepath"
+            && let Some(path) = body.get("path")
+        {
+            // one that is there already may come from paperless-ngx; other things about it can still be changed
+            let now: String = crate::sql::scalar("SELECT path FROM storage_paths WHERE id = ?")
+                .bind(id)
+                .fetch_one(&st.pool)
+                .await?;
+            if path.as_str() != Some(&now) {
+                check_path(path)?;
+            }
+        }
         let cols = self.parse_body(&body, partial)?;
         let cur_owner: Option<i64> =
             crate::sql::scalar(format!("SELECT owner_id FROM {} WHERE id = ?", self.table))
