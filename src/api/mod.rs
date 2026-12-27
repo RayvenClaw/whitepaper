@@ -2138,6 +2138,12 @@ mod tests {
         let (s, _, _) = post("/api/trash/", json!({"action": "empty", "documents": docs})).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "they are not in the trash");
         bulk("delete", json!({})).await;
+        // nothing chosen is not everything
+        let (s, _, j) = post("/api/trash/", json!({"action": "empty", "documents": []})).await;
+        assert_eq!((s, &j["doc_ids"]), (StatusCode::OK, &json!([])));
+        let (s, _, _) = post("/api/trash/", json!({"action": "restore"})).await;
+        assert_eq!((s, found(&app, &t, "same").await), (StatusCode::OK, 300));
+        bulk("delete", json!({})).await;
         let (s, _, _) = post("/api/trash/", json!({"action": "empty"})).await;
         let left: i64 = crate::sql::scalar(
             "SELECT (SELECT count(*) FROM documents) + (SELECT count(*) FROM object_perms)",
@@ -2693,7 +2699,7 @@ mod tests {
             std::fs::write(st.cfg.originals_dir().join(format!("{id:07}")), "<script>").unwrap();
         }
         for (id, want) in [
-            (1, "text/plain"),
+            (1, "text/plain; charset=utf-8"),
             (2, "application/octet-stream"),
             (3, "application/pdf"),
         ] {

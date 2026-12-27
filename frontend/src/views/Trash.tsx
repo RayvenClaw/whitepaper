@@ -26,7 +26,9 @@ export default function Trash() {
   useEffect(() => {
     void load();
   }, [page]);
+  /** Without any that are ticked it is about all of them. */
   const act = async (action: "restore" | "empty", ids = [...sel]) => {
+    if (action === "restore" && !ids.length) return;
     if (
       action === "empty" &&
       !confirm(
@@ -37,7 +39,7 @@ export default function Trash() {
     )
       return;
     try {
-      await api("/api/trash/", { method: "POST", json: { documents: ids, action } });
+      await api("/api/trash/", { method: "POST", json: ids.length ? { documents: ids, action } : { action } });
       toast(action === "restore" ? "Restored" : "Deleted");
       void load();
     } catch (e) {

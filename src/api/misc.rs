@@ -1844,7 +1844,8 @@ pub async fn trash_action(
         .as_array()
         .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
         .unwrap_or_default();
-    if ids.is_empty() {
+    // without a list it is all of the trash, but a list with nothing in it is nothing: it must not end in deleting everything
+    if b["documents"].is_null() {
         ids = crate::sql::scalar(format!(
             "SELECT d.id FROM documents d WHERE d.deleted_at IS NOT NULL AND {allowed}"
         ))
