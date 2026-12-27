@@ -8,7 +8,7 @@
 ## 1. Scaffold
 - [x] 1.1 Cargo workspace: `whitepaper-server`, `-core`, `-db`, `-ingest`, `-cli` — deviation: single crate with modules (split into a workspace only if build times demand it)
 - [x] 1.2 `frontend/` Vite + Preact + TS; embed build via rust-embed
-- [x] 1.3 CI: fmt, clippy, test, frontend typecheck/build/size budget — workflow in .github/workflows/ci.yml (not yet run: no remote)
+- [x] 1.3 CI: fmt, clippy, test, frontend typecheck/build/size budget — workflow in `.github/workflows/container.yaml`
 - [x] 1.4 Dockerfile (multi-stage, trixie-slim, Tesseract with deu/eng data, pdfium), compose example; measure compressed size, compare Debian vs Alpine, update the budget in `performance` from data — Dockerfile + compose written; measured: 84.9 MB compressed, 306 MB on disk (Tesseract deu+eng + pdfium) (Debian trixie-slim); idle RSS 25 MB, ~52 MB after ingesting a document (MIMALLOC_PURGE_DELAY=0); Alpine not compared because the budget is met
 
 ## 2. Core

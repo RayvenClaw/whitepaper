@@ -22,7 +22,7 @@ shipped as one small Docker image.
 | Language | Rust (edition 2024, `rust-version` = current stable) | 1.100.1 |
 | HTTP | axum, tower-http | 0.8.9, 0.7.1 |
 | Async runtime | tokio | 1.54.x |
-| DB | SQLite (WAL, FTS5) via sqlx | 0.9.1 |
+| DB | SQLite (WAL, FTS5) via rusqlite | 0.44.0 |
 | Serialization | serde / serde_json | 1.0.x |
 | Logging | tracing | 0.1.x |
 | Passwords | argon2 | 0.6 |

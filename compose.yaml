@@ -1,3 +1,6 @@
+# Builds whitepaper from this source code and runs it. compose.prod.yaml runs the published image.
+#   docker compose up -d                             # http://localhost:8000, user admin
+#   docker compose logs whitepaper | grep password   # the password made up on the first start
 services:
   whitepaper:
     build: .

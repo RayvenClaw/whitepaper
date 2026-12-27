@@ -27,7 +27,7 @@
 - [x] 5.3 Run in an emulator (Android 13 and 14): sign in, sync, view offline, share into the app offline and deliver with the app closed, scan with the app killed while the camera is open, backup by hand and on schedule; verify: screenshots
 
 ## 6. Delivery
-- [x] 6.1 `.gitea/workflows/android.yaml` on `v*` tags: checks, signed APK, release attachment; verify: its scripts run locally against a stand-in for the release API
+- [x] 6.1 `.github/workflows/android.yaml` on `v*` tags: checks, signed APK, release attachment; verify: its scripts run locally against a stand-in for the release API
 - [x] 6.2 README: install, features, signing key; verify: the documented commands work as written
 
 ## 7. Second round

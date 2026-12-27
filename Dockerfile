@@ -77,8 +77,8 @@ RUN if [ "$PBS_CLIENT" = "true" ]; then \
       && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*; \
     fi
 RUN useradd --system --uid 1000 --create-home --home-dir /usr/src/paperless paperless \
- && mkdir -p /usr/src/paperless/data /usr/src/paperless/media /usr/src/paperless/consume \
- && chown -R paperless /usr/src/paperless
+ && mkdir -p /usr/src/paperless/data /usr/src/paperless/media /usr/src/paperless/consume /backups \
+ && chown -R paperless /usr/src/paperless /backups
 COPY --from=build /src/target/release/whitepaper /usr/local/bin/whitepaper
 COPY --from=pdfium /pdfium/lib/libpdfium.so /opt/whitepaper/lib/libpdfium.so
 # The other programs in this image are works of their own; their terms are in /usr/share/doc/*/copyright.
@@ -91,7 +91,8 @@ ENV PAPERLESS_DATA_DIR=/usr/src/paperless/data \
     PAPERLESS_PORT=8000 \
     MIMALLOC_PURGE_DELAY=0
 USER paperless
-# backups go to /usr/src/paperless/data/backups by default; mount a separate volume and set PAPERLESS_BACKUP_DIR to keep them off the data volume
+# backups go to /usr/src/paperless/data/backups by default; to keep them off the data volume, mount another one at /backups, which the server may
+# write to, and set PAPERLESS_BACKUP_DIR=/backups (compose.prod.yaml does)
 VOLUME ["/usr/src/paperless/data", "/usr/src/paperless/media", "/usr/src/paperless/consume"]
 EXPOSE 8000
 # 8443: suggested for PAPERLESS_MTLS_PORT (paired phones); off unless set

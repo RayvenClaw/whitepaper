@@ -16,7 +16,7 @@ makes whitepaper usable there, and gives the archive a second, independent copy.
 - The phone's copy can be written to a backup file (optionally encrypted), by hand or on a schedule, without a server; the
   backup can be restored in the app or imported into a whitepaper server.
 - `whitepaper import` also accepts such a backup file, not only an unpacked directory.
-- Every `v*` tag builds, tests and signs the APK and attaches it to the Gitea release of that tag.
+- Every `v*` tag builds, tests and signs the APK and attaches it to the release of that tag.
 
 ## Capabilities
 
@@ -35,7 +35,7 @@ None are archived yet; the deltas below add requirements to capabilities introdu
 ## Impact
 
 - New: `mobile/` (own Cargo workspace, so the server's lock file, image and licence gate are unaffected),
-  `docker/mobile.Dockerfile`, `.gitea/workflows/android.yaml`.
+  `docker/mobile.Dockerfile`, `.github/workflows/android.yaml`.
 - Server: `src/migrate.rs`, `src/main.rs` (import of an archive file). No API change; the app uses the existing paperless-ngx API.
 - New dependency family with its own licence terms: Slint (royalty-free licence, needs an attribution in the app).
 - The repository needs signing secrets before the first tag, see design.md.

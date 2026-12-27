@@ -1,0 +1,106 @@
+# Changelog
+
+What changed for those who use whitepaper, newest first. Versions are the release tags. The details are in the commit messages.
+
+## Unreleased
+
+### Changed
+
+- The project is on GitHub. The image is `ghcr.io/rayvenclaw/whitepaper`, and the APK is on the page of each release.
+- The README is short, and what it said in detail is in [`docs/`](docs).
+
+### Fixed
+
+- With `compose.prod.yaml` local backups failed with "Permission denied": the volume for them belonged to root. A volume that is empty is put right by the new image.
+
+## 0.12.0 - 2026-12-27
+
+### Added
+
+- The app has a new look: a floating bar with **+** in its middle, documents by month or as large pages, a start page with search and the latest documents.
+- Ctrl+K finds documents, labels, views and pages from anywhere, and shortcuts lead through lists and documents (`?` lists them).
+- *Undo* after documents were moved to the trash, one or many. Everything a filter finds can be selected at once.
+- `whitepaper export` writes what paperless-ngx 3.6 can import, the trash included.
+- The filters of the list can take the place of those of a saved view, and views can be renamed and shared.
+- The web UI can be installed like an app.
+
+### Changed
+
+- Server, web UI and app are published under GPL-3.0-only, with the notices of everything that is in them.
+- "Rechnung" also finds "Rechnungen", and words split at the end of a line are found as a whole. Phrases in quotes are taken as they are.
+- The text of PDFs is read by where the words are, each page for itself: a page with text no longer keeps the scans behind it from being read. PDFs that are here already are read
+  again once after the update, unless somebody changed their text.
+- Lists, counts, statistics and searches are answered several times faster, and thumbnails take a tenth of the space. Those that are there are made smaller once.
+- Changes to many documents are made completely or not at all.
+- Rules count more than guesses, and the classifier learns only from documents that left the inbox.
+- Downloads are named after the document: "2025-01-02 Power Company Bill.pdf".
+
+### Fixed
+
+- Of black and white TIFF files only the first page was taken in. Documents that lost theirs are read again once.
+- An empty list sent to the trash emptied all of it.
+- An owner that was no number made a document one that everybody could see. Values of the wrong kind are refused now instead of being taken for none.
+- A document renamed while a backup was made had no file in it after a restore.
+- Merged PDFs could lose the size, fonts or pictures of their pages, and of deleted pages something could stay in the file.
+- More dates are recognised, such as "3. März 2024", and a document is no longer dated to the day it is due.
+
+## 0.11.1 - 2026-12-25
+
+- A page in the app zooms to exactly where it was aimed at. This is 0.11.0 with an APK.
+
+## 0.11.0 - 2026-12-25
+
+- The app no longer waits for its library: with 10 000 documents it starts in a tenth of a second, also in the middle of a sync.
+- Pages, sheets and messages move, and there are more gestures: push a document out of the inbox, hold one to select several, swipe to the next, pull sheets down.
+- Enlarged pages are as sharp as the screen.
+- A tap right after opening a document could edit the one opened before it, and a late answer of the server could close a page just begun.
+
+## 0.10.0 - 2026-12-24
+
+- Sheets are found by what is around them, also folded ones and on white tables.
+
+## 0.9.0 - 2026-12-24
+
+- Crumpled paper becomes flat on request: *Smooth out creases*, on the server and in the app's scanner.
+
+## 0.8.0 - 2026-12-24
+
+- The app can do everything the web UI can: custom fields, page tools, several documents at once, share links, permissions, administration, your account.
+
+## 0.7.0 - 2026-12-24
+
+- *Clean up scan*: white paper, dark writing, no shadows, in colour, grey or black and white, for one document or many.
+- App and server speak mutual TLS on the ordinary port, without anything to set up. Phones have to sign in once more to use it.
+
+## 0.6.0 - 2026-12-23
+
+- The app has a scanner of its own that marks the page live and takes the photo by itself.
+- Much more of the web UI can be arranged: colours, text size, menu, dashboard, columns, cards. Administrators set text recognition, file names and the trash there, too.
+- Names are sorted the way people do, and large archives are easier to use.
+
+## 0.5.0 - 2026-12-23
+
+- A whole paperless-ngx archive can be imported in the web UI, also into one in use.
+- Uploads that show more than the paper, or are crooked, get a cut proposed.
+- Memos and letters, an address book and an emergency folder. In the app also receipts from QR codes, an app lock, a widget and notifications.
+- An optional second port lets in only paired phones.
+- The findings of a security audit are fixed. Among them: the trash, bulk changes and other people's views asked for too few rights, and imported HTML and SVG files could run scripts.
+- A document can no longer be lost when two get the same file name at once, or when the power fails while it is taken in.
+
+## 0.4.1 - 2026-12-22
+
+- Only the building of the image was changed.
+
+## 0.4.0 - 2026-12-22
+
+- The Android app: offline library, upload queue, scanner, backups.
+- The web UI got custom fields, more filters, a review mode for the inbox, PDF tools, share links, permissions and scanning with the phone's camera.
+- Those who manage users can no longer make themselves superuser or grant what they do not have.
+
+## 0.1.3 - 2026-12-14
+
+- The version is built into the program.
+
+## 0.1.0 and 0.1.1 - 2026-12-14
+
+- The first releases: the API of paperless-ngx, text recognition with Tesseract, search, import and export, two-factor sign-in, backups to local archives and Proxmox Backup Server.

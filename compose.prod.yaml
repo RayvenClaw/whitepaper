@@ -1,6 +1,5 @@
-# Production deployment using the image published by the Gitea pipeline.
-#   docker login git.example.org            (user + a token with read:package)
-#   cp .env.example .env  &&  edit .env    (see the variables below)
+# Runs the published image (linux/amd64). compose.yaml builds it from the source code instead.
+#   cp .env.example .env  &&  edit .env    (docs/configuration.md explains the variables)
 #   docker compose -f compose.prod.yaml up -d
 name: whitepaper
 
@@ -25,7 +24,7 @@ services:
       PAPERLESS_ADMIN_PASSWORD: ${PAPERLESS_ADMIN_PASSWORD:?set PAPERLESS_ADMIN_PASSWORD in .env}
 
       # The app speaks mutual TLS with the port above by itself; nothing has to be set for that.
-      # Optional: a port for paired phones only, to make public instead of the one above. See "Phones without a VPN" in README.md.
+      # Optional: a port for paired phones only, to make public instead of the one above. See docs/phones.md.
       # Without a reverse proxy it also has to be published under `ports`.
       PAPERLESS_MTLS_PORT: ${PAPERLESS_MTLS_PORT:-}        # e.g. 8443; empty = off
       PAPERLESS_MTLS_ADDRESS: ${PAPERLESS_MTLS_ADDRESS:-}  # public host[:port] where phones reach it; mtls://host:port without a reverse proxy

@@ -7,7 +7,7 @@ See proposal.md for the motivation. What shapes the approach:
 - The server already speaks everything the app needs: tokens with a second factor (`POST /api/token/` with `code`), document lists
   with `fields=`, `Range` + `ETag` downloads (the ETag is the file's SHA-256), a `checksum__iexact` filter, consumption tasks.
 - The same calls exist in paperless-ngx, so the app stays usable with it; ETags there are not SHA-256 and are then only compared.
-- CI is Gitea Actions without third-party actions and without bind mounts: sources reach containers through stdin.
+- CI runs in containers without bind mounts: sources reach them through stdin.
 - Project rules: latest stable dependencies, few of them, `clippy -D warnings`, licences checked by cargo-deny.
 
 ## Goals / Non-Goals

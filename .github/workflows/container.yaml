@@ -1,0 +1,199 @@
+# Runs the Rust and web gates and builds and smoke-tests the runtime image, side by side, and then
+# publishes the tested image.
+#
+# Runs only when a v* tag is pushed (git tag v1.0.0 && git push origin v1.0.0). The image is published
+# as :<tag> (e.g. :v1.0.0), :latest and :sha-<commit> for linux/amd64, with an SBOM and a provenance
+# attestation, and only after both gates and the smoke test have passed. The tag (without its v), the
+# commit and the address of the source code are built into the binary (`whitepaper --version`, the log,
+# X-Whitepaper-Version, Settings -> About).
+#
+# Nothing here names an owner: where the image goes is read from the repository's settings (Secrets
+# and variables, Actions). None of them has to be set; without them it is ghcr.io/<owner>/<repository>.
+#
+#   variable REGISTRY        the registry's host, without https:// (else ghcr.io)
+#   variable IMAGE_NAME      the image's name there (else <owner>/<repository>)
+#   variable REGISTRY_USER   who signs in there (else whoever pushed the tag)
+#   secret   REGISTRY_TOKEN  their password or access token. Any registry but ghcr.io needs it; there the
+#                            run's own token will do. Only the publish job's may write packages, and that
+#                            job runs nothing from this repository.
+#
+# Every job has a machine of its own that is thrown away afterwards, so nothing is cleaned up here. And
+# nothing is cached: GitHub keeps caches apart per tag, and every release is a new tag.
+name: container
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash # with -e and pipefail
+
+jobs:
+  rust:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    env:
+      # The volumes carry the downloaded crates from the first step to the second. Full debug info and
+      # incremental data would make one build 17 GB; line tables keep file:line in panics.
+      OPTIONS: >-
+        --cap-drop ALL --security-opt no-new-privileges
+        -v cargo-home:/cargo -v cargo-target:/target
+        -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=line-tables-only
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the dev toolchain image
+        run: docker build -q -f docker/dev.Dockerfile -t whitepaper-dev:ci .
+      # No compile needed: fails in seconds on formatting, licences or advisories.
+      - name: fmt, deny
+        run: |
+          # shellcheck disable=SC2086
+          git archive HEAD | docker run --rm -i $OPTIONS whitepaper-dev:ci \
+            sh -euc 'mkdir /tmp/src && tar -x -C /tmp/src && cd /tmp/src && sh docker/check-rust.sh lint'
+      # The tests keep their databases under /tmp and make thousands of small commits, which a slow disk
+      # turns into minutes of syncing. In memory, a sync costs nothing; the build output stays on disk.
+      - name: clippy, tests
+        run: |
+          # shellcheck disable=SC2086
+          git archive HEAD | docker run --rm -i $OPTIONS \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777,size=2g whitepaper-dev:ci \
+            sh -euc 'mkdir /tmp/src && tar -x -C /tmp/src && cd /tmp/src && sh docker/check-rust.sh build'
+
+  web:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the web toolchain image
+        run: docker build -q -f docker/web.Dockerfile -t whitepaper-web-dev:ci .
+      # `npm test` also compares the web UI with the app (openspec/project.md).
+      - name: typecheck, lint, tests, build, initial-JS budget
+        run: |
+          git archive HEAD | docker run --rm -i \
+            --cap-drop ALL --security-opt no-new-privileges whitepaper-web-dev:ci \
+            sh -euc 'mkdir /tmp/src && tar -x -C /tmp/src && cd /tmp/src/frontend \
+              && npm ci --silent && npm run typecheck && npm run lint && npm test && npm run build'
+
+  # Runs beside the gates, because the release build takes as long as they do. Nothing leaves GitHub
+  # here: the image waits as an artifact of this run until `publish` may have it.
+  image:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    outputs:
+      name: ${{ steps.settings.outputs.name }}
+    env:
+      # Tag, commit and settings reach the scripts through the environment and are never spliced into
+      # their text: a tag name may hold `$(...)`, which the shell would run before the check below. A
+      # build argument without a value is read from the environment.
+      TAG: ${{ github.ref_name }}
+      COMMIT: ${{ github.sha }}
+      # The licence wants whoever gets the image to be able to get its source code: the program says where.
+      SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}/tree/${{ github.ref_name }}
+      BUILD: >-
+        --builder ci --platform linux/amd64
+        --build-arg VERSION --build-arg COMMIT --build-arg SOURCE_URL
+        --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Here, not only before the push: a wrong setting fails in seconds and not after the build.
+      - name: Check the version tag and where the image goes
+        id: settings
+        env:
+          REGISTRY: ${{ vars.REGISTRY || 'ghcr.io' }}
+          IMAGE_NAME: ${{ vars.IMAGE_NAME || github.repository }}
+          REGISTRY_USER: ${{ vars.REGISTRY_USER || github.actor }}
+          HAS_TOKEN: ${{ secrets.REGISTRY_TOKEN != '' }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          [[ $TAG =~ ^v[0-9A-Za-z._-]{1,120}$ ]] || fail "not a version tag"
+          registry=${REGISTRY,,} name=${IMAGE_NAME,,}
+          [[ $registry =~ ^[a-z0-9]([a-z0-9.-]{0,250}[a-z0-9])?(:[0-9]{1,5})?$ ]] ||
+            fail "The variable REGISTRY must be a host name such as registry.example.org, without https:// or a path."
+          part='[a-z0-9]+((\.|__?|-+)[a-z0-9]+)*'
+          [[ ${#name} -le 200 && $name =~ ^$part(/$part)*$ ]] ||
+            fail "The variable IMAGE_NAME must be an image name such as owner/whitepaper, without a tag."
+          [[ $REGISTRY_USER =~ ^[[:graph:]]{1,255}$ ]] ||
+            fail "The variable REGISTRY_USER must be a user name without spaces."
+          [[ $registry == ghcr.io || $HAS_TOKEN == true ]] ||
+            fail "Publishing to $registry needs the secret REGISTRY_TOKEN."
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+          echo "name=$registry/$name" >> "$GITHUB_OUTPUT"
+      - name: Build the runtime image
+        run: |
+          docker buildx create --name ci --driver docker-container --driver-opt "image=$BUILDKIT_IMAGE"
+          # shellcheck disable=SC2086
+          docker buildx build $BUILD --load -t whitepaper:smoke .
+      # Takes the image above by its name; compose builds one only when there is none.
+      - name: Smoke-test the image (read-only, cap-drop ALL, no-new-privileges)
+        run: docker compose -f compose.test.yaml run --rm -T smoke
+      - name: Server logs on failure
+        if: failure()
+        run: docker compose -f compose.test.yaml logs whitepaper
+      # The same build once more, all of it from the builder's cache, so this is the image that passed.
+      # It now carries a provenance attestation (how and from what it was built) and an SBOM (what is
+      # inside), which Docker's own image store cannot always hold.
+      - name: Save the tested image
+        run: |
+          # shellcheck disable=SC2086
+          docker buildx build $BUILD --provenance=mode=max --sbom=true \
+            --output "type=oci,dest=$RUNNER_TEMP/image.tar" .
+      - name: Hand it to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar
+          compression-level: 0 # its layers are compressed
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [rust, web, image]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      packages: write
+    steps:
+      - name: Take the tested image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}
+      # skopeo is part of the runner. It copies the image as it is, attestations included, and fails
+      # rather than change a digest.
+      - name: Publish it
+        env:
+          # All checked by the image job.
+          IMAGE: ${{ needs.image.outputs.name }}
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          REGISTRY_USER: ${{ vars.REGISTRY_USER || github.actor }}
+          # The run's own token belongs to GitHub and is sent to no other registry.
+          TOKEN: ${{ secrets.REGISTRY_TOKEN || (startsWith(needs.image.outputs.name, 'ghcr.io/') && github.token) || '' }}
+        run: |
+          [[ $IMAGE == */* && -n $TOKEN ]] || { echo "::error::no registry or no token to publish with"; exit 1; }
+          auth=$RUNNER_TEMP/auth.json
+          trap 'rm -f "$auth"' EXIT
+          printf '%s' "$TOKEN" |
+            skopeo login --authfile "$auth" --username "$REGISTRY_USER" --password-stdin "${IMAGE%%/*}"
+          for tag in "$TAG" "sha-${COMMIT::12}" latest; do
+            skopeo copy --all --preserve-digests --authfile "$auth" --digestfile "$RUNNER_TEMP/digest" \
+              "oci-archive:$RUNNER_TEMP/image.tar" "docker://$IMAGE:$tag"
+          done
+          echo "Published \`$IMAGE:$TAG\` (\`$(cat "$RUNNER_TEMP/digest")\`)" >> "$GITHUB_STEP_SUMMARY"
