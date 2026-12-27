@@ -13,7 +13,7 @@ FROM debian:trixie-slim AS pdfium
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /pdfium
-# a pinned release checked against its SHA-256, the same one as in docker/dev.Dockerfile and docker/mobile.Dockerfile; with the licences of what is in it
+# a pinned release checked against its SHA-256, the same one as in docker/dev.Dockerfile and docker/mobile.Dockerfile; with the licences of what is in it, and what it was built from
 RUN set -eu; \
     case "$TARGETARCH" in \
       arm64) arch=arm64 sum=5acb4dcb2110d5e9fbaea2c8ce2b604418e3ad3a2ca56802a880ae47856d3f4a;; \
@@ -21,7 +21,7 @@ RUN set -eu; \
     esac; \
     curl -fsSL --retry 3 -o p.tgz "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8218/pdfium-linux-$arch.tgz"; \
     echo "$sum  p.tgz" | sha256sum -c --quiet -; \
-    tar xzf p.tgz lib/libpdfium.so licenses LICENSE; mv LICENSE licenses/PDFium.txt; rm p.tgz
+    tar xzf p.tgz lib/libpdfium.so licenses LICENSE revinfo.json; mv LICENSE licenses/PDFium.txt; mv revinfo.json licenses/; rm p.tgz
 
 # ---- backend -------------------------------------------------------------------
 FROM rust:1-trixie AS build
@@ -81,8 +81,10 @@ RUN useradd --system --uid 1000 --create-home --home-dir /usr/src/paperless pape
  && chown -R paperless /usr/src/paperless /backups
 COPY --from=build /src/target/release/whitepaper /usr/local/bin/whitepaper
 COPY --from=pdfium /pdfium/lib/libpdfium.so /opt/whitepaper/lib/libpdfium.so
-# The other programs in this image are works of their own; their terms are in /usr/share/doc/*/copyright.
+# The other programs in this image are works of their own; their terms are in /usr/share/doc/*/copyright, and where their
+# source code is, in sources.txt. After everything that installs packages.
 COPY --from=build /src/LICENSE /src/frontend/dist/notices.txt /usr/share/doc/whitepaper/
+RUN --mount=type=bind,source=docker/sources.sh,target=/sources.sh sh /sources.sh >/usr/share/doc/whitepaper/sources.txt
 ENV PAPERLESS_DATA_DIR=/usr/src/paperless/data \
     PAPERLESS_MEDIA_ROOT=/usr/src/paperless/media \
     PAPERLESS_CONSUMPTION_DIR=/usr/src/paperless/consume \

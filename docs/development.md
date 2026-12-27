@@ -116,4 +116,6 @@ Whoever hands on the app or the image has to offer its source code, too. `SOURCE
 repository that runs them.
 
 `cargo deny` fails on any crate whose licence does not go with the GPL (`deny.toml`, `mobile/deny.toml`), and `npm test` does the same for what is
-sent to browsers. The notices of others' works are collected by [`mobile/notices.py`](../mobile/notices.py) with every build.
+sent to browsers. The notices of others' works are collected by [`mobile/notices.py`](../mobile/notices.py) with every build;
+in front they say where the source code of those works is, PDFium and Skia included. The image lists where the source code of its Debian and Proxmox packages is, in the versions it has
+([`docker/sources.sh`](../docker/sources.sh)): `docker run --rm --entrypoint cat IMAGE /usr/share/doc/whitepaper/sources.txt`.
