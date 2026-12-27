@@ -600,11 +600,9 @@ fn picture(f: &File, page: u32) -> Result<Src> {
         let pid = *doc.get_pages().get(&page).context("no such page")?;
         page_picture(&doc, &bytes, idx, pid)
     } else if f.mime.starts_with("image/") {
-        let mut all = ingest::decode_pages(&bytes, &f.mime)?;
-        if idx >= all.len() {
-            bail!("no such page");
-        }
-        Ok(all.swap_remove(idx))
+        ingest::decode_pages(&bytes, &f.mime)?
+            .nth(idx)
+            .context("no such page")?
     } else {
         bail!("only pictures and PDFs can be cut")
     }

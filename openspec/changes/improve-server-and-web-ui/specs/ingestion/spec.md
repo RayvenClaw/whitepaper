@@ -27,3 +27,18 @@ Automatic matching SHALL learn only from documents without an inbox tag.
 #### Scenario: Wrong guess
 - **WHEN** the classifier gave 400 new documents a wrong correspondent and nobody has looked at them
 - **THEN** its next guesses are not worse for it
+
+### Requirement: All pages of a TIFF file
+Every page of a TIFF file SHALL be read, whether it is in black and white, grey or colour. A page that cannot be read SHALL NOT hide the others. Documents of which an earlier version read only
+the first page SHALL be read again once.
+
+#### Scenario: Office scanner
+- **WHEN** a fax-compressed TIFF with three pages in black and white is uploaded
+- **THEN** the document has three pages, and the text of all of them can be searched
+
+### Requirement: Memory for one page
+While a scan is taken in, the server SHALL hold the pixels of one page at a time.
+
+#### Scenario: Long scan
+- **WHEN** a PDF with 30 scanned pages in colour at 300 dpi is taken in
+- **THEN** the server needs less than 300 MB for it, and not more for 100 such pages

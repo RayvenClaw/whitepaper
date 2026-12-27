@@ -10,6 +10,7 @@ use crate::{
     sheet::{self, Corners},
     state::AppState,
     thumbs,
+    tiffs::Pages,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use image::{DynamicImage, ImageDecoder};
@@ -173,10 +174,52 @@ pub async fn recover(st: &AppState) -> Result<()> {
     Ok(())
 }
 
-async fn maintenance(st: AppState) {
-    if let Err(e) = thumbs::shrink(&st).await {
-        tracing::warn!("cannot make the thumbnails smaller: {e:#}");
+/// Does something that is needed one time after an update. If it fails it is tried again with the next start.
+async fn once(st: &AppState, name: &str, what: impl Future<Output = Result<()>>) {
+    let run = async {
+        let done: Option<String> = crate::sql::scalar("SELECT value FROM meta WHERE key = ?")
+            .bind(name)
+            .fetch_optional(&st.pool)
+            .await?;
+        if done.is_some() {
+            return Ok(());
+        }
+        what.await?;
+        crate::sql::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')")
+            .bind(name)
+            .execute(&st.pool)
+            .await?;
+        anyhow::Ok(())
+    };
+    if let Err(e) = run.await {
+        tracing::warn!("{name}: {e:#}");
     }
+}
+
+/// Of TIFF files in black and white only the first page was read before. Has those read again that have more.
+async fn read_missing_pages(st: &AppState) -> Result<()> {
+    let rows: Vec<(i64, String)> = crate::sql::query_as(
+        "SELECT id, filename FROM documents WHERE mime_type = 'image/tiff' AND page_count = 1 AND filename != '' AND deleted_at IS NULL",
+    )
+    .fetch_all(&st.pool)
+    .await?;
+    for (id, name) in rows {
+        let path = st.cfg.originals_dir().join(name);
+        let pages = tokio::task::spawn_blocking(move || -> Result<usize> {
+            Ok(Pages::open(&std::fs::read(path)?, check_pixels)?.count_only())
+        })
+        .await?;
+        if let Ok(n @ 2..) = pages {
+            tracing::info!("document {id} has {n} pages, not one; it is read again");
+            enqueue_reprocess(st, id, None).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn maintenance(st: AppState) {
+    once(&st, "thumbs_shrunk", thumbs::shrink(&st)).await;
+    once(&st, "tiff_pages_read", read_missing_pages(&st)).await;
     loop {
         if let Err(e) = classifier::maybe_train(&st.pool).await {
             tracing::warn!("classifier training failed: {e:#}");
@@ -319,12 +362,57 @@ pub struct Extracted {
     pub crops: Vec<(u32, Corners)>,
 }
 
-type OcrPage = (
-    ocr::PageOcr,
-    DynamicImage,
-    Option<Vec<u8>>,
-    Option<(f32, f32)>,
-);
+/// The archive version while it is made: a page is put away as soon as it is read, and only its text stays at hand.
+struct Archive {
+    pdf: pdfgen::Pdf,
+    content: String,
+    confidence: f32,
+    pages: usize,
+    thumb: Option<DynamicImage>,
+}
+
+impl Archive {
+    fn new() -> Self {
+        Archive {
+            pdf: pdfgen::Pdf::new(),
+            content: String::new(),
+            confidence: 0.0,
+            pages: 0,
+            thumb: None,
+        }
+    }
+    fn add(
+        &mut self,
+        o: ocr::PageOcr,
+        img: DynamicImage,
+        jpeg: Option<Vec<u8>>,
+        size_pt: Option<(f32, f32)>,
+    ) -> Result<()> {
+        if self.pages == 0 {
+            self.thumb = Some(make_thumb(&img));
+        }
+        self.pages += 1;
+        self.content.push_str(&o.text);
+        self.content.push('\n');
+        self.confidence += o.confidence;
+        self.pdf.add(&PdfPage {
+            dpi: dpi_for(&img),
+            img,
+            jpeg,
+            words: o.words,
+            size_pt,
+        })
+    }
+    /// The file, its text, and how sure Tesseract is of it on average.
+    fn finish(self, title: &str) -> Result<(Vec<u8>, String, f32)> {
+        let n = self.pages.max(1) as f32;
+        Ok((
+            self.pdf.finish(title)?,
+            self.content.trim().to_string(),
+            self.confidence / n,
+        ))
+    }
+}
 
 pub struct Src {
     pub img: DynamicImage,
@@ -335,8 +423,6 @@ pub struct Src {
 /// A few kilobytes can unpack to an image that fills the memory. This is far beyond any scan (A0 at 300 dpi has
 /// 140 million pixels).
 const MAX_PIXELS: u64 = 200_000_000;
-/// All pages of one TIFF file together, in bytes.
-const MAX_TIFF_BYTES: u64 = 4 << 30;
 
 fn check_pixels(w: u64, h: u64) -> Result<()> {
     if w.saturating_mul(h) > MAX_PIXELS {
@@ -369,57 +455,28 @@ fn decode_image(bytes: &[u8]) -> Result<Src> {
     })
 }
 
-fn decode_tiff_pages(bytes: &[u8]) -> Result<Vec<Src>> {
-    use tiff::decoder::{Decoder, DecodingResult};
-    let mut d = Decoder::new(Cursor::new(bytes))?;
-    let mut out = vec![];
-    let mut total = 0u64;
-    loop {
-        let (w, h) = d.dimensions()?;
-        check_pixels(w as u64, h as u64)?;
-        let ct = d.colortype()?;
-        let res = d.read_image()?;
-        let img = match (res, ct) {
-            (DecodingResult::U8(v), tiff::ColorType::Gray(8)) => {
-                image::GrayImage::from_raw(w, h, v).map(DynamicImage::ImageLuma8)
-            }
-            (DecodingResult::U8(v), tiff::ColorType::RGB(8)) => {
-                image::RgbImage::from_raw(w, h, v).map(DynamicImage::ImageRgb8)
-            }
-            (DecodingResult::U8(v), tiff::ColorType::RGBA(8)) => {
-                image::RgbaImage::from_raw(w, h, v).map(DynamicImage::ImageRgba8)
-            }
-            _ => None,
-        };
-        match img {
-            Some(i) => {
-                total += i.as_bytes().len() as u64;
-                if total > MAX_TIFF_BYTES {
-                    bail!("the pages of this TIFF file are too large together");
-                }
-                out.push(Src {
-                    img: i,
-                    jpeg: None,
-                    size_pt: None,
-                })
-            }
-            None => bail!("unsupported TIFF page format"),
-        }
-        if !d.more_images() {
-            break;
-        }
-        d.next_image()?;
+/// The pages of an image file, one by one.
+pub fn decode_pages<'a>(
+    bytes: &'a [u8],
+    mime: &str,
+) -> Result<Box<dyn Iterator<Item = Result<Src>> + 'a>> {
+    let one = || Box::new(std::iter::once(decode_image(bytes)));
+    if mime != "image/tiff" {
+        return Ok(one());
     }
-    Ok(out)
-}
-
-/// The pages of an image file.
-pub fn decode_pages(bytes: &[u8], mime: &str) -> Result<Vec<Src>> {
-    if mime == "image/tiff" {
-        decode_tiff_pages(bytes).or_else(|_| decode_image(bytes).map(|s| vec![s]))
-    } else {
-        Ok(vec![decode_image(bytes)?])
-    }
+    let Ok(pages) = Pages::open(bytes, check_pixels) else {
+        return Ok(one());
+    };
+    Ok(Box::new(pages.enumerate().map(move |(n, p)| match p {
+        Ok(img) => Ok(Src {
+            img,
+            jpeg: None,
+            size_pt: None,
+        }),
+        // the other decoder knows more kinds of pictures, but sees only the first page
+        Err(e) if n == 0 => decode_image(bytes).map_err(|_| e),
+        Err(e) => Err(e),
+    })))
 }
 
 /// Clockwise quarter turns a PDF page is shown with (`/Rotate`, which pages inherit).
@@ -678,29 +735,6 @@ pub fn extract(
         };
         (o, img, jpeg)
     };
-    let build_archive = |pages: Vec<OcrPage>, title: &str| -> Result<(Vec<u8>, String, f32)> {
-        let mut content = String::new();
-        let mut conf = 0.0;
-        let mut out = vec![];
-        for (o, img, jpeg, size) in &pages {
-            content.push_str(&o.text);
-            content.push('\n');
-            conf += o.confidence;
-            out.push(PdfPage {
-                dpi: dpi_for(img),
-                img: img.clone(),
-                jpeg: jpeg.clone(),
-                words: o.words.clone(),
-                size_pt: *size,
-            });
-        }
-        let n = pages.len().max(1) as f32;
-        Ok((
-            pdfgen::build(&out, title)?,
-            content.trim().to_string(),
-            conf / n,
-        ))
-    };
     match mime {
         "application/pdf" => {
             let doc = lopdf::Document::load_mem(bytes).context("reading PDF")?;
@@ -734,8 +768,9 @@ pub fn extract(
                                 let (o, img, jpeg) = ocr_page(&s, *num, &mut notes);
                                 let size = turned_size(&s, o.turns);
                                 let thumb = make_thumb(&img);
-                                let (pdf, text, _) =
-                                    build_archive(vec![(o, img, jpeg, size)], name)?;
+                                let mut only = Archive::new();
+                                only.add(o, img, jpeg, size)?;
+                                let (pdf, text, _) = only.finish(name)?;
                                 crops::replace_page(out, *pid, &pdf)?;
                                 Ok((text, thumb))
                             })();
@@ -788,7 +823,7 @@ pub fn extract(
                 });
             }
             // scanned: OCR the embedded page images and write a searchable archive PDF
-            let mut ocred = vec![];
+            let mut archive = Archive::new();
             for (idx, (num, pid)) in pages.iter().enumerate() {
                 // prefer the embedded scan (lossless reuse); rasterise only pages that have none
                 let picture = crops::page_picture(&doc, bytes, idx, *pid);
@@ -823,7 +858,7 @@ pub fn extract(
                             crops.push((*num, c));
                         }
                         let size = turned_size(&src, o.turns);
-                        ocred.push((o, img, jpeg, size));
+                        archive.add(o, img, jpeg, size)?;
                     }
                     Err(e) => {
                         notes.push(format!("page not OCR'd: {e:#}"));
@@ -839,7 +874,7 @@ pub fn extract(
                     }
                 }
             }
-            let thumb = ocred.first().map(|p| make_thumb(&p.1));
+            let thumb = archive.thumb.take();
             if eng.is_none() && !to_change {
                 return Ok(Extracted {
                     content: String::new(),
@@ -851,7 +886,7 @@ pub fn extract(
                     crops,
                 });
             }
-            let (archive, content, conf) = build_archive(ocred, name)?;
+            let (archive, content, conf) = archive.finish(name)?;
             Ok(Extracted {
                 content,
                 pages: n,
@@ -863,11 +898,19 @@ pub fn extract(
             })
         }
         m if m.starts_with("image/") => {
-            let srcs = decode_pages(bytes, m)?;
-            let n = srcs.len() as i64;
-            let mut ocred = vec![];
-            for (page, s) in (1u32..).zip(srcs) {
-                let s = chosen.sheet(page, s);
+            let mut archive = Archive::new();
+            let mut n = 0;
+            for (page, s) in (1u32..).zip(decode_pages(bytes, m)?) {
+                n = page as i64;
+                let s = match s {
+                    Ok(s) => chosen.sheet(page, s),
+                    // one bad page is no reason to refuse the others
+                    Err(e) if page > 1 => {
+                        notes.push(format!("page {page} could not be read: {e:#}"));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 let (o, img, jpeg) = ocr_page(&s, page, &mut notes);
                 if !known.contains_key(&page)
                     && !chosen.smooth(page)
@@ -875,10 +918,10 @@ pub fn extract(
                 {
                     crops.push((page, c));
                 }
-                ocred.push((o, img, jpeg, None));
+                archive.add(o, img, jpeg, None)?;
             }
-            let thumb = ocred.first().map(|p| make_thumb(&p.1));
-            let (archive, content, conf) = build_archive(ocred, name)?;
+            let thumb = archive.thumb.take();
+            let (archive, content, conf) = archive.finish(name)?;
             Ok(Extracted {
                 content,
                 pages: n,

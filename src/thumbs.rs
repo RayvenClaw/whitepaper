@@ -29,16 +29,8 @@ fn encode(img: &RgbImage) -> Option<Vec<u8>> {
     }
 }
 
-/// Thumbnails were stored without loss before. Makes those smaller that are there, once and without haste.
+/// Thumbnails were stored without loss before. Makes those smaller that are there, without haste.
 pub async fn shrink(st: &AppState) -> Result<()> {
-    const DONE: &str = "thumbs_shrunk";
-    let done: Option<String> = crate::sql::scalar("SELECT value FROM meta WHERE key = ?")
-        .bind(DONE)
-        .fetch_optional(&st.pool)
-        .await?;
-    if done.is_some() {
-        return Ok(());
-    }
     let mut saved = 0u64;
     let mut dir = tokio::fs::read_dir(st.cfg.thumbs_dir()).await?;
     while let Some(entry) = dir.next_entry().await? {
@@ -65,10 +57,6 @@ pub async fn shrink(st: &AppState) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
-    crate::sql::query("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')")
-        .bind(DONE)
-        .execute(&st.pool)
-        .await?;
     if saved > 0 {
         tracing::info!("the thumbnails take {} MB less now", saved >> 20);
     }
@@ -81,7 +69,7 @@ mod tests {
     use std::{io::Cursor, path::Path, sync::Arc};
 
     #[tokio::test]
-    async fn old_thumbnails_become_smaller_once() {
+    async fn old_thumbnails_become_smaller() {
         // a page with grain, as every scan has it
         let img = image::RgbImage::from_fn(500, 700, |x, y| {
             let v = 235 + ((x * 7919 + y * 104_729) % 17) as u8;
@@ -116,9 +104,6 @@ mod tests {
         std::fs::write(&b, "damaged").unwrap();
         shrink(&st).await.unwrap();
         assert_eq!((size(&a), size(&b)), (new.len(), 7));
-        std::fs::write(&a, &old).unwrap();
-        shrink(&st).await.unwrap();
-        assert_eq!(size(&a), old.len(), "it runs only once");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

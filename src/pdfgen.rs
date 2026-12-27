@@ -3,7 +3,7 @@ use crate::ocr::Word;
 use anyhow::{Result, anyhow, bail};
 use image::{DynamicImage, GrayImage, ImageEncoder};
 use lopdf::{
-    Dictionary, Document, Object, Stream, StringFormat,
+    Dictionary, Document, Object, ObjectId, Stream, StringFormat,
     content::{Content, Operation},
     dictionary,
 };
@@ -182,19 +182,36 @@ pub fn read_fax(doc: &Document, s: &Stream, w: u32, h: u32) -> Result<GrayImage>
     GrayImage::from_raw(w, h, px).ok_or_else(|| anyhow!("fax picture of another size"))
 }
 
-pub fn build(pages: &[PdfPage], title: &str) -> Result<Vec<u8>> {
-    let mut doc = Document::with_version("1.5");
-    let pages_id = doc.new_object_id();
-    let font_id = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
-    let mut kids = vec![];
-    for p in pages {
+/// A PDF that gets one page after the other. It keeps them as they are stored, which is little beside a page's pixels: a
+/// scan of a hundred pages unpacked would fill the memory of most servers.
+pub struct Pdf {
+    doc: Document,
+    pages: ObjectId,
+    font: ObjectId,
+    kids: Vec<Object>,
+}
+
+impl Pdf {
+    pub fn new() -> Self {
+        let mut doc = Document::with_version("1.5");
+        let pages = doc.new_object_id();
+        let font = doc.add_object(dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica", "Encoding" => "WinAnsiEncoding" });
+        Pdf {
+            doc,
+            pages,
+            font,
+            kids: vec![],
+        }
+    }
+
+    pub fn add(&mut self, p: &PdfPage) -> Result<()> {
         let (pw, ph) = p.size_pt.unwrap_or((
             p.img.width() as f32 * 72.0 / p.dpi,
             p.img.height() as f32 * 72.0 / p.dpi,
         ));
         let scale_x = pw / p.img.width() as f32;
         let scale_y = ph / p.img.height() as f32;
-        let img_id = doc.add_object(image_stream(p)?);
+        let img = self.doc.add_object(image_stream(p)?);
         let mut ops = vec![
             Operation::new("q", vec![]),
             Operation::new(
@@ -228,27 +245,43 @@ pub fn build(pages: &[PdfPage], title: &str) -> Result<Vec<u8>> {
             ));
         }
         ops.push(Operation::new("ET", vec![]));
-        let mut cs = Stream::new(dictionary! {}, Content { operations: ops }.encode()?);
-        cs.compress()?;
-        let content_id = doc.add_object(cs);
-        let page_id = doc.add_object(dictionary! {
-            "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), pw.into(), ph.into()], "Contents" => content_id,
-            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img_id }, "Font" => dictionary! { "F1" => font_id } },
+        let mut content = Stream::new(dictionary! {}, Content { operations: ops }.encode()?);
+        content.compress()?;
+        let content = self.doc.add_object(content);
+        let page = self.doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => self.pages, "MediaBox" => vec![0.into(), 0.into(), pw.into(), ph.into()], "Contents" => content,
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im0" => img }, "Font" => dictionary! { "F1" => self.font } },
         });
-        kids.push(Object::Reference(page_id));
+        self.kids.push(Object::Reference(page));
+        Ok(())
     }
-    let n = kids.len() as i64;
-    doc.objects.insert(
-        pages_id,
-        Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => kids, "Count" => n }),
-    );
-    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
-    let info = doc.add_object(dictionary! { "Title" => Object::String(cp1252(title), StringFormat::Literal), "Producer" => Object::string_literal("whitepaper") });
-    doc.trailer.set("Root", catalog);
-    doc.trailer.set("Info", info);
-    let mut out = vec![];
-    doc.save_to(&mut out)?;
-    Ok(out)
+
+    pub fn finish(mut self, title: &str) -> Result<Vec<u8>> {
+        let n = self.kids.len() as i64;
+        self.doc.objects.insert(
+            self.pages,
+            Object::Dictionary(
+                dictionary! { "Type" => "Pages", "Kids" => self.kids, "Count" => n },
+            ),
+        );
+        let catalog = self
+            .doc
+            .add_object(dictionary! { "Type" => "Catalog", "Pages" => self.pages });
+        let info = self.doc.add_object(dictionary! { "Title" => Object::String(cp1252(title), StringFormat::Literal), "Producer" => Object::string_literal("whitepaper") });
+        self.doc.trailer.set("Root", catalog);
+        self.doc.trailer.set("Info", info);
+        let mut out = vec![];
+        self.doc.save_to(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// A PDF of these pages.
+#[cfg(test)]
+pub fn build(pages: &[PdfPage], title: &str) -> Result<Vec<u8>> {
+    let mut pdf = Pdf::new();
+    pages.iter().try_for_each(|p| pdf.add(p))?;
+    pdf.finish(title)
 }
 
 #[cfg(test)]

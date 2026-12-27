@@ -10,12 +10,13 @@ paperless-ngx takes and this server refused, and a page that could only be searc
 
 - **Licence**: GPL-3.0-only. The image, the web UI and `--version` say so, and bring the notices of everything that is in them.
 - **Faster**: lists, counts and statistics come from indexes made for them; changes of many documents are one step; thumbnails are a tenth of the size; the web UI is
-  compressed when it is built; the classifier learns with a fraction of the memory.
+  compressed when it is built; scans of many pages and the classifier need a fraction of the memory.
 - **Safer**: changes of many documents, of permissions and of accounts are made completely or not at all; the last superuser cannot be lost; an empty list is never the whole
   trash; the state of the server is for staff; answers about documents are not kept by browsers and proxies; shared files are kept out of search engines.
 - **More compatible**: `POST /api/token/` takes forms; every error is JSON; a changed storage path moves the files of its documents; counts beside labels are of what the user may see.
 - **Right**: dates such as "3. März 2024" and "5. Jänner 2025"; no document from the future; long titles; backups on the days clocks change and after a restart; the classifier no longer
   learns from its own guesses in the inbox; umlauts in the preview of text files.
+- **Complete**: of TIFF files in black and white, which office scanners make, only the first page was read. Now all are, and documents taken in before are read again.
 - **Easier**: a finder for documents, labels, views and pages (Ctrl+K), keyboard shortcuts, *Undo* after deleting, selecting everything a filter finds, a badge when the last backup failed, and
   a page that can be installed.
 - **Mobile app**: gets *Undo* after deleting in the change of the app that is made at the same time; selecting everything a filter finds is there already, and so is a page about the licence.
