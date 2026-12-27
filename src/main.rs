@@ -386,7 +386,11 @@ async fn main() -> Result<()> {
                         Some(p) => Some(std::fs::read_to_string(p)?.trim().to_string()),
                         None => backup::local_passphrase(&st.cfg),
                     };
-                    let rep = backup::verify_archive(&file, pass.as_deref())?;
+                    let rep = backup::verify_archive(
+                        &file,
+                        pass.as_deref(),
+                        &backup::check_dir(&st.cfg),
+                    )?;
                     println!("{}", serde_json::to_string_pretty(&rep)?);
                     anyhow::ensure!(rep.ok, "verification failed");
                 }

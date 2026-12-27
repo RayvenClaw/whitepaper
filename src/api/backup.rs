@@ -167,9 +167,13 @@ pub async fn local_verify(
 ) -> ApiResult<Json<Value>> {
     admin(&u)?;
     let path = local_file(&st, &name).await?;
-    let pass = backup::local_passphrase(&st.cfg);
+    let (pass, dir) = (
+        backup::local_passphrase(&st.cfg),
+        backup::check_dir(&st.cfg),
+    );
     let rep =
-        tokio::task::spawn_blocking(move || backup::verify_archive(&path, pass.as_deref())).await?;
+        tokio::task::spawn_blocking(move || backup::verify_archive(&path, pass.as_deref(), &dir))
+            .await?;
     match rep {
         Ok(r) => Ok(Json(serde_json::to_value(r)?)),
         Err(e) => Ok(Json(json!({"ok": false, "problems": [format!("{e:#}")]}))),

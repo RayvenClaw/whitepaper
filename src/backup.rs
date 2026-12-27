@@ -146,6 +146,11 @@ pub fn secret_dir(cfg: &Config) -> PathBuf {
     cfg.data_dir.join("backup")
 }
 
+/// Where the database of a backup is unpacked to be checked.
+pub fn check_dir(cfg: &Config) -> PathBuf {
+    secret_dir(cfg).join("check")
+}
+
 fn write_secret(cfg: &Config, name: &str, value: &str) -> Result<()> {
     let dir = secret_dir(cfg);
     std::fs::create_dir_all(&dir)?;
@@ -341,12 +346,42 @@ mod rusqlite_lite {
     use anyhow::{Result, bail};
     use std::path::Path;
 
-    /// Returns (document count, latest migration version) after `PRAGMA integrity_check`.
-    pub fn check(path: &Path) -> Result<(i64, Option<i64>)> {
+    /// A stored file of a document: its id, whether it is the archive version, and its name.
+    pub type Stored = (i64, bool, String);
+
+    pub fn open(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
         let c = rusqlite::Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+        c.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(c)
+    }
+
+    /// The files the documents of a database have.
+    pub fn files(path: &Path) -> Result<Vec<Stored>> {
+        let c = open(path)?;
+        let mut q = c.prepare("SELECT id, 0, filename FROM documents WHERE filename != '' UNION ALL SELECT id, 1, archive_filename FROM documents WHERE archive_filename IS NOT NULL")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What such a file is called in another database, which may be newer. `None` if it is not there.
+    pub fn name(c: &rusqlite::Connection, id: i64, archive: bool) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let column = if archive {
+            "archive_filename"
+        } else {
+            "filename"
+        };
+        let q = format!("SELECT {column} FROM documents WHERE id = ?");
+        let name: Option<Option<String>> = c.query_row(&q, [id], |r| r.get(0)).optional()?;
+        Ok(name.flatten().filter(|n| !n.is_empty()))
+    }
+
+    /// Returns (document count, latest migration version) after `PRAGMA integrity_check`.
+    pub fn check(path: &Path) -> Result<(i64, Option<i64>)> {
+        let c = open(path)?;
         let r: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if r != "ok" {
             bail!("database integrity check failed: {r}");
@@ -425,6 +460,109 @@ impl<W: Write> Write for HashingWriter<W> {
     }
 }
 
+/// Reads a file and takes its checksum on the way.
+struct HashingReader<R: Read> {
+    inner: R,
+    sha: Sha256,
+}
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.sha.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+/// Puts a file into the archive, reading it once: the checksum is that of what is stored, whatever happens to the file
+/// meanwhile. `None` if it is gone.
+fn pack<W: Write>(tar: &mut tar::Builder<W>, path: &Path, name: &str) -> Result<Option<FileEntry>> {
+    let file = match std::fs::File::open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        f => f.with_context(|| format!("reading {}", path.display()))?,
+    };
+    let meta = file.metadata()?;
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata(&meta);
+    let mut r = HashingReader {
+        // exactly as long as the header says
+        inner: std::io::BufReader::with_capacity(1 << 17, file)
+            .chain(std::io::repeat(0))
+            .take(meta.len()),
+        sha: Sha256::new(),
+    };
+    tar.append_data(&mut header, name, &mut r)
+        .with_context(|| format!("storing {}", path.display()))?;
+    Ok(Some(FileEntry {
+        path: name.to_string(),
+        size: meta.len(),
+        sha256: crate::enc::hex(r.sha.finalize()),
+    }))
+}
+
+/// Where a stored file is, and what it is called in an archive.
+fn place(cfg: &Config, archive: bool, name: &str) -> (PathBuf, String) {
+    match archive {
+        true => (
+            cfg.archive_dir().join(name),
+            format!("media/documents/archive/{name}"),
+        ),
+        false => (
+            cfg.originals_dir().join(name),
+            format!("media/documents/originals/{name}"),
+        ),
+    }
+}
+
+/// Documents of the copied database without their file: nothing can be restored of them.
+fn lost(cfg: &Config, stage: &Stage) -> Result<Vec<i64>> {
+    let live = rusqlite_lite::open(&cfg.db_path())?;
+    let mut out = vec![];
+    for (id, archive, name) in rusqlite_lite::files(&stage.dir.join("whitepaper.db"))? {
+        if place(cfg, archive, &name).0.exists() {
+            continue;
+        }
+        // it may have got another name since the copy was made, or be deleted
+        if let Some(now) = rusqlite_lite::name(&live, id, archive)?
+            && !place(cfg, archive, &now).0.exists()
+        {
+            out.push(id);
+        }
+    }
+    out.dedup();
+    Ok(out)
+}
+
+/// A file that is removed again unless it is finished.
+struct Unfinished {
+    path: PathBuf,
+    done: bool,
+}
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+const PARTIAL: &str = ".partial";
+
+/// Backups that ended with the server never became one, and take as much space. (One that is being made by the command
+/// line right now is written to.)
+fn sweep(dir: &Path) {
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|e| e > day));
+        if name.starts_with("whitepaper-backup-") && name.ends_with(PARTIAL) && old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 pub struct ArchiveInfo {
     pub path: PathBuf,
     pub size: u64,
@@ -449,17 +587,15 @@ pub fn write_archive(
     include_thumbnails: bool,
 ) -> Result<ArchiveInfo> {
     std::fs::create_dir_all(dest_dir)?;
+    sweep(dest_dir);
     let final_path = dest_dir.join(archive_name(passphrase.is_some()));
-    let tmp = final_path.with_extension(format!(
-        "{}.partial",
-        final_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("tmp")
-    ));
-    let file = std::fs::File::create(&tmp)?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let mut tmp = final_path.clone().into_os_string();
+    tmp.push(PARTIAL);
+    let mut tmp = Unfinished {
+        path: tmp.into(),
+        done: false,
+    };
+    let file = private_file(&tmp.path)?;
     let hw = HashingWriter {
         inner: std::io::BufWriter::new(file),
         sha: Sha256::new(),
@@ -499,26 +635,22 @@ pub fn write_archive(
             .min(4),
     )?;
     let mut tar = tar::Builder::new(enc);
-    tar.follow_symlinks(false);
     // database snapshot first
-    let db_path = stage.dir.join("whitepaper.db");
-    tar.append_path_with_name(&db_path, "whitepaper.db")?;
+    let db = stage.dir.join("whitepaper.db");
+    pack(&mut tar, &db, "whitepaper.db")?.context("the copy of the database is gone")?;
     let mut media = vec![];
     for (path, name) in media_files(cfg, include_thumbnails) {
-        let meta = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        }; // renamed/deleted while we run
-        let sha = file_sha256(&path)?;
-        // hash first, then store: a file changing in between is caught when the archive is verified
-        match tar.append_path_with_name(&path, &name) {
-            Ok(()) => media.push(FileEntry {
-                path: name,
-                size: meta.len(),
-                sha256: sha,
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        media.extend(pack(&mut tar, &path, &name)?);
+    }
+    // a document that got another name while this ran is known by the old one in the copied database
+    let live = rusqlite_lite::open(&cfg.db_path())?;
+    let there: std::collections::HashSet<String> = media.iter().map(|f| f.path.clone()).collect();
+    for (id, archive, old) in rusqlite_lite::files(&db)? {
+        let (_, name) = place(cfg, archive, &old);
+        if !there.contains(&name)
+            && let Some(now) = rusqlite_lite::name(&live, id, archive)?
+        {
+            media.extend(pack(&mut tar, &place(cfg, archive, &now).0, &name)?);
         }
     }
     let manifest = Manifest {
@@ -547,7 +679,8 @@ pub fn write_archive(
     hw.inner.get_ref().sync_all()?;
     let (size, sha) = (hw.n, crate::enc::hex(hw.sha.clone().finalize()));
     drop(hw);
-    std::fs::rename(&tmp, &final_path)?;
+    std::fs::rename(&tmp.path, &final_path)?;
+    tmp.done = true;
     std::fs::write(
         final_path.with_extension(format!(
             "{}.sha256",
@@ -603,8 +736,11 @@ pub struct VerifyReport {
     pub created: String,
 }
 
-/// Read the whole archive, compare every file with the manifest and run `PRAGMA integrity_check` on the database.
-pub fn verify_archive(path: &Path, passphrase: Option<&str>) -> Result<VerifyReport> {
+/// Read the whole archive, compare every file with the manifest and run `PRAGMA integrity_check` on the database, which is
+/// unpacked in `dir` for that: not in the usual place for such files, which may be in memory, nor beside the backup, which
+/// may be encrypted because others can read that place.
+pub fn verify_archive(path: &Path, passphrase: Option<&str>, dir: &Path) -> Result<VerifyReport> {
+    std::fs::create_dir_all(dir)?;
     let mut ar = tar::Archive::new(open_archive_reader(path, passphrase)?);
     let mut seen: std::collections::HashMap<String, (u64, String)> = Default::default();
     let mut manifest: Option<Manifest> = None;
@@ -615,7 +751,7 @@ pub fn verify_archive(path: &Path, passphrase: Option<&str>) -> Result<VerifyRep
             let _ = std::fs::remove_file(&self.0);
         }
     }
-    let tmp = Tmp(std::env::temp_dir().join(format!("wp-verify-{}.db", uuid::Uuid::new_v4())));
+    let tmp = Tmp(dir.join(format!("verify-{}.db", uuid::Uuid::new_v4())));
     let tmp = &tmp.0;
     for e in ar.entries()? {
         let mut e = e?;
@@ -687,18 +823,18 @@ pub fn restore_archive(
     passphrase: Option<&str>,
     force: bool,
 ) -> Result<VerifyReport> {
-    let report = verify_archive(path, passphrase)?;
-    if !report.ok {
-        bail!(
-            "the backup failed verification, nothing was restored:\n  {}",
-            report.problems.join("\n  ")
-        );
-    }
     let (data, media) = (to.join("data"), to.join("media"));
     if has_data(to) && !force {
         bail!(
             "{} already contains data; restore into an empty directory (or pass --force to overwrite)",
             to.display()
+        );
+    }
+    let report = verify_archive(path, passphrase, to)?;
+    if !report.ok {
+        bail!(
+            "the backup failed verification, nothing was restored:\n  {}",
+            report.problems.join("\n  ")
         );
     }
     std::fs::create_dir_all(&data)?;
@@ -1169,15 +1305,24 @@ pub async fn run_backup(st: &AppState, trigger: &str, only: Option<&str>) -> Res
         let stage = stage_database(st).await.context("creating the database snapshot")?;
         if want_local {
             let (cfg, dir, pass, thumbs, keep) = (st.cfg.clone(), PathBuf::from(&s.local.dir), local_passphrase(&st.cfg), s.local.include_thumbnails, s.local.keep_last);
-            let stage_dir = stage.dir.clone();
+            let (stage_dir, work) = (stage.dir.clone(), check_dir(&st.cfg));
             let (db_sha256, documents, schema_version) = (stage.db_sha256.clone(), stage.documents, stage.schema_version);
             let r = tokio::task::spawn_blocking(move || -> Result<Value> {
                 let stage = Stage { dir: stage_dir, db_sha256, documents, schema_version };
                 let info = write_archive(&cfg, &stage, &dir, pass.as_deref(), thumbs)?;
                 std::mem::forget(stage); // the owner removes the staging directory
                 // read it back: a backup that cannot be verified is not a backup
-                let rep = verify_archive(&info.path, pass.as_deref())?;
-                if !rep.ok { bail!("verification failed: {}", rep.problems.join("; ")); }
+                let rep = verify_archive(&info.path, pass.as_deref(), &work);
+                let bad = match &rep {
+                    Ok(r) if r.ok => None,
+                    Ok(r) => Some(r.problems.join("; ")),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                if let Some(why) = bad {
+                    // it would count as one of those to keep
+                    remove_local(&info.path);
+                    bail!("the new backup could not be read back and was removed; earlier ones are still there: {why}");
+                }
                 prune_local(&dir, keep)?;
                 Ok(json!({"target": "local", "ok": true, "file": info.path.file_name().unwrap().to_string_lossy(), "size": info.size, "sha256": info.sha256, "files": info.files, "encrypted": pass.is_some(), "verified": true}))
             })
@@ -1202,12 +1347,16 @@ pub async fn run_backup(st: &AppState, trigger: &str, only: Option<&str>) -> Res
             .await?;
             results.push(r.unwrap_or_else(|e| json!({"target": "pbs", "ok": false, "error": format!("{e:#}")})));
         }
-        anyhow::Ok(())
+        let cfg = st.cfg.clone();
+        tokio::task::spawn_blocking(move || lost(&cfg, &stage)).await?
     }
     .await;
     let ok = results.iter().filter(|r| r["ok"] == true).count();
     let (status, error) = match (&outcome, ok, results.len()) {
         (Err(e), _, _) => ("failed", Some(format!("{e:#}"))),
+        (Ok(lost), n, t) if n == t && t > 0 && !lost.is_empty() => {
+            ("partial", Some(without_file(lost)))
+        }
         (_, n, t) if n == t && t > 0 => ("success", None),
         (_, 0, _) => (
             "failed",
@@ -1245,6 +1394,24 @@ pub async fn run_backup(st: &AppState, trigger: &str, only: Option<&str>) -> Res
     Ok(id)
 }
 
+/// What people are told about documents whose file is gone from the server.
+fn without_file(ids: &[i64]) -> String {
+    let some: Vec<String> = ids.iter().take(20).map(|i| format!("#{i}")).collect();
+    let more = if ids.len() > some.len() { ", …" } else { "" };
+    format!(
+        "Everything that is there was backed up, but the files of {} documents are missing on the server: {}{more}. An earlier backup may have them.",
+        ids.len(),
+        some.join(", ")
+    )
+}
+
+fn remove_local(archive: &Path) {
+    let _ = std::fs::remove_file(archive);
+    let mut sum = archive.to_path_buf().into_os_string();
+    sum.push(".sha256");
+    let _ = std::fs::remove_file(sum);
+}
+
 pub fn prune_local(dir: &Path, keep_last: u32) -> Result<()> {
     if keep_last == 0 {
         return Ok(());
@@ -1252,8 +1419,7 @@ pub fn prune_local(dir: &Path, keep_last: u32) -> Result<()> {
     let mut files = list_local(dir)?;
     files.sort_by(|a, b| b.0.cmp(&a.0)); // newest first (timestamp in the name)
     for (name, _, _) in files.into_iter().skip(keep_last as usize) {
-        let _ = std::fs::remove_file(dir.join(&name));
-        let _ = std::fs::remove_file(dir.join(format!("{name}.sha256")));
+        remove_local(&dir.join(name));
     }
     Ok(())
 }
@@ -1285,7 +1451,10 @@ const INTERRUPTED: &str = "The server was stopped while the backup was running."
 
 pub fn spawn_scheduler(st: AppState) {
     tokio::spawn(async move {
-        // nothing runs yet, so these never ended
+        // nothing runs yet, so these never ended, and what they left is of no use
+        for dir in [check_dir(&st.cfg), secret_dir(&st.cfg).join("stage")] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         let left = crate::sql::query(
             "UPDATE backup_runs SET status = 'failed', finished = ?, error = ? WHERE status = 'running'",
         )
@@ -1568,19 +1737,19 @@ mod tests {
             );
             if pass.is_some() {
                 assert!(
-                    verify_archive(&info.path, None)
+                    verify_archive(&info.path, None, &root)
                         .unwrap_err()
                         .to_string()
                         .contains("passphrase")
                 );
                 assert!(
-                    verify_archive(&info.path, Some("wrong"))
+                    verify_archive(&info.path, Some("wrong"), &root)
                         .unwrap_err()
                         .to_string()
                         .contains("wrong passphrase")
                 );
             }
-            let rep = verify_archive(&info.path, pass).unwrap();
+            let rep = verify_archive(&info.path, pass, &root).unwrap();
             assert!(
                 rep.ok && rep.documents == 3 && rep.files_checked == 6,
                 "{rep:?}"
@@ -1626,6 +1795,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_happens_to_files_during_a_backup_does_no_harm() {
+        let (st, root) = test_state().await;
+        let out = PathBuf::from(settings(&st).await.unwrap().local.dir);
+        std::fs::create_dir_all(&out).unwrap();
+        let now = std::time::SystemTime::now();
+        for (name, hours) in [
+            ("whitepaper-backup-1.tar.zst.partial", 30),
+            ("whitepaper-backup-2.tar.zst.partial", 2),
+        ] {
+            let f = std::fs::File::create(out.join(name)).unwrap();
+            f.set_modified(now - std::time::Duration::from_secs(hours * 3600))
+                .unwrap();
+        }
+
+        // the first gets another name after the database was copied
+        let stage = stage_database(&st).await.unwrap();
+        let files = st.cfg.originals_dir();
+        std::fs::rename(files.join("0000001.txt"), files.join("new.txt")).unwrap();
+        crate::sql::query("UPDATE documents SET filename = 'new.txt' WHERE id = 1")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(lost(&st.cfg, &stage).unwrap(), [0i64; 0]);
+        let info = write_archive(&st.cfg, &stage, &out, None, true).unwrap();
+        let to = root.join("restored");
+        restore_archive(&info.path, &to, None, false).unwrap();
+        for (_, archive, name) in rusqlite_lite::files(&to.join("data/whitepaper.db")).unwrap() {
+            let restored = to.join(place(&st.cfg, archive, &name).1);
+            assert!(restored.exists(), "{name} is missing");
+        }
+        assert_eq!(
+            to.read_dir().unwrap().count(),
+            2,
+            "data and media, and no copy that was checked"
+        );
+        let left = |end: &str| {
+            let names = out.read_dir().unwrap().flatten().map(|e| e.file_name());
+            names.filter(|n| n.to_string_lossy().ends_with(end)).count()
+        };
+        assert_eq!(
+            left(PARTIAL),
+            1,
+            "only the one that may still be written to"
+        );
+
+        // a file that is gone altogether is no reason to have no backup, but somebody has to know
+        let run = async || {
+            run_backup(&st, "manual", None).await.unwrap();
+            runs(&st, 1).await.unwrap().remove(0)
+        };
+        assert_eq!(run().await["status"], "success");
+        std::fs::remove_file(files.join("0000003.txt")).unwrap();
+        // two of the same second would have the same name
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let r = run().await;
+        assert_eq!(
+            (&r["status"], &r["targets"][0]["ok"]),
+            (&json!("partial"), &json!(true))
+        );
+        assert!(
+            r["error"]
+                .as_str()
+                .unwrap()
+                .contains("missing on the server: #3."),
+            "{r}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn damaged_archive_is_detected_and_retention_prunes() {
         let (st, root) = test_state().await;
         let out = root.join("out");
@@ -1636,7 +1875,7 @@ mod tests {
         let mid = b.len() / 2;
         b[mid] ^= 0xff;
         std::fs::write(&info.path, b).unwrap();
-        let r = verify_archive(&info.path, None);
+        let r = verify_archive(&info.path, None, &root);
         assert!(r.is_err() || !r.unwrap().ok, "corruption must not verify");
         // retention keeps the newest N archives (names carry the timestamp) and removes their checksum files
         for i in 1..=5 {
