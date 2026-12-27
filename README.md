@@ -267,6 +267,8 @@ PAPERLESS_DATA_DIR=/restore/data PAPERLESS_MEDIA_ROOT=/restore/media whitepaper 
 
 ## Licence
 
+Copyright © 2026 RayvenClaw
+
 whitepaper, that is the server, its web UI and the app, is free software: you may use, share and change it under the terms of the
 [GNU General Public License, version 3](LICENSE) (GPL-3.0-only). It comes with no warranty.
 

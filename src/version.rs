@@ -35,7 +35,7 @@ pub fn long() -> &'static str {
         .map(|s| format!("\nSource code: {s}"))
         .unwrap_or_default();
     TEXT.get_or_init(|| format!(
-        "{VERSION}{build}\nLicence: GNU General Public License, version 3 <https://gnu.org/licenses/gpl-3.0.html>.\nThis is free software: you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.{source}"
+        "{VERSION}{build}\nCopyright (C) 2026 RayvenClaw\nLicence: GNU General Public License, version 3 <https://gnu.org/licenses/gpl-3.0.html>.\nThis is free software: you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.{source}"
     ))
 }
 
