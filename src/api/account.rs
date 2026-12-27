@@ -2,11 +2,13 @@
 use crate::api::extract::{Json, Path};
 use crate::{
     auth::{self, AuthUser},
+    client::Client,
     error::{ApiError, ApiResult},
     mfa,
     state::AppState,
 };
 use axum::{
+    Extension,
     extract::State,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -39,14 +41,6 @@ pub fn validate_new_password(pw: &str, username: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn client_ip(h: &HeaderMap) -> String {
-    h.get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
-}
-
 fn cookie_header(key: &str, max_age: i64, headers: &HeaderMap) -> HeaderValue {
     let secure = headers
         .get("x-forwarded-proto")
@@ -59,7 +53,7 @@ fn cookie_header(key: &str, max_age: i64, headers: &HeaderMap) -> HeaderValue {
 }
 
 /// Shared credential check for `/api/token/` and `/api/auth/login/`: password, throttling and second factor.
-pub async fn check_credentials(st: &AppState, headers: &HeaderMap, b: &Value) -> ApiResult<i64> {
+pub async fn check_credentials(st: &AppState, from: &Client, b: &Value) -> ApiResult<i64> {
     let (Some(un), Some(pw)) = (b["username"].as_str(), b["password"].as_str()) else {
         let mut m = serde_json::Map::new();
         for f in ["username", "password"] {
@@ -78,7 +72,7 @@ pub async fn check_credentials(st: &AppState, headers: &HeaderMap, b: &Value) ->
     let uid = auth::authenticate_password(&st.pool, un, pw).await?;
     let Some(uid) = uid else {
         // one parseable line per failure, for fail2ban-style tooling
-        tracing::warn!(target: "whitepaper::auth", "failed login for user {un:?} from {}", client_ip(headers));
+        tracing::warn!(target: "whitepaper::auth", "failed login for user {un:?} from {}", from.0);
         return Err(ApiError::Fields(
             json!({"non_field_errors": ["Unable to log in with provided credentials."]}),
         ));
@@ -91,7 +85,7 @@ pub async fn check_credentials(st: &AppState, headers: &HeaderMap, b: &Value) ->
         };
         if !mfa::verify_login(&st.pool, uid, code).await? {
             auth::record_login(un, false);
-            tracing::warn!(target: "whitepaper::auth", "failed second factor for user {un:?} from {}", client_ip(headers));
+            tracing::warn!(target: "whitepaper::auth", "failed second factor for user {un:?} from {}", from.0);
             return Err(ApiError::Fields(
                 json!({"non_field_errors": ["Invalid MFA code"]}),
             ));
@@ -127,15 +121,16 @@ pub async fn confirm_password(
 
 pub async fn login(
     State(st): State<AppState>,
+    Extension(from): Extension<Client>,
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
-    let uid = check_credentials(&st, &headers, &b).await?;
+    let uid = check_credentials(&st, &from, &b).await?;
     let ua = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let key = auth::create_session(&st.pool, uid, ua, &client_ip(&headers)).await?;
+    let key = auth::create_session(&st.pool, uid, ua, &from.0).await?;
     let mut resp = Json(json!({"success": true, "user_id": uid})).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,

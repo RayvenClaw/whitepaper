@@ -335,7 +335,11 @@ pub struct Summary {
     pub problems: Vec<String>,
 }
 
-const UNSUPPORTED: [(&str, &str); 3] = [
+const UNSUPPORTED: [(&str, &str); 4] = [
+    (
+        "socialaccount.socialaccount",
+        "sign-ins with other services",
+    ),
     ("documents.workflow", "workflows"),
     ("paperless_mail.mailaccount", "mail accounts"),
     ("paperless_mail.mailrule", "mail rules"),
@@ -1141,6 +1145,17 @@ pub async fn run(
         report.warnings.push(
             "tags inside other tags are now next to them, whitepaper has no nested tags".into(),
         );
+    }
+    // their secrets are encrypted with a key of the other server
+    let codes: HashSet<i64> = by_model("mfa.authenticator")
+        .filter_map(|r| user(fields(r), "user"))
+        .filter(|u| new_users.contains(u))
+        .collect();
+    if !codes.is_empty() {
+        report.warnings.push(format!(
+            "{} of the new accounts had two-factor authentication. It has to be set up again under Settings, Security; until then the password alone is enough",
+            codes.len()
+        ));
     }
     for (m, name) in UNSUPPORTED {
         let n = by_model(m).count();

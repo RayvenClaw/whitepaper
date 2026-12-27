@@ -282,6 +282,11 @@ impl FromRequestParts<AppState> for AuthUser {
                         ));
                     }
                     let uid = authenticate_password(&state.pool, u, p).await?;
+                    if uid.is_none() {
+                        let from = parts.extensions.get::<crate::client::Client>();
+                        let from = from.map_or("", |c| &c.0);
+                        tracing::warn!(target: "whitepaper::auth", "failed login for user {u:?} from {from}");
+                    }
                     // basic auth cannot carry a second factor: accounts with 2FA must use a token
                     match uid {
                         Some(id) if crate::mfa::is_enabled(&state.pool, id).await? => {

@@ -22,3 +22,11 @@ New and changed usernames SHALL have 1 to 150 letters, digits and `@.+-_`, as in
 #### Scenario: Ordinary user
 - **WHEN** an account that is neither asks for it
 - **THEN** the answer is 403
+
+### Requirement: Failed sign-ins in the log
+Every failed sign-in, with a password or Basic authentication, SHALL be logged in one line with the username and the address of the client, without colour codes when the log is no terminal.
+`X-Forwarded-For` SHALL count only from a private address, and of it only the last address that is not private.
+
+#### Scenario: Made-up address
+- **WHEN** a client sends `X-Forwarded-For: 1.2.3.4` through a reverse proxy, which adds the address it sees
+- **THEN** the log has the address the proxy saw

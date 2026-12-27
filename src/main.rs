@@ -6,6 +6,7 @@ mod auth;
 mod backup;
 mod classifier;
 mod clean;
+mod client;
 // the app has it too; one source, so that a letter looks the same from both
 #[path = "../mobile/core/src/compose.rs"]
 mod compose;
@@ -56,7 +57,7 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use state::AppState;
-use std::sync::Arc;
+use std::{io::IsTerminal, net::SocketAddr, sync::Arc};
 use tower::Layer;
 use tower_http::compression::CompressionLayer;
 
@@ -258,6 +259,8 @@ fn rewrite_slash(mut req: Request) -> Request {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        // colours are for people at a terminal; in a log they stand in the way of whatever reads it
+        .with_ansi(std::io::stdout().is_terminal())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,sqlx=warn".into()),
@@ -314,7 +317,7 @@ async fn main() -> Result<()> {
             );
             let general = axum::serve(
                 listener,
-                axum::ServiceExt::<Request>::into_make_service(app),
+                axum::ServiceExt::<Request>::into_make_service_with_connect_info::<SocketAddr>(app),
             )
             .with_graceful_shutdown(shutdown_signal());
             let inside = axum::serve(inside, to_phones(phone::guarded(api::router(st.clone()))))

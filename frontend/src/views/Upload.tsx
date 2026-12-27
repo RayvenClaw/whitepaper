@@ -4,7 +4,7 @@ import { CropProposals } from "../crops";
 import { type About, prefs } from "../prefs";
 import { can, me } from "../session";
 import { Head, Link } from "../ui";
-import { upload, uploads } from "../uploads";
+import { progress, upload, uploads } from "../uploads";
 
 /** So that nobody has to open it to see that something is set. */
 const summary = (a: About) => {
@@ -17,6 +17,7 @@ export default function Upload() {
   const input = useRef<HTMLInputElement>(null);
   const [about, setAbout] = useState(prefs().upload);
   const [title, setTitle] = useState("");
+  const p = progress();
   const pick = (list: FileList | null) => {
     if (!list?.length) return;
     void upload([...list], about, title.trim());
@@ -84,6 +85,12 @@ export default function Upload() {
           }}
         />
       </div>
+      {p.all > 1 && (
+        <p class="progress" role="status">
+          {p.ended} of {p.all} done{p.sending && ". Keep this window open until all are sent."}
+          <progress max={p.all} value={p.ended} aria-label="Files done" />
+        </p>
+      )}
       <ul class="uploads">
         {uploads.value.map((it) => (
           <li key={it.id}>

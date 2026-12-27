@@ -44,3 +44,10 @@ Browsers that can SHALL be able to install the web UI, with its icon and a windo
 #### Scenario: Tablet
 - **WHEN** somebody adds the page to the home screen
 - **THEN** it opens without the browser's bars
+
+### Requirement: Many uploads
+Files SHALL be sent a few at a time, with how many are done, and the browser SHALL ask before the window is closed while some are not sent.
+
+#### Scenario: Two hundred files
+- **WHEN** 200 files are dropped on the page
+- **THEN** three are sent at a time, and the page says how many of the 200 are done

@@ -12,8 +12,10 @@
 - [x] 2.5 Thumbnails with loss, old ones made smaller; verify: unit tests, sizes of eleven documents before and after
 - [x] 3.1 Errors as JSON, forms at `/api/token/`, caching rules; verify: API tests
 - [x] 3.2 Guards for the last superuser, usernames, the status page and suggestions; verify: API tests
+- [x] 3.4 Addresses in the log of failed sign-ins; verify: unit test, a server behind Docker's network
 - [x] 3.3 Backups on the days clocks change and after a restart; verify: unit tests
 - [x] 4.1 Finder, shortcuts, undo, selecting everything; verify: browser test
 - [x] 4.2 Files by address, compressed when built; verify: unit test, browser test
 - [x] 4.3 Installable, About; verify: browser test
+- [x] 4.4 Uploads a few at a time; verify: browser test
 - [x] 5.1 Licence and notices in the image and the web UI; verify: smoke test, `cargo deny`, `licences.test.ts`

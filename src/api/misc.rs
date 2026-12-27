@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 pub async fn token(
     State(st): State<AppState>,
     inside: Option<Extension<crate::phone::PhoneKey>>,
-    headers: HeaderMap,
+    Extension(from): Extension<crate::client::Client>,
     Fields(b): Fields,
 ) -> ApiResult<Json<Value>> {
     // The app signs in over mutual TLS where it can (src/phone.rs), and its token is then good for its key alone.
@@ -36,7 +36,7 @@ pub async fn token(
         ),
         _ => None,
     };
-    let uid = super::account::check_credentials(&st, &headers, &b).await?;
+    let uid = super::account::check_credentials(&st, &from, &b).await?;
     if let Some(key) = phone {
         let server = crate::phone::server_fingerprint(&st.cfg)?;
         let name = b["phone"]["name"].as_str().unwrap_or("Phone");
@@ -1470,18 +1470,22 @@ fn task_filters(u: &AuthUser, p: &Params, ver: u32) -> Qb {
     if !u.is_staff && !u.is_superuser {
         qb.push("(owner_id IS NULL OR owner_id = ?)", vec![Bind::Int(u.id)]);
     }
-    if let Some(v) = p.get1("task_id") {
-        qb.push("task_id = ?", vec![Bind::Text(v.into())]);
-    }
     // given more than once: any of them
-    let status: Vec<Bind> = p
-        .iter()
-        .filter(|(k, _)| k == "status")
-        .map(|(_, v)| Bind::Text(v.to_uppercase()))
-        .collect();
-    if !status.is_empty() {
-        let ph = vec!["?"; status.len()].join(",");
-        qb.push(format!("status IN ({ph})"), status);
+    for key in ["task_id", "status"] {
+        let any: Vec<String> = p
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| match key {
+                "status" => v.to_uppercase(),
+                _ => v.clone(),
+            })
+            .collect();
+        if !any.is_empty() {
+            qb.push(
+                format!("{key} {IN_IDS}"),
+                vec![Bind::Text(json!(any).to_string())],
+            );
+        }
     }
     if let Some(v) = p.get1("is_complete") {
         qb.push(

@@ -13,6 +13,7 @@ pub mod util;
 
 use crate::{
     auth::AuthUser,
+    client::Client,
     error::{ApiError, ApiResult},
     state::AppState,
 };
@@ -57,6 +58,8 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
         return r;
     }
     req.extensions_mut().insert(ApiVersion(ver));
+    let from = Client::of(req.extensions(), req.headers());
+    req.extensions_mut().insert(from);
     let asked = (req.method().clone(), req.uri().clone());
     let started = std::time::Instant::now();
     let mut resp = next.run(req).await;
@@ -916,6 +919,8 @@ mod tests {
             ("", 5),
             ("status=failure", 1),
             ("status=failure&status=revoked", 2),
+            ("task_id=PENDING&task_id=SUCCESS&task_id=none", 2),
+            ("task_id=PENDING&task_id=SUCCESS&status=success", 1),
             ("is_complete=false", 2),
         ] {
             let uri = format!("/api/tasks/?{q}");

@@ -124,6 +124,9 @@ its files (media volume). Mail rules and workflows are not imported, and nested 
 `MTLS_PORT`, `MTLS_ADDRESS`, `MTLS_BIND_ADDR`, `ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_LANGUAGE` (e.g. `deu+eng`), `FILENAME_FORMAT`, `TASK_WORKERS`,
 `PDFIUM_LIB`, `BACKUP_DIR`, `BACKUP_PBS_REPOSITORY`, `BACKUP_PBS_FINGERPRINT`, `BACKUP_PBS_PASSWORD[_FILE]`, `BACKUP_PASSPHRASE[_FILE]`, `CONSUMER_RECURSIVE`, `CONSUMER_SUBDIRS_AS_TAGS`, `CONSUMER_IGNORE_PATTERNS`, `EMPTY_TRASH_DELAY`. Invalid values fail startup with a precise message.
 
+Failed sign-ins are logged one per line (`failed login for user "…" from <address>`), for tools such as fail2ban. The address is that of the connection; what `X-Forwarded-For`
+says counts only if the connection comes from a private address, as with a reverse proxy beside whitepaper.
+
 Administrators change some of it in the web UI, under **Settings → Server**: when text is read and in which languages, file names, the watched folder, how long
 the trash is kept, and the name of the archive. That takes effect at once, without a restart, and goes before the environment variables until it is taken back there.
 
