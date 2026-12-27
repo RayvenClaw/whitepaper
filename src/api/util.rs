@@ -358,6 +358,46 @@ pub fn text_in(field: &str, v: &Value) -> ApiResult<String> {
     }
 }
 
+/// The number of an object in a request: 5, or "5" as some clients send it.
+fn number(v: &Value) -> Option<i64> {
+    match v {
+        Value::String(s) => s.parse().ok(),
+        v => v.as_i64(),
+    }
+}
+
+/// The number of an object, or `null` for none. Anything else is refused: taken for none it would take away what is there.
+pub fn id_in(field: &str, v: &Value) -> ApiResult<Option<i64>> {
+    match v {
+        Value::Null => Ok(None),
+        v => number(v)
+            .map(Some)
+            .ok_or_else(|| ApiError::field(field, "Incorrect type. Expected pk value.")),
+    }
+}
+
+/// Numbers of objects. One that is none makes the list a wrong one, not a shorter one.
+pub fn ids_in(field: &str, v: &Value) -> ApiResult<Vec<i64>> {
+    v.as_array()
+        .ok_or_else(|| ApiError::field(field, "Expected a list of items."))?
+        .iter()
+        .map(|v| number(v).ok_or_else(|| ApiError::field(field, "A valid integer is required.")))
+        .collect()
+}
+
+/// Yes or no, in the ways clients write it. `None` if the request says nothing about it.
+pub fn flag_in(field: &str, v: &Value) -> ApiResult<Option<bool>> {
+    match v {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(*b)),
+        Value::String(s) if s.eq_ignore_ascii_case("true") => Ok(Some(true)),
+        Value::String(s) if s.eq_ignore_ascii_case("false") => Ok(Some(false)),
+        v if *v == 1 => Ok(Some(true)),
+        v if *v == 0 => Ok(Some(false)),
+        _ => Err(ApiError::field(field, "Must be a valid boolean.")),
+    }
+}
+
 /// A name from a request, which cannot be blank.
 pub fn name_in(v: &Value) -> ApiResult<String> {
     match text_in("name", v)?.trim() {
@@ -369,15 +409,9 @@ pub fn name_in(v: &Value) -> ApiResult<String> {
 /// Who is to own something. Only `null` means nobody: what nobody owns is seen by everybody, so anything that is no user is
 /// refused and not taken for that.
 pub async fn owner_in(pool: &crate::sql::Pool, v: &Value) -> ApiResult<Option<i64>> {
-    let id = match v {
-        Value::Null => return Ok(None),
-        Value::String(s) => s.parse().ok(),
-        v => v.as_i64(),
-    };
-    let id: i64 =
-        id.ok_or_else(|| ApiError::field("owner", "Incorrect type. Expected pk value."))?;
-    known(pool, "owner", "users", &[id]).await?;
-    Ok(Some(id))
+    let id = id_in("owner", v)?;
+    known(pool, "owner", "users", id.as_slice()).await?;
+    Ok(id)
 }
 
 async fn known(pool: &crate::sql::Pool, field: &str, table: &str, ids: &[i64]) -> ApiResult<()> {
@@ -413,10 +447,7 @@ fn shares(sp: &Value) -> ApiResult<Shares> {
                 Value::Null => vec![],
                 Value::Array(a) => a
                     .iter()
-                    .map(|v| match v {
-                        Value::String(s) => s.parse().ok(),
-                        v => v.as_i64(),
-                    })
+                    .map(number)
                     .collect::<Option<Vec<i64>>>()
                     .ok_or_else(|| wrong("A valid integer is required."))?,
                 _ => return Err(wrong("Expected a list of items.")),

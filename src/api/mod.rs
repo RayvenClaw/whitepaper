@@ -2803,6 +2803,131 @@ mod tests {
         assert!(d["owner"].is_null());
     }
 
+    /// A value of the wrong kind was taken for none, and none takes away what is there.
+    #[tokio::test]
+    async fn values_of_the_wrong_kind_take_nothing_away() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        document(&st, 1, None, "text/plain", "text").await;
+        document(&st, 2, None, "text/plain", "text").await;
+        for q in [
+            "INSERT INTO correspondents (id, name) VALUES (1, 'A'), (2, 'B')",
+            "INSERT INTO tags (id, name, is_inbox_tag) VALUES (1, 'a', 0), (2, 'b', 0), (3, 'Inbox', 1), (4, 'Later', 1)",
+            "UPDATE documents SET correspondent_id = 1",
+            "INSERT INTO document_tags (document_id, tag_id) VALUES (1, 1), (1, 3)",
+        ] {
+            crate::sql::query(q).execute(&st.pool).await.unwrap();
+        }
+        let send = async |method: &str, uri: &str, b: Value| {
+            let (s, _, j) = call(&app, method, uri, Some(&t), Some(b), None).await;
+            (s, j)
+        };
+        let bulk = async |docs: Value, method: &str, p: Value| {
+            let b = json!({"documents": docs, "method": method, "parameters": p});
+            send("POST", "/api/documents/bulk_edit/", b).await
+        };
+        for (docs, method, p) in [
+            (
+                json!([1]),
+                "set_correspondent",
+                json!({"correspondent": "x"}),
+            ),
+            (
+                json!([1]),
+                "set_correspondent",
+                json!({"correspondent": [2]}),
+            ),
+            (json!([1]), "set_correspondent", json!({})),
+            (json!([1]), "set_correspondent", json!("x")),
+            (json!([1]), "add_tag", json!({"tag": "x"})),
+            (
+                json!([1]),
+                "modify_tags",
+                json!({"add_tags": [2, null], "remove_tags": [1]}),
+            ),
+            (json!([1]), "modify_tags", json!({"add_tags": 2})),
+            (
+                json!([1]),
+                "modify_custom_fields",
+                json!({"add_custom_fields": {"x": 1}}),
+            ),
+            (json!(["x"]), "delete", json!({})),
+            (json!(true), "delete", json!({})),
+            (json!([1]), "delete_pages", json!({"pages": [1, "x"]})),
+            (json!([1, 2]), "merge", json!({"delete_originals": "maybe"})),
+        ] {
+            let (s, j) = bulk(docs.clone(), method, p.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{method} {docs} {p}: {j}");
+        }
+        for b in [
+            json!({"tags": [2, "x"]}),
+            json!({"tags": [null]}),
+            json!({"created": 20250102}),
+            json!({"archive_serial_number": -1}),
+            json!({"remove_inbox_tags": "maybe"}),
+        ] {
+            let (s, j) = send("PATCH", "/api/documents/1/", b.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{b}: {j}");
+        }
+        let trash = async |b: Value| send("POST", "/api/trash/", b).await.0;
+        bulk(json!([2]), "delete", json!({})).await;
+        for docs in [json!(null), json!("x"), json!([null])] {
+            let b = json!({"action": "empty", "documents": docs});
+            assert_eq!(trash(b).await, StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            trash(json!({"action": "restore", "documents": ["2"]})).await,
+            StatusCode::OK
+        );
+        send("POST", "/api/ui_settings/", json!({"settings": {"a": 1}})).await;
+        let (s, _) = send("POST", "/api/ui_settings/", json!({"settings": 5})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let get = async |u: &str| call(&app, "GET", u, Some(&t), None, None).await.2;
+        assert_eq!(get("/api/ui_settings/").await["settings"]["a"], 1);
+        let d = get("/api/documents/1/").await;
+        assert_eq!(
+            (&d["correspondent"], &d["tags"]),
+            (&json!(1), &json!([1, 3]))
+        );
+
+        // numbers as text are numbers, as with paperless-ngx
+        let (s, _) = bulk(
+            json!(["1"]),
+            "set_correspondent",
+            json!({"correspondent": "2"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        // checked: inbox tags go, except one that is just added
+        let b = json!({"tags": ["2", 3, 4], "remove_inbox_tags": true});
+        let (_, d) = send("PATCH", "/api/documents/1/", b).await;
+        assert_eq!(
+            (&d["correspondent"], &d["tags"]),
+            (&json!(2), &json!([2, 4]))
+        );
+
+        // whoever cannot make superusers cannot do so in another way of writing either
+        let all = json!(["view_user", "change_user", "add_user"]);
+        let (_, meg) = account(&app, &t, "meg", all).await;
+        let (ann, _) = account(&app, &t, "ann", json!([])).await;
+        let uri = format!("/api/users/{ann}/");
+        for on in [json!(true), json!("true"), json!(1)] {
+            let b = Some(json!({"is_superuser": on}));
+            let (s, _, _) = call(&app, "PATCH", &uri, Some(&meg), b, None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{on}");
+        }
+        let (s, j) = send("PATCH", &uri, json!({"is_active": "false", "email": null})).await;
+        assert_eq!((s, &j["is_active"]), (StatusCode::OK, &json!(false)));
+        for b in [
+            json!({"is_active": "no"}),
+            json!({"groups": "x"}),
+            json!({"username": 5}),
+            json!({"first_name": [1]}),
+        ] {
+            assert_eq!(send("PATCH", &uri, b).await.0, StatusCode::BAD_REQUEST);
+        }
+    }
+
     #[tokio::test]
     async fn slips_in_options_permissions_and_templates_are_said() {
         let (app, st, _d) = app().await;

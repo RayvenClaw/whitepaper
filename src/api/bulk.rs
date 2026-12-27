@@ -19,18 +19,31 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-fn ints(v: &Value) -> Vec<i64> {
+/// Numbers that may be left out.
+fn some_ids(field: &str, v: &Value) -> ApiResult<Vec<i64>> {
     match v {
-        Value::Array(a) => a.iter().filter_map(|x| x.as_i64()).collect(),
-        Value::Number(n) => n.as_i64().into_iter().collect(),
-        _ => vec![],
+        Value::Null => Ok(vec![]),
+        v => ids_in(field, v),
     }
+}
+
+/// What one parameter of a bulk operation says, which cannot be left out: it would mean "none" for all documents.
+fn param<'a>(params: &'a Value, key: &str) -> ApiResult<&'a Value> {
+    params
+        .get(key)
+        .ok_or_else(|| ApiError::bad(format!("{key} not specified")))
 }
 
 /// Resolve the document selection of a bulk request: explicit `documents`, or `all` (+ `filters`) minus
 /// `excluded_documents` (paperless-ngx 3.x `DocumentSelectionSerializer`).
 pub async fn resolve_selection(st: &AppState, u: &AuthUser, b: &Value) -> ApiResult<Vec<i64>> {
-    if b["all"].as_bool().unwrap_or(false) {
+    if flag_in("all", &b["all"])? == Some(true) {
+        if !b["filters"].is_object() && !b["filters"].is_null() {
+            return Err(ApiError::field(
+                "filters",
+                "Expected a dictionary of items.",
+            ));
+        }
         let mut params: Params = vec![];
         if let Some(f) = b["filters"].as_object() {
             for (k, v) in f {
@@ -58,7 +71,7 @@ pub async fn resolve_selection(st: &AppState, u: &AuthUser, b: &Value) -> ApiRes
                 vec![Bind::Text(q.clone())],
             );
         }
-        let excluded: Vec<i64> = ints(&b["excluded_documents"]);
+        let excluded: Vec<i64> = some_ids("excluded_documents", &b["excluded_documents"])?;
         if !excluded.is_empty() {
             qb.in_list("d.id", &excluded, true);
         }
@@ -79,12 +92,14 @@ pub async fn resolve_selection(st: &AppState, u: &AuthUser, b: &Value) -> ApiRes
             json!({"non_field_errors": ["excluded_documents is only supported when all is true."]}),
         ));
     }
-    let docs = ints(&b["documents"]);
-    if b.get("documents").is_none() {
-        return Err(ApiError::Fields(
-            json!({"non_field_errors": ["documents is required unless all is true."]}),
-        ));
-    }
+    let docs = match b.get("documents") {
+        Some(d) => ids_in("documents", d)?,
+        None => {
+            return Err(ApiError::Fields(
+                json!({"non_field_errors": ["documents is required unless all is true."]}),
+            ));
+        }
+    };
     let known: i64 = crate::sql::scalar(format!(
         "SELECT count(*) FROM documents d WHERE d.id {IN_IDS} AND {}",
         u.visible("document", "d")
@@ -138,7 +153,16 @@ pub async fn bulk_edit(
     // the app changes labels this way; permissions, merging and the like are not for the phone port
     crate::phone::only_inside(&phone, method != "modify_tags")?;
     let docs = resolve_selection(&st, &u, &b).await?;
-    let params = b.get("parameters").cloned().unwrap_or_else(|| json!({}));
+    let params = match &b["parameters"] {
+        Value::Null => json!({}),
+        p if p.is_object() => p.clone(),
+        _ => {
+            return Err(ApiError::field(
+                "parameters",
+                "Expected a dictionary of items.",
+            ));
+        }
+    };
     let r = execute(&st, &u, method, docs, params).await?;
     finish(
         &st,
@@ -216,8 +240,20 @@ pub async fn execute(
     u: &AuthUser,
     method: &str,
     docs: Vec<i64>,
-    params: Value,
+    mut params: Value,
 ) -> ApiResult<Value> {
+    // from here on these are yes or no
+    for key in [
+        "delete_originals",
+        "delete_original",
+        "update_document",
+        "include_metadata",
+        "merge",
+    ] {
+        if let Some(v) = params.get(key) {
+            params[key] = flag_in(key, v)?.into();
+        }
+    }
     let st = st.clone();
     let u = u.clone();
     if docs.is_empty() && method != "delete" {
@@ -266,7 +302,7 @@ pub async fn execute(
                 "set_document_type" => ("document_type", "document_types"),
                 _ => ("storage_path", "storage_paths"),
             };
-            let val = params.get(key).and_then(|v| v.as_i64());
+            let val = id_in(key, param(&params, key)?)?;
             if let Some(v) = val {
                 exist(&mut tx, table, &[v]).await?;
             }
@@ -280,9 +316,18 @@ pub async fn execute(
         }
         "add_tag" | "remove_tag" | "modify_tags" => {
             let (add, rem) = match method {
-                "add_tag" => (ints(&params["tag"]), vec![]),
-                "remove_tag" => (vec![], ints(&params["tag"])),
-                _ => (ints(&params["add_tags"]), ints(&params["remove_tags"])),
+                "modify_tags" => (
+                    some_ids("add_tags", &params["add_tags"])?,
+                    some_ids("remove_tags", &params["remove_tags"])?,
+                ),
+                _ => {
+                    let tag = id_in("tag", param(&params, "tag")?)?
+                        .ok_or_else(|| ApiError::field("tag", "This field may not be null."))?;
+                    match method {
+                        "add_tag" => (vec![tag], vec![]),
+                        _ => (vec![], vec![tag]),
+                    }
+                }
             };
             exist(&mut tx, "tags", &add).await?;
             crate::sql::query("INSERT OR IGNORE INTO document_tags (document_id, tag_id) SELECT d.value, t.value FROM json_each(?) d, json_each(?) t")
@@ -300,15 +345,14 @@ pub async fn execute(
         }
         "modify_custom_fields" => {
             let add: Vec<(i64, Value)> = match &params["add_custom_fields"] {
-                Value::Array(a) => a
-                    .iter()
-                    .filter_map(|x| x.as_i64().map(|i| (i, Value::Null)))
-                    .collect(),
                 Value::Object(o) => o
                     .iter()
-                    .filter_map(|(k, v)| k.parse::<i64>().ok().map(|i| (i, v.clone())))
+                    .map(|(k, v)| Ok((ids_in("add_custom_fields", &json!([k]))?[0], v.clone())))
+                    .collect::<ApiResult<_>>()?,
+                ids => some_ids("add_custom_fields", ids)?
+                    .into_iter()
+                    .map(|i| (i, Value::Null))
                     .collect(),
-                _ => vec![],
             };
             for (f, v) in &add {
                 let ft: Option<String> =
@@ -325,7 +369,10 @@ pub async fn execute(
                 "DELETE FROM custom_field_instances WHERE document_id {IN_IDS} AND field_id {IN_IDS}"
             ))
             .bind(&list)
-            .bind(id_list(&ints(&params["remove_custom_fields"])))
+            .bind(id_list(&some_ids(
+                "remove_custom_fields",
+                &params["remove_custom_fields"],
+            )?))
             .execute(&mut *tx)
             .await?;
         }
@@ -447,10 +494,16 @@ pub async fn bulk_download(
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
     u.require("view_document")?;
-    let docs = ints(&b["documents"]);
-    let content = b["content"].as_str().unwrap_or("archive");
+    let docs = ids_in("documents", &b["documents"])?;
+    let content = match &b["content"] {
+        Value::Null => "archive",
+        c => c
+            .as_str()
+            .filter(|c| ["archive", "originals", "both"].contains(c))
+            .ok_or_else(|| ApiError::field("content", &format!("{c} is not a valid choice.")))?,
+    };
     let deflate = b["compression"] == "deflated";
-    let follow = b["follow_formatting"].as_bool().unwrap_or(false);
+    let follow = flag_in("follow_formatting", &b["follow_formatting"])? == Some(true);
     let (want_arch, want_orig) = match content {
         "originals" => (false, true),
         "both" => (true, true),

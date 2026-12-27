@@ -1,5 +1,6 @@
 //! PDF page operations on stored files: rotate, delete_pages, merge, split (pure Rust, lopdf).
 use crate::{
+    api::util::{id_in, ids_in},
     auth::AuthUser,
     error::{ApiError, ApiResult},
     pdfgen,
@@ -51,14 +52,12 @@ fn source_pdf(f: &DocFiles) -> ApiResult<std::path::PathBuf> {
     }
 }
 
-fn page_list(v: &Value) -> Vec<u32> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_u64().map(|n| n as u32))
-                .collect()
-        })
-        .unwrap_or_default()
+fn page_list(v: &Value) -> ApiResult<Vec<u32>> {
+    let wrong = || ApiError::field("pages", "Pages are numbers from 1.");
+    ids_in("pages", v)?
+        .into_iter()
+        .map(|n| u32::try_from(n).ok().filter(|n| *n > 0).ok_or_else(wrong))
+        .collect()
 }
 
 /// Runs work that takes a processor for a while where it holds up nobody else.
@@ -312,7 +311,7 @@ pub async fn run(
             }
         }
         "delete_pages" => {
-            let pages = page_list(&params["pages"]);
+            let pages = page_list(&params["pages"])?;
             if pages.is_empty() {
                 return Err(ApiError::bad("pages required"));
             }
@@ -340,7 +339,8 @@ pub async fn run(
                 return Err(ApiError::bad("merge needs at least two documents"));
             }
             // only the merged documents were checked for permission
-            let meta_id = params["metadata_document_id"].as_i64().unwrap_or(docs[0]);
+            let meta_id =
+                id_in("metadata_document_id", &params["metadata_document_id"])?.unwrap_or(docs[0]);
             if !docs.contains(&meta_id) {
                 return Err(ApiError::field(
                     "metadata_document_id",
@@ -404,10 +404,9 @@ pub async fn run(
                     .iter()
                     .map(|g| match g {
                         Value::Array(_) => page_list(g),
-                        Value::Number(n) => vec![n.as_u64().unwrap_or(0) as u32],
-                        _ => vec![],
+                        n => page_list(&json!([n])),
                     })
-                    .collect(),
+                    .collect::<ApiResult<_>>()?,
                 _ => {
                     return Err(ApiError::Fields(
                         json!({"non_field_errors": ["pages not specified"]}),
@@ -457,14 +456,21 @@ pub async fn run(
                 .clone();
             let mut groups: BTreeMap<u64, Vec<(u32, i64)>> = BTreeMap::new();
             for op in &ops {
-                let page = op["page"]
-                    .as_u64()
-                    .ok_or_else(|| ApiError::Fields(json!({"operations": ["page is required"]})))?
-                    as u32;
-                groups
-                    .entry(op["doc"].as_u64().unwrap_or(0))
-                    .or_default()
-                    .push((page, op["rotate"].as_i64().unwrap_or(0)));
+                let wrong = |what: &str| ApiError::field("operations", what);
+                let page = op["page"].as_u64().and_then(|n| u32::try_from(n).ok());
+                let page = page.ok_or_else(|| wrong("page is required"))?;
+                let turn = match &op["rotate"] {
+                    Value::Null => 0,
+                    r => r
+                        .as_i64()
+                        .filter(|r| r % 90 == 0)
+                        .ok_or_else(|| wrong("rotate must be a multiple of 90"))?,
+                };
+                let part = match &op["doc"] {
+                    Value::Null => 0,
+                    d => d.as_u64().ok_or_else(|| wrong("doc must be an integer"))?,
+                };
+                groups.entry(part).or_default().push((page, turn));
             }
             let update = params["update_document"].as_bool().unwrap_or(false);
             if update && !f.is_pdf {

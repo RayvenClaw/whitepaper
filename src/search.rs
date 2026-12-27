@@ -112,7 +112,8 @@ pub fn words(text: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 fn quote(term: &str) -> String {
-    format!("\"{}\"", term.replace('"', "\"\""))
+    // SQLite takes a text to end at the character 0
+    format!("\"{}\"", term.replace('\0', " ").replace('"', "\"\""))
 }
 
 /// The ways to write a term: "Strasse" is also meant to find "Straße", and the other way round. The index takes away the
@@ -362,6 +363,7 @@ mod tests {
         // user input can never inject FTS syntax
         assert_eq!(to_fts_query("a\" OR \"b").unwrap(), "\"a\"\"\" OR \"b\"");
         assert!(to_fts_query("   ").is_none());
+        assert_eq!(to_fts_query("1\u{0}2").unwrap(), "\"1 2\"");
     }
 }
 

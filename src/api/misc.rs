@@ -110,6 +110,7 @@ pub async fn profile_patch(
     u: AuthUser,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    let b = person(b)?;
     for f in ["email", "first_name", "last_name"] {
         if let Some(v) = b[f].as_str() {
             crate::sql::query(format!("UPDATE users SET {f} = ? WHERE id = ?"))
@@ -303,6 +304,13 @@ pub async fn ui_settings_post(
 ) -> ApiResult<Json<Value>> {
     u.require("add_uisettings")?;
     let s = b.get("settings").cloned().unwrap_or(b);
+    // anything else would take the place of all settings of the account
+    if !s.is_object() {
+        return Err(ApiError::field(
+            "settings",
+            "Expected a dictionary of items.",
+        ));
+    }
     crate::sql::query("INSERT INTO ui_settings (user_id, settings) VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET settings = excluded.settings")
         .bind(u.id).bind(s.to_string()).execute(&st.pool).await?;
     Ok(Json(json!({"success": true})))
@@ -583,6 +591,32 @@ async fn guard_last_superuser(st: &AppState, id: i64) -> ApiResult<()> {
     Ok(())
 }
 
+/// What a request says about an account, in the form everything after this expects: names are texts, groups are numbers, and
+/// what is yes or no is that. It has to come before the rights are looked at, or `"true"` would not be seen for what it is.
+fn person(mut b: Value) -> ApiResult<Value> {
+    obj(&b)?;
+    for f in ["email", "first_name", "last_name"] {
+        match &b[f] {
+            Value::Null if b.get(f).is_none() => {}
+            Value::Null => b[f] = "".into(),
+            v => b[f] = text_in(f, v)?.into(),
+        }
+    }
+    for f in ["username", "password"] {
+        if !b[f].is_null() && !b[f].is_string() {
+            return Err(ApiError::field(f, "Not a valid string."));
+        }
+    }
+    for f in ["is_staff", "is_active", "is_superuser"] {
+        if let Some(on) = flag_in(f, &b[f])? {
+            b[f] = on.into();
+        }
+    }
+    if b.get("groups").is_some() {
+        b["groups"] = ids_in("groups", &b["groups"])?.into();
+    }
+    Ok(b)
+}
 async fn apply_user(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
     let now: String = crate::sql::scalar("SELECT username FROM users WHERE id = ?")
         .bind(id)
@@ -679,6 +713,7 @@ pub async fn users_create(
     Json(b): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     u.require("add_user")?;
+    let b = person(b)?;
     guard_escalation(&st, &u, None, &b).await?;
     let un = b["username"]
         .as_str()
@@ -704,6 +739,7 @@ pub async fn users_patch(
 ) -> ApiResult<Json<Value>> {
     u.require("change_user")?;
     user_by_id(&st, id).await?;
+    let b = person(b)?;
     guard_escalation(&st, &u, Some(id), &b).await?;
     apply_user(&st, id, &b).await?;
     // apps included, unless it is the own password: that would end the client that is asking
@@ -859,6 +895,10 @@ fn normalize_extra(data_type: &str, extra: &Value) -> ApiResult<Option<Value>> {
             *o = json!({"label": label.clone()});
         }
         if o["label"].as_str().is_none_or(|l| l.trim().is_empty()) {
+            return Err(wrong());
+        }
+        // another one would be another choice, and documents that have it would have none
+        if !o["id"].is_string() && !o["id"].is_null() {
             return Err(wrong());
         }
         if o["id"].as_str().is_none_or(str::is_empty) {
@@ -1350,12 +1390,14 @@ pub async fn sl_create(
     u.require("add_sharelink")?;
     // a link gives the file to anyone, the one who makes it included
     u.require("view_document")?;
-    let doc = b["document"]
-        .as_i64()
+    let doc = id_in("document", &b["document"])?
         .ok_or_else(|| ApiError::field("document", "This field is required."))?;
     documents::load_row(&st, &u, doc, false).await?;
-    let ver = b["file_version"].as_str().unwrap_or("archive");
-    check_file_version(ver)?;
+    let ver = match &b["file_version"] {
+        Value::Null => "archive".into(),
+        v => text_in("file_version", v)?,
+    };
+    check_file_version(&ver)?;
     let expiration = checked_expiration(&b["expiration"])?;
     let slug = format!(
         "{}{}",
@@ -1776,16 +1818,11 @@ pub async fn tasks_ack(
 ) -> ApiResult<Json<Value>> {
     u.require("change_paperlesstask")?;
     let qb = task_filters(&u, &vec![], 10);
-    let all = b["all"].as_bool().unwrap_or(false);
+    let all = flag_in("all", &b["all"])? == Some(true);
     let mut w = qb.wheres.clone();
     let mut binds = qb.binds.clone();
     if !all {
-        let ids: Vec<i64> = b["tasks"]
-            .as_array()
-            .ok_or_else(|| ApiError::Fields(json!({"tasks": ["This field is required."]})))?
-            .iter()
-            .filter_map(|x| x.as_i64())
-            .collect();
+        let ids = ids_in("tasks", &b["tasks"])?;
         if ids.is_empty() {
             return Ok(Json(json!({"result": 0})));
         }
@@ -1994,18 +2031,18 @@ pub async fn trash_action(
             json!([format!("\"{action}\" is not a valid choice.")]),
         );
     }
-    let mut ids: Vec<i64> = b["documents"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-        .unwrap_or_default();
-    // without a list it is all of the trash, but a list with nothing in it is nothing: it must not end in deleting everything
-    if b["documents"].is_null() {
-        ids = crate::sql::scalar(format!(
-            "SELECT d.id FROM documents d WHERE d.deleted_at IS NOT NULL AND {allowed}"
-        ))
-        .fetch_all(&st.pool)
-        .await?;
-    }
+    // without a list it is all of the trash, but a list with nothing in it is nothing, and one that is none is a mistake: a
+    // lost selection must not end in deleting everything
+    let ids = match b.get("documents") {
+        Some(d) => ids_in("documents", d)?,
+        None => {
+            crate::sql::scalar(format!(
+                "SELECT d.id FROM documents d WHERE d.deleted_at IS NOT NULL AND {allowed}"
+            ))
+            .fetch_all(&st.pool)
+            .await?
+        }
+    };
     // every given document must be in the trash, and one the user may do this to
     let without = async |cond: &str| -> ApiResult<bool> {
         Ok(crate::sql::scalar::<i64>(format!(
@@ -2494,12 +2531,7 @@ pub async fn bulk_edit_objects(
     };
     u.require(&perm)?;
     let mut ids: Vec<i64> = vec![];
-    for id in b["objects"]
-        .as_array()
-        .ok_or_else(|| ApiError::bad("objects required"))?
-        .iter()
-        .filter_map(|x| x.as_i64())
-    {
+    for id in ids_in("objects", &b["objects"])? {
         let ok: Option<i64> =
             crate::sql::scalar(format!("SELECT {allowed} FROM {table} t WHERE t.id = ?"))
                 .bind(id)

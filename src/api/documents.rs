@@ -465,6 +465,12 @@ async fn update(
         Some(v) => Some(owner_in(&st.pool, v).await?),
         None => None,
     };
+    let had: Vec<i64> =
+        crate::sql::scalar("SELECT tag_id FROM document_tags WHERE document_id = ?")
+            .bind(id)
+            .fetch_all(&st.pool)
+            .await?;
+    let checked = flag_in("remove_inbox_tags", &b["remove_inbox_tags"])? == Some(true);
     let mut tx = st.pool.begin().await?;
     if let Some(v) = o.get("title") {
         let title: String = text_in("title", v)?.chars().take(128).collect();
@@ -509,9 +515,9 @@ async fn update(
         }
     }
     if let Some(v) = o.get("created").or_else(|| o.get("created_date"))
-        && let Some(s) = v.as_str()
+        && !v.is_null()
     {
-        let d: String = s.chars().take(10).collect();
+        let d: String = v.as_str().unwrap_or_default().chars().take(10).collect();
         if chrono::NaiveDate::parse_from_str(&d, "%Y-%m-%d").is_err() {
             return Err(ApiError::field("created", "Datetime has wrong format."));
         }
@@ -525,9 +531,14 @@ async fn update(
         let asn = if v.is_null() {
             None
         } else {
-            Some(v.as_i64().ok_or_else(|| {
-                ApiError::field("archive_serial_number", "A valid integer is required.")
-            })?)
+            let wrong = |why| ApiError::field("archive_serial_number", why);
+            let n = v
+                .as_i64()
+                .ok_or_else(|| wrong("A valid integer is required."))?;
+            if !(0..=0xffff_ffff).contains(&n) {
+                return Err(wrong("Ensure this value is between 0 and 4294967295."));
+            }
+            Some(n)
         };
         if let Some(a) = asn {
             let dup: i64 = crate::sql::scalar(
@@ -551,12 +562,7 @@ async fn update(
             .await?;
     }
     if let Some(v) = o.get("tags") {
-        let tags: Vec<i64> = v
-            .as_array()
-            .ok_or_else(|| ApiError::field("tags", "Expected a list of items."))?
-            .iter()
-            .filter_map(|x| x.as_i64())
-            .collect();
+        let tags = ids_in("tags", v)?;
         for t in &tags {
             if !fk_exists(&st, "tags", *t).await? {
                 return Err(ApiError::field(
@@ -579,6 +585,14 @@ async fn update(
             .await?;
         }
     }
+    if checked {
+        // one that is only being added is meant to stay
+        crate::sql::query(format!("DELETE FROM document_tags WHERE document_id = ? AND tag_id {IN_IDS} AND tag_id IN (SELECT id FROM tags WHERE is_inbox_tag = 1)"))
+            .bind(id)
+            .bind(id_list(&had))
+            .execute(&mut *tx)
+            .await?;
+    }
     if let Some(v) = o.get("custom_fields") {
         let arr = v
             .as_array()
@@ -588,9 +602,7 @@ async fn update(
             .execute(&mut *tx)
             .await?;
         for (idx, e) in arr.iter().enumerate() {
-            let fid = e
-                .get("field")
-                .and_then(|x| x.as_i64())
+            let fid = id_in("custom_fields", &e["field"])?
                 .ok_or_else(|| ApiError::field("custom_fields", "field is required"))?;
             let ft: Option<String> =
                 crate::sql::scalar("SELECT data_type FROM custom_fields WHERE id = ?")

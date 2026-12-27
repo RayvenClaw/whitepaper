@@ -73,3 +73,22 @@ choices; permissions that do not exist; templates of storage paths with unknown 
 #### Scenario: Mistyped permission
 - **WHEN** a group gets the permission `view_documents`
 - **THEN** the answer is 400, instead of a group whose members see nothing
+
+### Requirement: No value is taken for none
+A value of the wrong kind SHALL be refused with 400, never read as none, as an empty list or as *no*: none takes away a correspondent, an empty list all tags. Numbers of objects MAY be sent as text, and yes and no as
+`true`, `"true"` or 1, and SHALL be understood that way before rights are looked at.
+
+#### Scenario: Number as text
+- **WHEN** a client sets the correspondent `"5"` for 20 documents
+- **THEN** they have the correspondent 5, and with `"x"` the answer is 400 and they keep the one they have
+
+#### Scenario: Superuser in quotes
+- **WHEN** an account that manages users but is no superuser sends `{"is_superuser": "true"}`
+- **THEN** the answer is 403
+
+### Requirement: Any input
+No request, whatever is in it, SHALL be answered with an error 500.
+
+#### Scenario: Character 0
+- **WHEN** somebody searches for a text with the character 0 in it
+- **THEN** the answer is a list
