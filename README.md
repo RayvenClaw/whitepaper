@@ -32,7 +32,8 @@ docker compose logs whitepaper | grep password   # the password made up on the f
 * **Deadlines and emergency folder**: the dashboard lists what is due next, by a date field you choose; documents your relatives need are handed out as a ZIP with a page that lists them.
 * **At your fingertips**: Ctrl+K finds documents, labels, views and pages from anywhere; shortcuts lead through lists and documents (`?` lists them); everything a filter
   finds can be selected at once, and *Undo* brings back what was deleted. The page can be installed like an app.
-* **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this.
+* **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this. "Rechnung" also
+  finds "Rechnungen", and words that are split at the end of a line are whole; `"Rechnung"` in quotes finds just that.
 * **Matching**: `any/all/literal/regex/fuzzy` plus a pure-Rust `auto` classifier (TF-IDF + naive Bayes).
 * **Migration**: import a whole paperless-ngx archive in the web UI or on the command line ([how](#moving-from-paperless-ngx)): files, text, IDs,
   notes, custom fields, saved views, share links, permissions, users and their passwords. `whitepaper export <dir>` writes the same
