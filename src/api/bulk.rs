@@ -257,7 +257,7 @@ pub async fn execute(
     let touch = crate::sql::query(format!(
         "UPDATE documents SET modified = ? WHERE id {IN_IDS}"
     ))
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(crate::sql::now())
     .bind(&list);
     match method {
         "set_correspondent" | "set_document_type" | "set_storage_path" => {
@@ -459,9 +459,7 @@ pub async fn bulk_download(
     for id in docs {
         let r = documents::load_row(&st, &u, id, false).await?;
         let stored: String = r.get("filename");
-        let orig_name: String = r
-            .get::<Option<String>, _>("original_filename")
-            .unwrap_or_else(|| format!("{id:07}"));
+        let orig_name = documents::public_name(&st, &r, &crate::files::ending(&stored)).await?;
         let arch: Option<String> = r.get("archive_filename");
         let original = || {
             let name = if follow { &stored } else { &orig_name };
@@ -471,7 +469,7 @@ pub async fn bulk_download(
             Some(a) if want_arch => {
                 let name = match follow {
                     true => a.clone(),
-                    false => documents::archive_name(&orig_name),
+                    false => documents::public_name(&st, &r, ".pdf").await?,
                 };
                 files.push((name, st.cfg.archive_dir().join(a)));
                 if want_orig {
@@ -532,7 +530,9 @@ fn write_zip(
         let mut n = 1;
         while !used.insert(name.to_lowercase()) {
             n += 1;
-            name = format!("{dir}{n}_{file}");
+            let ending = crate::files::ending(&file);
+            let stem = &file[..file.len() - ending.len()];
+            name = format!("{dir}{stem} ({n}){ending}");
         }
         // PDF files and pictures are compressed already
         let mime = crate::mime::from_path(&name);

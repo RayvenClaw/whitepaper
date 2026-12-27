@@ -238,7 +238,6 @@ export default function DocDetail({ id }: { id: number }) {
       const notes = await api<Doc["notes"]>(`/api/documents/${id}/notes/?id=${nid}`, { method: "DELETE" });
       setDoc({ ...doc, notes });
     });
-  const original = doc.original_file_name ?? doc.title;
   const newEntity = async (kind: "tags" | "correspondents" | "document_types") => {
     const name = prompt("Name");
     if (!name) return;
@@ -341,19 +340,8 @@ export default function DocDetail({ id }: { id: number }) {
             <a class="button" href={fileUrl(doc, "preview")} target="_blank" rel="noopener">
               Open
             </a>
-            <button
-              onClick={() =>
-                attempt(() =>
-                  download(
-                    `/api/documents/${id}/download/`,
-                    doc.archived_file_name ? `${original.replace(/\.[^.]+$/, "")}.pdf` : original,
-                  ),
-                )
-              }
-            >
-              Download
-            </button>
-            <button onClick={() => attempt(() => download(`/api/documents/${id}/download/?original=true`, original))}>
+            <button onClick={() => attempt(() => download(`/api/documents/${id}/download/`))}>Download</button>
+            <button onClick={() => attempt(() => download(`/api/documents/${id}/download/?original=true`))}>
               Download original
             </button>
             {(can("add_sharelink") || can("view_sharelink")) && (

@@ -106,7 +106,7 @@ pub async fn activate(
     };
     let (codes, hashes) = new_recovery_codes();
     crate::sql::query("INSERT INTO mfa_totp (user_id, secret, recovery_codes, last_step, created) VALUES (?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, recovery_codes = excluded.recovery_codes, last_step = excluded.last_step")
-        .bind(user_id).bind(secret).bind(serde_json::to_string(&hashes)?).bind(step).bind(chrono::Utc::now().to_rfc3339())
+        .bind(user_id).bind(secret).bind(serde_json::to_string(&hashes)?).bind(step).bind(crate::sql::now())
         .execute(pool).await?;
     Ok(Some(codes))
 }

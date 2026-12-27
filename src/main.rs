@@ -526,7 +526,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Export { dir } => {
             let st = state_from_env().await?;
-            migrate::export(&st, &dir).await?;
+            migrate::command(&st, &dir).await?;
         }
         Cmd::Import {
             dir,

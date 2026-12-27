@@ -81,7 +81,7 @@ pub async fn issue_token(st: &AppState, uid: i64) -> ApiResult<String> {
     crate::sql::query("INSERT INTO tokens (key_hash, user_id, created) VALUES (?,?,?)")
         .bind(auth::token_hash(&key))
         .bind(uid)
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(crate::sql::now())
         .execute(&st.pool)
         .await?;
     // Scripts may fetch a new one for every run; that must not sign out a phone that uses its own.
@@ -181,7 +181,7 @@ pub async fn status(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<V
         "database": {"type": "sqlite", "url": st.cfg.db_path().display().to_string(), "status": "OK", "error": null,
             "migration_status": {"latest_migration": migs.map(|m| m.to_string()).unwrap_or_default(), "unapplied_migrations": []}},
         "tasks": {"redis_url": "internal://", "redis_status": "OK", "redis_error": null, "celery_status": "OK", "celery_url": "internal://",
-            "celery_error": null, "index_status": "OK", "index_last_modified": chrono::Utc::now().to_rfc3339(), "index_error": null,
+            "celery_error": null, "index_status": "OK", "index_last_modified": crate::sql::now(), "index_error": null,
             "classifier_status": if classifier.is_some() { "OK" } else { "WARNING" }, "classifier_last_trained": classifier,
             "classifier_error": if classifier.is_some() { Value::Null } else { json!("No classifier training tasks found") }, "sanity_check_status": "WARNING", "sanity_check_last_run": null, "sanity_check_error": "No sanity check tasks found",
             "llmindex_status": "DISABLED", "llmindex_last_modified": null, "llmindex_error": null,
@@ -335,6 +335,22 @@ pub fn all_permissions() -> Vec<String> {
         .collect()
 }
 
+/// The part of paperless-ngx a kind of object belongs to.
+pub fn app_of(model: &str) -> &'static str {
+    match model {
+        "user" | "group" => "auth",
+        "mailaccount" | "mailrule" => "paperless_mail",
+        "applicationconfiguration" => "paperless",
+        _ => "documents",
+    }
+}
+
+/// `view_tag` as `documents.view_tag`, as permissions of groups are given.
+fn with_app(permission: &str) -> String {
+    let model = permission.split_once('_').map_or("", |p| p.1);
+    format!("{}.{permission}", app_of(model))
+}
+
 // ---- users / groups ------------------------------------------------------------------------
 fn user_row_json(
     r: &crate::sql::Row,
@@ -346,7 +362,7 @@ fn user_row_json(
         "first_name": r.get::<String,_>("first_name"), "last_name": r.get::<String,_>("last_name"), "date_joined": r.get::<String,_>("date_joined"),
         "is_staff": r.get::<i64,_>("is_staff") != 0, "is_active": r.get::<i64,_>("is_active") != 0, "is_superuser": r.get::<i64,_>("is_superuser") != 0,
         "groups": groups, "user_permissions": serde_json::from_str::<Value>(r.get::<&str,_>("permissions")).unwrap_or(json!([])),
-        "inherited_permissions": inherited, "is_mfa_enabled": mfa})
+        "inherited_permissions": inherited.iter().map(|p| with_app(p)).collect::<Vec<_>>(), "is_mfa_enabled": mfa})
 }
 async fn user_by_id(st: &AppState, id: i64) -> ApiResult<Value> {
     let r = crate::sql::query("SELECT * FROM users WHERE id = ?")
@@ -483,7 +499,11 @@ async fn guard_escalation(
     if target.is_some_and(|id| id != u.id) && new_password(b).is_some() {
         let more = perm_list(&cur["user_permissions"])
             .into_iter()
-            .chain(perm_list(&cur["inherited_permissions"]))
+            .chain(
+                perm_list(&cur["inherited_permissions"])
+                    .into_iter()
+                    .map(|p| p.rsplit('.').next().unwrap_or(p)),
+            )
             .any(|p| !u.can(p));
         if more || (cur["is_staff"] == true && !u.is_staff) {
             return refuse(
@@ -903,7 +923,7 @@ pub async fn cf_create(
     .bind(name)
     .bind(dt)
     .bind(extra)
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(crate::sql::now())
     .execute(&st.pool)
     .await
     .map_err(|_| {
@@ -989,12 +1009,14 @@ pub async fn sv_list(
     .fetch_all(&st.pool)
     .await?;
     let pg = page_params(&p);
-    let res = rows
-        .iter()
-        .skip(pg.skip() as usize)
-        .take(pg.size as usize)
-        .map(|r| sv_json(r, &u, ver.0))
-        .collect();
+    let mut res = vec![];
+    for r in rows.iter().skip(pg.skip() as usize).take(pg.size as usize) {
+        let mut v = sv_json(r, &u, ver.0);
+        if p.flag("full_perms") {
+            v["permissions"] = perms_json(&st.pool, "savedview", r.get("id")).await?;
+        }
+        res.push(v);
+    }
     Ok(Json(envelope(
         &h,
         &uri,
@@ -1009,7 +1031,15 @@ pub async fn sv_get(
     u: AuthUser,
     Extension(ver): Extension<ApiVersion>,
     Path(id): Path<i64>,
+    Query(p): Query<Params>,
 ) -> ApiResult<Json<Value>> {
+    let mut v = sv_read(&st, &u, ver, id).await?;
+    if p.flag("full_perms") {
+        v["permissions"] = perms_json(&st.pool, "savedview", id).await?;
+    }
+    Ok(Json(v))
+}
+async fn sv_read(st: &AppState, u: &AuthUser, ver: ApiVersion, id: i64) -> ApiResult<Value> {
     u.require("view_savedview")?;
     let r = crate::sql::query(format!(
         "SELECT * FROM saved_views s WHERE id = ? AND {}",
@@ -1019,7 +1049,7 @@ pub async fn sv_get(
     .fetch_optional(&st.pool)
     .await?
     .ok_or_else(ApiError::not_found)?;
-    Ok(Json(sv_json(&r, &u, ver.0)))
+    Ok(sv_json(&r, u, ver.0))
 }
 async fn sv_apply(st: &AppState, id: i64, b: &Value) -> ApiResult<()> {
     for (f, col) in [
@@ -1090,10 +1120,7 @@ pub async fn sv_create(
         .await?
         .last_insert_rowid();
     sv_apply(&st, id, &b).await?;
-    Ok((
-        StatusCode::CREATED,
-        sv_get(State(st), u, Extension(ver), Path(id)).await?,
-    ))
+    Ok((StatusCode::CREATED, Json(sv_read(&st, &u, ver, id).await?)))
 }
 pub async fn sv_patch(
     State(st): State<AppState>,
@@ -1103,7 +1130,7 @@ pub async fn sv_patch(
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     u.require("change_savedview")?;
-    let _ = sv_get(State(st.clone()), u.clone(), Extension(ver), Path(id)).await?;
+    sv_read(&st, &u, ver, id).await?;
     let can: i64 = crate::sql::scalar(format!(
         "SELECT count(*) FROM saved_views s WHERE id = ? AND {}",
         u.changeable("savedview", "s")
@@ -1115,7 +1142,7 @@ pub async fn sv_patch(
         return Err(ApiError::forbidden());
     }
     sv_apply(&st, id, &b).await?;
-    sv_get(State(st), u, Extension(ver), Path(id)).await
+    Ok(Json(sv_read(&st, &u, ver, id).await?))
 }
 pub async fn sv_delete(
     State(st): State<AppState>,
@@ -1214,7 +1241,7 @@ pub async fn sl_create(
     )[..50]
         .to_string();
     let id = crate::sql::query("INSERT INTO share_links (slug, document_id, created, expiration, file_version, owner_id) VALUES (?,?,?,?,?,?)")
-        .bind(&slug).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(expiration).bind(ver).bind(u.id).execute(&st.pool).await?.last_insert_rowid();
+        .bind(&slug).bind(doc).bind(crate::sql::now()).bind(expiration).bind(ver).bind(u.id).execute(&st.pool).await?.last_insert_rowid();
     let r = crate::sql::query("SELECT s.*, (SELECT title FROM documents d WHERE d.id = s.document_id) AS document_title FROM share_links s WHERE id = ?")
         .bind(id)
         .fetch_one(&st.pool)

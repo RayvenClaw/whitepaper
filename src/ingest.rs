@@ -82,7 +82,7 @@ pub async fn enqueue_file(
         .flatten();
     let payload = json!({"source": path.display().to_string(), "name": original_name, "overrides": overrides, "delete_source": delete_source, "mime_type": mime});
     crate::sql::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload, source_path, trigger_source) VALUES (?,?,?,?, 'file', 'PENDING', ?, ?, ?, ?)")
-        .bind(&task_id).bind(original_name).bind("consume_file").bind(chrono::Utc::now().to_rfc3339()).bind(owner).bind(payload.to_string()).bind(path.display().to_string()).bind(trigger)
+        .bind(&task_id).bind(original_name).bind("consume_file").bind(crate::sql::now()).bind(owner).bind(payload.to_string()).bind(path.display().to_string()).bind(trigger)
         .execute(&st.pool).await?;
     st.wake.notify_one();
     Ok(task_id)
@@ -112,7 +112,7 @@ async fn enqueue_again(
             .await?
             .flatten();
     crate::sql::query("INSERT INTO tasks (task_id, task_file_name, task_name, date_created, type, status, owner_id, payload, trigger_source) VALUES (?,?,?,?, 'reprocess', 'PENDING', ?, ?, 'manual')")
-        .bind(&task_id).bind(name).bind("reprocess_document").bind(chrono::Utc::now().to_rfc3339()).bind(owner).bind(payload.to_string())
+        .bind(&task_id).bind(name).bind("reprocess_document").bind(crate::sql::now()).bind(owner).bind(payload.to_string())
         .execute(&st.pool).await?;
     st.wake.notify_one();
     Ok(task_id)
@@ -129,7 +129,7 @@ pub async fn record_done_task(
     related: Option<i64>,
 ) -> Result<String> {
     let task_id = uuid::Uuid::new_v4().to_string();
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::sql::now();
     crate::sql::query("INSERT INTO tasks (task_id, task_name, date_created, date_started, date_done, type, status, owner_id, trigger_source, result_data, related_document, result, acknowledged) VALUES (?,?,?,?,?, 'bulk', 'SUCCESS', ?, ?, ?, ?, 'Success', 1)")
         .bind(&task_id).bind(task_type).bind(&now).bind(&now).bind(&now).bind(owner).bind(trigger).bind(result_data.to_string()).bind(related)
         .execute(&st.pool).await?;
@@ -168,7 +168,7 @@ pub async fn recover(st: &AppState) -> Result<()> {
     .execute(&st.pool)
     .await?;
     crate::sql::query("UPDATE tasks SET status = 'FAILURE', result = 'Interrupted too many times', date_done = ? WHERE status = 'STARTED'")
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(crate::sql::now())
         .execute(&st.pool)
         .await?;
     Ok(())
@@ -245,7 +245,7 @@ pub async fn read_texts_again(st: &AppState) -> Result<()> {
                 crate::files::replace(file, thumbs::file(t)?).await?;
                 // that is how others learn of the new picture
                 crate::sql::query("UPDATE documents SET modified = ? WHERE id = ?")
-                    .bind(chrono::Utc::now().to_rfc3339())
+                    .bind(crate::sql::now())
                     .bind(id)
                     .execute(&st.pool)
                     .await?;
@@ -261,7 +261,7 @@ pub async fn read_texts_again(st: &AppState) -> Result<()> {
                 Ok(Some((text, _))) if text != content && !text.is_empty() => {
                     // where only lines and spaces differ, the apps need not fetch it again
                     let same = text.split_whitespace().eq(content.split_whitespace());
-                    let modified = (!same).then(|| chrono::Utc::now().to_rfc3339());
+                    let modified = (!same).then(crate::sql::now);
                     // unless somebody changed it in the meantime
                     crate::sql::query("UPDATE documents SET content = ?, modified = coalesce(?, modified) WHERE id = ? AND content = ?")
                         .bind(text).bind(modified).bind(id).bind(content).execute(&st.pool).await?;
@@ -389,14 +389,14 @@ pub async fn work_once(st: &AppState) -> Result<bool> {
         let _ = tokio::fs::remove_file(src).await;
     }
     let _ = crate::sql::query("UPDATE tasks SET status = ?, result = ?, related_document = ?, date_done = ?, result_data = ? WHERE id = ?")
-                    .bind(status).bind(result).bind(doc).bind(chrono::Utc::now().to_rfc3339()).bind(data.map(|d| d.to_string())).bind(id).execute(&st.pool).await;
+                    .bind(status).bind(result).bind(doc).bind(crate::sql::now()).bind(data.map(|d| d.to_string())).bind(id).execute(&st.pool).await;
     Ok(true)
 }
 
 /// The next task. Two that work on the same document do not run side by side: the older one could finish last.
 async fn claim(st: &AppState) -> Result<Option<(i64, Value, String)>> {
     let r = crate::sql::query("UPDATE tasks SET status = 'STARTED', date_started = ?, attempts = attempts + 1 WHERE id = (SELECT id FROM tasks WHERE status = 'PENDING' AND NOT EXISTS (SELECT 1 FROM tasks r WHERE r.status = 'STARTED' AND r.task_name = 'reprocess_document' AND tasks.task_name = 'reprocess_document' AND json_extract(r.payload, '$.reprocess') = json_extract(tasks.payload, '$.reprocess')) ORDER BY id LIMIT 1) RETURNING id, payload, task_name, owner_id")
-        .bind(chrono::Utc::now().to_rfc3339()).fetch_optional(&st.pool).await?;
+        .bind(crate::sql::now()).fetch_optional(&st.pool).await?;
     Ok(r.map(|r| {
         let mut p: Value = serde_json::from_str(r.get::<&str, _>("payload")).unwrap_or(Value::Null);
         p["owner"] = r.get::<Option<i64>, _>("owner_id").into();
@@ -1379,7 +1379,7 @@ async fn store_document(
             a.tags.push(id);
         }
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = crate::sql::now();
     let has_archive = ex.archive.is_some();
     let archive_checksum = ex
         .archive
@@ -1518,7 +1518,7 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<Done> {
     let archive_sum = ex.archive.as_deref().map(sum);
     crate::sql::query("UPDATE documents SET content = ?, page_count = ?, ocr_confidence = ?, checksum = ?, archive_filename = ?, archive_checksum = CASE WHEN ? IS NULL THEN NULL ELSE coalesce(?, archive_checksum) END, modified = ? WHERE id = ?")
         .bind(&ex.content).bind((ex.pages > 0).then_some(ex.pages)).bind(ex.confidence).bind(sum(&bytes)).bind(&archive).bind(&archive).bind(archive_sum)
-        .bind(chrono::Utc::now().to_rfc3339()).bind(id).execute(&st.pool).await?;
+        .bind(crate::sql::now()).bind(id).execute(&st.pool).await?;
     if archive.is_none()
         && let Some(a) = old
     {

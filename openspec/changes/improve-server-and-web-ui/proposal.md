@@ -16,7 +16,10 @@ paperless-ngx takes and this server refused, and a page that could only be searc
 - **More compatible**: `POST /api/token/` takes forms; every error is JSON; a changed storage path moves the files of its documents; counts beside labels are of what the user may see.
 - **Right**: dates such as "3. März 2024" and "5. Jänner 2025"; no document from the future; long titles; backups on the days clocks change and after a restart; the classifier no longer
   learns from its own guesses in the inbox; umlauts in the preview of text files.
-- **Complete**: of TIFF files in black and white, which office scanners make, only the first page was read. Now all are, and documents taken in before are read again.
+- **Complete**: of TIFF files in black and white, which office scanners make, only the first page was read. Now all are, and documents taken in before are read again. The same goes for scans
+  in a PDF that also has a page of text. Text of PDFs keeps its words apart and its tables in lines.
+- **Found**: a word finds longer ones that begin with it, and words split at the end of a line are whole.
+- **Free to leave**: `whitepaper export` writes what paperless-ngx 3.6.0 can import, with everything in it. Before, that failed. Downloads have names that say what they are.
 - **Easier**: a finder for documents, labels, views and pages (Ctrl+K), keyboard shortcuts, *Undo* after deleting, selecting everything a filter finds, a badge when the last backup failed, and
   a page that can be installed.
 - **Mobile app**: gets *Undo* after deleting in the change of the app that is made at the same time; selecting everything a filter finds is there already, and so is a page about the licence.
@@ -30,10 +33,10 @@ paperless-ngx takes and this server refused, and a page that could only be searc
 ## Capabilities
 
 ### Modified Capabilities
-- `performance`, `api-compat`, `auth`, `ingestion`, `search`, `backup`, `deployment`, `web-ui`
+- `performance`, `api-compat`, `auth`, `ingestion`, `search`, `backup`, `deployment`, `migration`, `web-ui`
 
 ## Impact
 
-- One migration (`0013`), which only replaces indexes. Thumbnails that are there are made smaller once, in the background.
+- One migration (`0013`), which only replaces indexes. Thumbnails that are there are made smaller once, and PDFs read again, in the background.
 - New: `libwebp-sys` (libwebp, for thumbnails), `rustix` (free disk space; it was in the tree already).
 - `Dockerfile` needs `LICENSE` and `mobile/notices.py`; its new argument `SOURCE_URL` says where the source of a build is.

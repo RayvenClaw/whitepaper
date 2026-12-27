@@ -21,7 +21,6 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | Thumbnails | WebP with loss, 500 pixels wide | A tenth of the size |
 | `config` | Of the settings of paperless-ngx only `app_title`, `mode` and `language` do something; the others are stored. `filename_format`, `empty_trash_delay`, `consumer_recursive` and `consumer_subdirs_as_tags` are added (environment variables upstream). Values that cannot be used are refused (400). Superusers also get `environment` and `ocr_languages`, which are facts, not settings | What a setting promises has to happen; the settings page of the web UI uses it |
 | Resetting a user's password (administrator, `user passwd`) | Also revokes the user's API tokens | A stolen token would survive the reset |
-| `checksum` | SHA-256 (upstream: MD5) | Imports re-hash files; clients treat it as opaque |
 | `all` in document lists (API v10) | Omitted when more than 10 000 documents match; versions < 10 always include it | Upstream deprecated `all` in v10; building it for huge results dominated list latency |
 | Sorting by a name or title | Accents make no difference ("Österreich" stands among the O) and numbers count by their value ("Invoice 2" before "Invoice 10"); upstream sorts by the lower-case text | Lists are read by people; the page a document is on is up to the server |
 | `status` and `task_id` of tasks | Can be given more than once: any of them | The web UI lists failed and revoked tasks together, and follows many uploads with one request |

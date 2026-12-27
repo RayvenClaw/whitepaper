@@ -1,11 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api, authed, qs } from "./api";
+import { ApiError, api, authed, nameOf, qs } from "./api";
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("qs", () => {
   it("drops empty values and encodes the rest", () => {
     expect(qs({ a: 1, b: "", c: undefined, d: null, e: "x y&z", f: false })).toBe("a=1&e=x%20y%26z&f=false");
+  });
+});
+
+describe("nameOf", () => {
+  it("reads the name the server gives a file", () => {
+    const header = `attachment; filename="B_r; 1.pdf"; filename*=UTF-8''B%C3%A4r%3B%201.pdf`;
+    expect(nameOf(header)).toBe("Bär; 1.pdf");
+    expect(nameOf(null)).toBe("document");
   });
 });
 

@@ -211,7 +211,7 @@ pub async fn authenticate_password(
                 .await?;
         }
         crate::sql::query("UPDATE users SET last_login = ? WHERE id = ?")
-            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(crate::sql::now())
             .bind(row.get::<i64, _>("id"))
             .execute(pool)
             .await?;
@@ -455,7 +455,7 @@ pub async fn create_user(
     let hash = hash_password(pw)?;
     let id = crate::sql::query("INSERT INTO users (username, password_hash, is_superuser, is_staff, date_joined) VALUES (?, ?, ?, ?, ?)")
         .bind(username).bind(hash).bind(superuser as i64).bind(superuser as i64)
-        .bind(chrono::Utc::now().to_rfc3339()).execute(pool).await?.last_insert_rowid();
+        .bind(crate::sql::now()).execute(pool).await?.last_insert_rowid();
     Ok(id)
 }
 

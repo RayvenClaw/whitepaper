@@ -92,6 +92,18 @@ pub async fn docs_to_json(
         .into_iter()
         .collect(),
     };
+    let senders: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r.get("correspondent_id"))
+        .collect();
+    let senders: HashMap<i64, String> = crate::sql::query_as::<(i64, String)>(format!(
+        "SELECT id, name FROM correspondents WHERE id {IN_IDS}"
+    ))
+    .bind(id_list(&senders))
+    .fetch_all(&st.pool)
+    .await?
+    .into_iter()
+    .collect();
     let mut out = vec![];
     for r in rows {
         let id: i64 = r.get("id");
@@ -120,14 +132,14 @@ pub async fn docs_to_json(
         m.insert("original_file_name".into(), row_str(r, "original_filename"));
         m.insert(
             "archived_file_name".into(),
-            if r.get::<Option<String>, _>("archive_filename").is_some() {
-                row_str(r, "original_filename")
-                    .as_str()
-                    .map(|s| Value::String(archive_name(s)))
-                    .unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            },
+            r.get::<Option<String>, _>("archive_filename")
+                .map(|_| {
+                    let who = r.get::<Option<i64>, _>("correspondent_id");
+                    let who = who.and_then(|c| senders.get(&c)).map(String::as_str);
+                    let title: String = r.get("title");
+                    crate::files::public_name(&created, who, &title, ".pdf")
+                })
+                .into(),
         );
         m.insert("owner".into(), owner.into());
         m.insert("user_can_change".into(), changeable.contains(&id).into());
@@ -173,14 +185,6 @@ pub async fn docs_to_json(
         out.push(Value::Object(m));
     }
     Ok(out)
-}
-
-pub fn archive_name(original: &str) -> String {
-    let stem = std::path::Path::new(original)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("document");
-    format!("{stem}.pdf")
 }
 
 pub async fn list(
@@ -623,7 +627,7 @@ async fn update(
             .await?;
     }
     crate::sql::query("UPDATE documents SET modified = ? WHERE id = ?")
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(crate::sql::now())
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -698,7 +702,7 @@ pub async fn soft_delete(st: &AppState, ids: &[i64]) -> ApiResult<()> {
     crate::sql::query(format!(
         "UPDATE documents SET deleted_at = ? WHERE id {IN_IDS}"
     ))
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(crate::sql::now())
     .bind(id_list(ids))
     .execute(&mut *tx)
     .await?;
@@ -770,6 +774,21 @@ pub struct FileSel {
     pub etag: String,
 }
 
+/// The name the file of this row is given away under.
+pub async fn public_name(st: &AppState, r: &Row, ending: &str) -> ApiResult<String> {
+    let who: Option<String> = crate::sql::scalar("SELECT name FROM correspondents WHERE id = ?")
+        .bind(r.get::<Option<i64>, _>("correspondent_id"))
+        .fetch_optional(&st.pool)
+        .await?;
+    let (created, title): (String, String) = (r.get("created"), r.get("title"));
+    Ok(crate::files::public_name(
+        &created,
+        who.as_deref(),
+        &title,
+        ending,
+    ))
+}
+
 pub async fn select_file(
     st: &AppState,
     u: &AuthUser,
@@ -779,23 +798,26 @@ pub async fn select_file(
 ) -> ApiResult<FileSel> {
     u.require("view_document")?;
     let r = load_row(st, u, id, include_deleted).await?;
-    let orig_name: String = r
-        .get::<Option<String>, _>("original_filename")
-        .unwrap_or_else(|| format!("{id:07}"));
     let archive: Option<String> = r.get("archive_filename");
+    let stored: String = r.get("filename");
+    let ending = match (original, &archive) {
+        (false, Some(_)) => ".pdf".to_string(),
+        _ => crate::files::ending(&stored),
+    };
+    let name = public_name(st, &r, &ending).await?;
     match (original, archive) {
         (false, Some(a)) => Ok(FileSel {
             path: st.cfg.archive_dir().join(a),
             mime: "application/pdf".into(),
-            name: archive_name(&orig_name),
+            name,
             etag: r
                 .get::<Option<String>, _>("archive_checksum")
                 .unwrap_or_default(),
         }),
         _ => Ok(FileSel {
-            path: st.cfg.originals_dir().join(r.get::<String, _>("filename")),
+            path: st.cfg.originals_dir().join(stored),
             mime: r.get("mime_type"),
-            name: orig_name,
+            name,
             etag: r.get("checksum"),
         }),
     }
@@ -964,7 +986,7 @@ pub async fn notes_add(
     crate::sql::query("INSERT INTO notes (document_id, note, created, user_id) VALUES (?,?,?,?)")
         .bind(id)
         .bind(note)
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(crate::sql::now())
         .bind(u.id)
         .execute(&st.pool)
         .await?;

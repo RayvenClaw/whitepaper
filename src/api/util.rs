@@ -252,19 +252,17 @@ pub fn simple_envelope(results: Vec<Value>) -> Value {
     json!({"count": results.len(), "next": null, "previous": null, "all": all, "results": results})
 }
 
+/// A name for addresses, made the way Django makes it.
 pub fn slugify(s: &str) -> String {
-    let mut out = String::new();
-    let mut dash = false;
-    for c in s.chars() {
-        if c.is_alphanumeric() {
-            out.extend(c.to_lowercase());
-            dash = false
-        } else if !dash && !out.is_empty() {
-            out.push('-');
-            dash = true
-        }
-    }
-    out.trim_matches('-').to_string()
+    let kept: String = crate::names::fold(s)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-') || c.is_whitespace())
+        .collect();
+    let words: Vec<&str> = kept
+        .split(|c: char| c == '-' || c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.join("-").trim_matches(['-', '_']).to_string()
 }
 
 pub fn row_str(r: &Row, c: &str) -> Value {

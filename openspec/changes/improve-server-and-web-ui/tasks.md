@@ -13,6 +13,8 @@
 - [x] 2.6 Search by the beginning of words, and for words split at the end of a line; verify: API test, benchmark with 12 000 documents, comparison with paperless-ngx 3.6.0
 - [x] 2.4 ZIP downloads while they are read, ZIP64; verify: unit test with offsets beyond 4 GB and 66 000 entries
 - [x] 2.5 Thumbnails with loss, old ones made smaller; verify: unit tests, sizes of eleven documents before and after
+- [x] 2.7 Exports that paperless-ngx 3.6.0 can import; verify: a round trip in a test, and an export imported into a real paperless-ngx and compared object by object, files included
+- [x] 2.8 Names of downloads; verify: API test
 - [x] 3.1 Errors as JSON, forms at `/api/token/`, caching rules; verify: API tests
 - [x] 3.2 Guards for the last superuser, usernames, the status page and suggestions; verify: API tests
 - [x] 3.4 Addresses in the log of failed sign-ins; verify: unit test, a server behind Docker's network

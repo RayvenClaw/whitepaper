@@ -1808,6 +1808,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn downloads_have_names_that_say_what_they_are() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        document(&st, 5, None, "text/plain", "text").await;
+        for q in [
+            "INSERT INTO correspondents (id, name) VALUES (1, 'Bank Süd')",
+            "UPDATE documents SET title = 'Fees: May', filename = '5.txt', original_filename = 'IMG_1.txt', correspondent_id = 1, archive_filename = '5.pdf'",
+        ] {
+            crate::sql::query(q).execute(&st.pool).await.unwrap();
+        }
+        std::fs::write(st.cfg.originals_dir().join("5.txt"), "text").unwrap();
+        std::fs::write(st.cfg.archive_dir().join("5.pdf"), "pdf").unwrap();
+        let (_, _, d) = call(&app, "GET", "/api/documents/5/", Some(&t), None, None).await;
+        assert_eq!(
+            (&d["original_file_name"], &d["archived_file_name"]),
+            (
+                &json!("IMG_1.txt"),
+                &json!("2024-01-01 Bank Süd Fees_ May.pdf")
+            )
+        );
+        for (what, ending) in [
+            ("download/", "pdf"),
+            ("preview/", "pdf"),
+            ("download/?original=true", "txt"),
+        ] {
+            let u = format!("/api/documents/5/{what}");
+            let (s, h, _) = call(&app, "GET", &u, Some(&t), None, None).await;
+            let name = h["content-disposition"].to_str().unwrap();
+            let expected = format!("''2024-01-01%20Bank%20S%C3%BCd%20Fees_%20May.{ending}");
+            assert!(s == StatusCode::OK && name.ends_with(&expected), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn of_several_rules_that_match_the_first_by_name_counts() {
         let (_app, st, _d) = app().await;
         crate::sql::query("INSERT INTO correspondents (id, name, \"match\", matching_algorithm, is_insensitive) VALUES (1, 'Power', 'power', 1, 1), (2, 'Bank', 'bank', 1, 1), (3, 'Zoo', 'zoo', 1, 1)")
@@ -2014,22 +2048,16 @@ mod tests {
     async fn files_are_kept_by_version_and_download_together() {
         let (app, st, _d) = app().await;
         let t = login(&app).await;
-        for (id, name, text) in [
-            (1, "Bill.txt", "one"),
-            (2, "bill.txt", "two"),
-            (3, "gone.txt", "three"),
-        ] {
+        for (id, name, text) in [(1, "Bill", "one"), (2, "bill", "two"), (3, "gone", "three")] {
             document(&st, id, None, "text/plain", text).await;
             std::fs::write(st.cfg.originals_dir().join(format!("{id}.txt")), text).unwrap();
-            crate::sql::query(
-                "UPDATE documents SET filename = ?, original_filename = ? WHERE id = ?",
-            )
-            .bind(format!("{id}.txt"))
-            .bind(name)
-            .bind(id)
-            .execute(&st.pool)
-            .await
-            .unwrap();
+            crate::sql::query("UPDATE documents SET filename = ?, title = ? WHERE id = ?")
+                .bind(format!("{id}.txt"))
+                .bind(name)
+                .bind(id)
+                .execute(&st.pool)
+                .await
+                .unwrap();
         }
         let file = async |uri: &str| {
             call(&app, "GET", uri, Some(&t), None, None).await.1["cache-control"].clone()
@@ -2063,7 +2091,7 @@ mod tests {
         let read = |n: &str| std::fs::read_to_string(out.join(n)).unwrap();
         // names that differ in upper and lower case only would be one file on Windows
         assert_eq!(
-            (read("Bill.txt"), read("2_bill.txt")),
+            (read("2024-01-01 Bill.txt"), read("2024-01-01 bill (2).txt")),
             ("one".into(), "two".into())
         );
         std::fs::remove_file(st.cfg.originals_dir().join("3.txt")).unwrap();

@@ -34,7 +34,6 @@ fn plain(c: char) -> [Option<char>; 2] {
 }
 
 /// A word without upper case and accents, as the search index of the app has it.
-#[allow(dead_code)] // the server has no use for it
 pub fn fold(s: &str) -> String {
     s.chars()
         .flat_map(|c| match c {

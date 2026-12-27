@@ -240,7 +240,7 @@ pub async fn run(
                 };
                 let archive_sum = f.archive.as_deref().map(sum).transpose()?;
                 crate::sql::query("UPDATE documents SET checksum = ?, archive_checksum = ?, modified = ? WHERE id = ?")
-                    .bind(sum(&f.orig)?).bind(archive_sum).bind(chrono::Utc::now().to_rfc3339()).bind(id)
+                    .bind(sum(&f.orig)?).bind(archive_sum).bind(crate::sql::now()).bind(id)
                     .execute(&st.pool).await?;
             }
         }

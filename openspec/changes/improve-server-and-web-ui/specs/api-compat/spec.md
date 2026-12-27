@@ -54,3 +54,10 @@ Answers of the API SHALL carry `Cache-Control: no-store` unless they are files. 
 #### Scenario: Signed out on a shared computer
 - **WHEN** somebody signs out and another person looks through the browser's cache
 - **THEN** there are no lists or texts of documents in it
+
+### Requirement: Names of files
+Files SHALL be given away under a name made of the document's date, its correspondent and its title: as a download, in a ZIP file, by share links, and in `archived_file_name`. `original_file_name` SHALL stay the name the file was sent with.
+
+#### Scenario: Photo of a bill
+- **WHEN** `IMG_2041.jpg` became the document "Bill May" of "Power Company" of 2 January 2025 and somebody downloads it
+- **THEN** the file is called "2025-01-02 Power Company Bill May.pdf"

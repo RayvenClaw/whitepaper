@@ -194,7 +194,7 @@ pub async fn maybe_train(pool: &crate::sql::Pool) -> Result<bool> {
     let model = train(pool, fp).await?;
     let blob = serde_json::to_vec(&model)?;
     crate::sql::query("INSERT INTO classifier_model (id, trained, model) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET trained = excluded.trained, model = excluded.model")
-        .bind(chrono::Utc::now().to_rfc3339()).bind(blob).execute(pool).await?;
+        .bind(crate::sql::now()).bind(blob).execute(pool).await?;
     *slot().write().unwrap() = Some(Arc::new(model));
     Ok(true)
 }

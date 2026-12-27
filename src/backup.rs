@@ -321,7 +321,7 @@ pub async fn stage_database(st: &AppState) -> Result<Stage> {
     let m = Manifest {
         format: FORMAT_VERSION,
         app_version: st.cfg.version.into(),
-        created: chrono::Utc::now().to_rfc3339(),
+        created: crate::sql::now(),
         schema_version: schema,
         documents: docs,
         db_sha256: sha.clone(),
@@ -524,7 +524,7 @@ pub fn write_archive(
     let manifest = Manifest {
         format: FORMAT_VERSION,
         app_version: cfg.version.into(),
-        created: chrono::Utc::now().to_rfc3339(),
+        created: crate::sql::now(),
         schema_version: stage.schema_version,
         documents: stage.documents,
         db_sha256: stage.db_sha256.clone(),
@@ -1159,7 +1159,7 @@ pub async fn run_backup(st: &AppState, trigger: &str, only: Option<&str>) -> Res
     let id = crate::sql::query(
         "INSERT INTO backup_runs (started, trigger_source, status) VALUES (?, ?, 'running')",
     )
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(crate::sql::now())
     .bind(trigger)
     .execute(&st.pool)
     .await?
@@ -1225,7 +1225,7 @@ pub async fn run_backup(st: &AppState, trigger: &str, only: Option<&str>) -> Res
     crate::sql::query(
         "UPDATE backup_runs SET finished = ?, status = ?, targets = ?, error = ? WHERE id = ?",
     )
-    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(crate::sql::now())
     .bind(status)
     .bind(Value::Array(results).to_string())
     .bind(&error)
@@ -1289,7 +1289,7 @@ pub fn spawn_scheduler(st: AppState) {
         let left = crate::sql::query(
             "UPDATE backup_runs SET status = 'failed', finished = ?, error = ? WHERE status = 'running'",
         )
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(crate::sql::now())
         .bind(INTERRUPTED)
         .execute(&st.pool)
         .await;
@@ -1488,7 +1488,7 @@ mod tests {
         };
         let interrupted = async || {
             crate::sql::query("INSERT INTO backup_runs (started, trigger_source, status, error) VALUES (?, 'schedule', 'failed', ?)")
-                .bind(chrono::Utc::now().to_rfc3339()).bind(INTERRUPTED).execute(&st.pool).await.unwrap();
+                .bind(crate::sql::now()).bind(INTERRUPTED).execute(&st.pool).await.unwrap();
         };
         interrupted().await;
         tick(&st).await.unwrap();

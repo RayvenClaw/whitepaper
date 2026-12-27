@@ -39,6 +39,31 @@ fn shorten(name: &str) -> String {
     name[..end].trim_end_matches([' ', '.']).to_string()
 }
 
+/// The name people get a document's file under: "2025-01-02 Power Company Bill.pdf" says more than "scan_0001.pdf".
+/// `ending` with its dot.
+pub fn public_name(
+    created: &str,
+    correspondent: Option<&str>,
+    title: &str,
+    ending: &str,
+) -> String {
+    let day: String = created.chars().take(10).collect();
+    let parts = [Some(day.as_str()), correspondent, Some(title)];
+    let name: Vec<&str> = parts
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    format!("{}{ending}", shorten(&sanitize(&name.join(" "))))
+}
+
+/// The ending of a stored file, with its dot.
+pub fn ending(filename: &str) -> String {
+    let ending = Path::new(filename).extension().and_then(|e| e.to_str());
+    ending.map(|e| format!(".{e}")).unwrap_or_default()
+}
+
 const MONTHS: [&str; 12] = [
     "January",
     "February",
@@ -494,6 +519,19 @@ pub async fn purge_expired_trash(st: &AppState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn files_are_given_away_under_a_name_that_says_what_they_are() {
+        let name =
+            |who, title| public_name("2025-01-02T00:00:00Z", who, title, &ending("a/7.x.png"));
+        assert_eq!(
+            name(Some("Bank Süd"), "Statement 1/2"),
+            "2025-01-02 Bank Süd Statement 1_2.png"
+        );
+        assert_eq!(name(None, " "), "2025-01-02.png");
+        assert!(name(None, &"ä".repeat(200)).len() <= 204);
+        assert_eq!(ending("0000001"), "");
+    }
+
     #[test]
     fn long_names_fit_the_file_system() {
         assert_eq!(shorten("Rechnung"), "Rechnung");

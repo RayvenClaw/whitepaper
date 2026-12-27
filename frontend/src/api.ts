@@ -190,8 +190,15 @@ export function saveBlob(blob: Blob, name: string) {
   setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
 }
 
-export async function download(path: string, name: string, init?: RequestInit) {
+/** The name the server gives a file. */
+export const nameOf = (disposition: string | null) => {
+  const name = disposition?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  return name ? decodeURIComponent(name) : "document";
+};
+
+/** Without a name it is saved under the one the server gives it. */
+export async function download(path: string, name?: string, init?: RequestInit) {
   const res = await apiFetch(path, init);
   if (!res.ok) throw new ApiError(res.status, await res.json().catch(() => null));
-  saveBlob(await res.blob(), name);
+  saveBlob(await res.blob(), name ?? nameOf(res.headers.get("content-disposition")));
 }

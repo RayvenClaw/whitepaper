@@ -42,7 +42,7 @@ fn list<'a>(f: &'a Map<String, Value>, k: &str) -> impl Iterator<Item = &'a Valu
     f.get(k).and_then(|v| v.as_array()).into_iter().flatten()
 }
 fn time(f: &Map<String, Value>, k: &str) -> String {
-    os(f, k).unwrap_or_else(|| chrono::Utc::now().to_rfc3339())
+    os(f, k).unwrap_or_else(crate::sql::now)
 }
 
 /// Django permission lists: pks (resolved through `auth.permission`), `[codename, app, model]` natural keys, or plain codenames.
@@ -1097,6 +1097,31 @@ pub async fn run(
         };
         maps.entry("savedview").or_default().insert(pk, id);
     }
+    // which of them the new accounts have on their start page and in their menu
+    if let Some(views) = maps.get("savedview") {
+        for uid in &new_users {
+            let settings: Option<String> =
+                sql::scalar("SELECT settings FROM ui_settings WHERE user_id = ?")
+                    .bind(*uid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(mut settings) = settings.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            else {
+                continue;
+            };
+            for key in ["dashboard_views_visible_ids", "sidebar_views_visible_ids"] {
+                if let Some(ids) = settings["saved_views"][key].as_array() {
+                    let ids = ids.iter().filter_map(|v| views.get(&v.as_i64()?).copied());
+                    settings["saved_views"][key] = ids.collect::<Vec<i64>>().into();
+                }
+            }
+            sql::query("UPDATE ui_settings SET settings = ? WHERE user_id = ?")
+                .bind(settings.to_string())
+                .bind(*uid)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
 
     // ---- permissions on single objects
     for (model, subject, subjects) in [
@@ -1562,6 +1587,134 @@ mod tests {
         let r = import_zip(&st, &zip, false).await.unwrap();
         assert_eq!((r.imported, r.already_here), (0, 2));
         assert_eq!(text(counts).await, before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Everything a server has, one line for each: to compare two of them.
+    async fn all_of(st: &AppState) -> Vec<String> {
+        let mut out = vec![];
+        for q in [
+            "SELECT 'user', id, username, is_superuser, permissions, NULL FROM users",
+            "SELECT 'group', id, name, permissions, (SELECT group_concat(user_id) FROM user_groups WHERE group_id = id), NULL FROM groups",
+            "SELECT 'tag', id, name, color, is_inbox_tag, \"match\" FROM tags",
+            "SELECT 'path', id, name, path, owner_id, NULL FROM storage_paths",
+            "SELECT 'field', id, name, data_type, extra_data, NULL FROM custom_fields",
+            "SELECT 'value', document_id, field_id, value, NULL, NULL FROM custom_field_instances",
+            "SELECT 'view', id, name, owner_id, filter_rules, display_fields FROM saved_views",
+            "SELECT 'settings', user_id, settings, NULL, NULL, NULL FROM ui_settings",
+            "SELECT 'note', id, document_id, note, user_id, created FROM notes",
+            "SELECT 'link', id, slug, document_id, expiration, file_version FROM share_links",
+            "SELECT 'shared', object_type, object_id, subject_type, subject_id, perm FROM object_perms",
+            "SELECT 'document', id, title, content, checksum || created || added || coalesce(deleted_at, ''), original_filename || coalesce(storage_path_id, '') || coalesce(archive_serial_number, '') || coalesce(archive_checksum, '') FROM documents",
+            "SELECT 'tagged', document_id, tag_id, NULL, NULL, NULL FROM document_tags",
+        ] {
+            let q = format!(
+                "SELECT json_array(a, b, c, d, e, f) FROM (SELECT NULL a, NULL b, NULL c, NULL d, NULL e, NULL f WHERE 0 UNION ALL {q})"
+            );
+            let mut rows: Vec<String> = sql::scalar(q).fetch_all(&st.pool).await.unwrap();
+            rows.sort();
+            out.extend(rows);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn an_export_has_everything_and_can_be_imported() {
+        let root = std::env::temp_dir().join(format!("wp-round-{}", uuid::Uuid::new_v4()));
+        let st = state(&root.join("a")).await;
+        let long = format!("{}.txt", "ä".repeat(200));
+        let sha = |b: &[u8]| crate::enc::hex(Sha256::digest(b));
+        for (id, name, deleted) in [
+            (4, "one/1.txt", None),
+            (5, "2.txt", Some("2026-01-02T00:00:00.000000+00:00")),
+            (6, "gone.txt", None),
+        ] {
+            let text = format!("text {id}");
+            let file = st.cfg.originals_dir().join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            if id != 6 {
+                std::fs::write(&file, &text).unwrap();
+            }
+            sql::query("INSERT INTO documents (id, title, content, mime_type, checksum, created, modified, added, filename, original_filename, deleted_at) VALUES (?1, ?2, ?2, 'text/plain', ?3, '2025-01-02', '2026-01-01T00:00:00Z', '2026-01-0' || ?1 || 'T00:00:00Z', ?4, ?5, ?6)")
+                .bind(id).bind(&text).bind(sha(text.as_bytes())).bind(name).bind(&long).bind(deleted)
+                .execute(&st.pool).await.unwrap();
+        }
+        std::fs::write(st.cfg.archive_dir().join("1.pdf"), b"pdf").unwrap();
+        for q in [
+            "UPDATE documents SET archive_filename = '1.pdf', archive_serial_number = 7 WHERE id = 4",
+            "INSERT INTO groups (id, name, permissions) VALUES (3, 'Staff', '[\"view_document\",\"view_mailrule\"]')",
+            "INSERT INTO users (id, username, password_hash, date_joined, is_superuser, permissions) VALUES (8, 'ann', 'x', '2026-01-01T00:00:00Z', 1, '[\"view_tag\"]'), (9, 'bob', 'y', '2026-01-01T00:00:00Z', 0, '[]')",
+            "INSERT INTO user_groups (user_id, group_id) VALUES (9, 3)",
+            "INSERT INTO tags (id, name, color, is_inbox_tag, owner_id) VALUES (2, 'Inbox', '#a6cee3', 1, 8)",
+            "INSERT INTO storage_paths (id, name, path, owner_id) VALUES (2, 'By year', '{created_year}/{title}', 9)",
+            "UPDATE documents SET storage_path_id = 2",
+            "INSERT INTO document_tags (document_id, tag_id) VALUES (4, 2)",
+            "INSERT INTO custom_fields (id, name, data_type, extra_data, created) VALUES (1, 'Text', 'string', NULL, '2026'), (2, 'Day', 'date', NULL, '2026'), (3, 'Paid', 'boolean', NULL, '2026'), (4, 'Sum', 'monetary', NULL, '2026'), (5, 'See', 'documentlink', NULL, '2026'), (6, 'Kind', 'select', '{\"select_options\":[{\"id\":\"abc\",\"label\":\"Red\"}]}', '2026'), (7, 'Rate', 'float', NULL, '2026')",
+            "INSERT INTO custom_field_instances (document_id, field_id, value) VALUES (4, 1, '\"a\"'), (4, 2, '\"2026-03-04\"'), (4, 3, 'false'), (4, 4, '\"EUR12.50\"'), (4, 5, '[5]'), (4, 6, '\"abc\"'), (4, 7, '1.5'), (5, 1, 'null')",
+            "INSERT INTO saved_views (id, name, owner_id, show_on_dashboard, filter_rules, display_fields) VALUES (6, 'Mine', 8, 1, '[{\"rule_type\":6,\"value\":\"2\"},{\"rule_type\":7,\"value\":null}]', '[\"title\",\"tag\"]')",
+            "INSERT INTO notes (id, document_id, note, created, user_id) VALUES (3, 4, 'n', '2026-01-01T00:00:00Z', 9), (4, 5, 'in the trash', '2026-01-01T00:00:00Z', NULL), (5, 6, 'lost', '2026-01-01T00:00:00Z', NULL)",
+            "INSERT INTO share_links (id, slug, document_id, created, file_version, owner_id) VALUES (1, 'abc', 4, '2026-01-01T00:00:00Z', 'original', 8)",
+            "INSERT INTO object_perms (object_type, object_id, subject_type, subject_id, perm) VALUES ('document', 4, 'user', 9, 'view'), ('document', 4, 'user', 9, 'change'), ('tag', 2, 'group', 3, 'view'), ('document', 6, 'user', 9, 'view')",
+        ] {
+            sql::query(q).execute(&st.pool).await.unwrap();
+        }
+        sql::query("UPDATE documents SET archive_checksum = ? WHERE id = 4")
+            .bind(sha(b"pdf"))
+            .execute(&st.pool)
+            .await
+            .unwrap();
+
+        let dir = root.join("export");
+        let done = crate::migrate::export(&st, &dir).await.unwrap();
+        assert_eq!((done.documents, done.passwords), (2, 2));
+        assert!(done.problems.len() == 1 && done.problems[0].starts_with("document 6: copying"));
+        let manifest: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        // paperless-ngx puts in the records of one kind by their number
+        let mut numbers = HashSet::new();
+        for r in &manifest {
+            assert!(
+                numbers.insert((r["model"].to_string(), r["pk"].to_string())),
+                "twice: {r}"
+            );
+        }
+        let day = |r: &&Value| r["fields"]["field"] == 2;
+        let day = manifest.iter().find(day).unwrap();
+        assert_eq!(day["fields"]["value_date"], "2026-03-04");
+
+        // the lost one cannot be there
+        sql::query("DELETE FROM documents WHERE id = 6")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        sql::query("DELETE FROM object_perms WHERE object_id = 6")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        // where they are shown is said in the settings, as with paperless-ngx
+        let shown = r#"{"saved_views":{"dashboard_views_visible_ids":[6]}}"#;
+        sql::query("INSERT INTO ui_settings (user_id, settings) VALUES (8, ?)")
+            .bind(shown)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        let other = state(&root.join("b")).await;
+        let r = import_dir(&other, &dir, false).await.unwrap();
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let (a, b) = (all_of(&st).await, all_of(&other).await);
+        assert_eq!(a, b);
+
+        // into an archive that has a view with that number already
+        let third = state(&root.join("c")).await;
+        sql::query("INSERT INTO saved_views (id, name) VALUES (6, 'Another')")
+            .execute(&third.pool)
+            .await
+            .unwrap();
+        import_dir(&third, &dir, false).await.unwrap();
+        let shown: String = sql::scalar("SELECT json_extract(settings, '$.saved_views.dashboard_views_visible_ids[0]') || ' ' || (SELECT id FROM saved_views WHERE name = 'Mine') FROM ui_settings")
+            .fetch_one(&third.pool).await.unwrap();
+        let (setting, id) = shown.split_once(' ').unwrap();
+        assert!(setting == id && id != "6", "{shown}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

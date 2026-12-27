@@ -52,6 +52,11 @@ fn open(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
     Ok(c)
 }
 
+/// Now, the way times are stored and answered: to the microsecond, as paperless-ngx has them. Some programs cannot read more.
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, false)
+}
+
 impl Pool {
     /// Opens (creating if needed) the database file and verifies it can be used.
     pub async fn connect(path: &Path) -> Result<Pool> {

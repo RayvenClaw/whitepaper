@@ -35,7 +35,8 @@ docker compose logs whitepaper | grep password   # the password made up on the f
 * **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this.
 * **Matching**: `any/all/literal/regex/fuzzy` plus a pure-Rust `auto` classifier (TF-IDF + naive Bayes).
 * **Migration**: import a whole paperless-ngx archive in the web UI or on the command line ([how](#moving-from-paperless-ngx)): files, text, IDs,
-  notes, custom fields, saved views, share links, permissions, users and their passwords. `whitepaper export <dir>` writes the same format.
+  notes, custom fields, saved views, share links, permissions, users and their passwords. `whitepaper export <dir>` writes the same
+  format, for `document_importer` of paperless-ngx 3.6 to read: nobody is locked in.
 
 ## Android app
 
