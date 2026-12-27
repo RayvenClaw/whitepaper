@@ -39,6 +39,33 @@ for work in preact axum PDFium libwebp-sys "The Rust standard library"; do
 done
 echo "ok   the licence and the notices of the works of others are there"
 
+# "Position Amount / Electricity 118.80", words that are put on the page one by one: without pdfium they would be read as
+# one. The file is in here because CI has only this script to give to the container.
+base64 -d >/tmp/smoke.pdf <<'PDF'
+JVBERi0xLjQKMSAwIG9iago8PCAvVHlwZSAvQ2F0YWxvZyAvUGFnZXMgMiAwIFIgPj4KZW5kb2JqCjIgMCBvYmoKPDwgL1R5cGUgL1BhZ2VzIC9LaWRzIF
+szIDAgUl0gL0NvdW50IDEgPj4KZW5kb2JqCjMgMCBvYmoKPDwgL1R5cGUgL1BhZ2UgL1BhcmVudCAyIDAgUiAvTWVkaWFCb3ggWzAgMCA1OTUgODQyXSAv
+Q29udGVudHMgNCAwIFIgL1Jlc291cmNlcyA8PCAvRm9udCA8PCAvRjEgNSAwIFIgPj4gPj4gPj4KZW5kb2JqCjQgMCBvYmoKPDwgL0xlbmd0aCAxNDQgPj
+4Kc3RyZWFtCkJUIC9GMSAxMiBUZiAxIDAgMCAxIDUwIDcwMCBUbSAoUG9zaXRpb24pIFRqIDEgMCAwIDEgMjAwIDcwMCBUbSAoQW1vdW50KSBUaiAxIDAg
+MCAxIDUwIDY4MCBUbSAoRWxlY3RyaWNpdHkpIFRqIDEgMCAwIDEgMjAwIDY4MCBUbSAoMTE4LjgwKSBUaiBFVAplbmRzdHJlYW0KZW5kb2JqCjUgMCBvYm
+oKPDwgL1R5cGUgL0ZvbnQgL1N1YnR5cGUgL1R5cGUxIC9CYXNlRm9udCAvSGVsdmV0aWNhIC9FbmNvZGluZyAvV2luQW5zaUVuY29kaW5nID4+CmVuZG9i
+agp4cmVmCjAgNgowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAwMDAwMDkgMDAwMDAgbiAKMDAwMDAwMDA1OCAwMDAwMCBuIAowMDAwMDAwMTE1IDAwMDAwIG
+4gCjAwMDAwMDAyNDEgMDAwMDAgbiAKMDAwMDAwMDQzNiAwMDAwMCBuIAp0cmFpbGVyCjw8IC9TaXplIDYgL1Jvb3QgMSAwIFIgPj4Kc3RhcnR4cmVmCjUz
+MwolJUVPRgo=
+PDF
+b=smoke-test-boundary
+{ printf -- '--%s\r\nContent-Disposition: form-data; name="document"; filename="bill.pdf"\r\nContent-Type: application/pdf\r\n\r\n' $b
+  cat /tmp/smoke.pdf; printf '\r\n--%s--\r\n' $b; } >/tmp/body
+wget -q -O- --header "Authorization: Token $token" --header "Content-Type: multipart/form-data; boundary=$b" \
+  --post-file /tmp/body "$base/api/documents/post_document/" >/dev/null || fail "upload"
+n=0
+until [ "$(status --header "Authorization: Token $token" "$base/api/documents/1/")" = 200 ]; do
+  n=$((n + 1)); [ $n -lt 30 ] || fail "the document was not taken in"; sleep 1
+done
+wget -q -O- --header "Authorization: Token $token" "$base/api/documents/1/" | grep -q 'Position Amount\\nElectricity 118.80' \
+  || fail "the text of a PDF is not read by where its words are"
+[ "$(status --header "Authorization: Token $token" "$base/api/documents/1/page/1/")" = 200 ] || fail "a page is not drawn"
+echo "ok   a PDF is taken in, read and drawn"
+
 phones=$(wget -q -O- --header "Authorization: Token $token" "$base/api/profile/phones/")
 echo "$phones" | grep -q '"address":"https://phone.example.org"' || fail "the phone port is not set up: $phones"
 answer=$(printf 'GET /healthz HTTP/1.0\r\n\r\n' | nc -w 3 whitepaper 8443 | tr -d '\0' || true)
