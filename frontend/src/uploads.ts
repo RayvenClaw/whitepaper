@@ -12,6 +12,8 @@ export interface Item {
   taskId?: string;
   docId?: number | null;
   msg?: string;
+  /** What did not work although the document is there. */
+  notes?: string[];
 }
 export const uploads = signal<Item[]>([]);
 
@@ -38,6 +40,7 @@ function poll() {
         status: t.status,
         docId: t.related_document_ids[0] ?? t.result_data?.document_id ?? null,
         msg: t.result_data?.error_message ?? t.result_data?.reason,
+        notes: t.result_data?.notes,
       });
     }
     if (done) recount();

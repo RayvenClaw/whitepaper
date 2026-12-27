@@ -118,6 +118,9 @@ export default function Backup({ part }: { part?: string }) {
   } | null>(null);
   const [keyModal, setKeyModal] = useState<string | null>(null);
   const [importing, setImporting] = useState("");
+  const [again, setAgain] = useState("");
+  /** The archive that is being read, which takes minutes for a large one. */
+  const [verifying, setVerifying] = useState("");
 
   const load = async () => {
     const o = await api<Overview>("/api/backup/");
@@ -159,6 +162,11 @@ export default function Backup({ part }: { part?: string }) {
   const setLocal = (p: Partial<Settings["local"]>) => set({ local: { ...s.local, ...p } });
 
   const save = async () => {
+    // a slip would show only when the server is gone and the backup is needed
+    if (secrets.local_passphrase && secrets.local_passphrase !== again) {
+      toast("The two passphrases are not the same.", true);
+      return;
+    }
     try {
       const body: Record<string, unknown> = { settings: s };
       const sec: Record<string, string> = {};
@@ -169,6 +177,7 @@ export default function Backup({ part }: { part?: string }) {
       setOv(o);
       setDraft(o.settings);
       setSecrets({ pbs_password: "", local_passphrase: "" });
+      setAgain("");
       toast("Backup settings saved");
     } catch (e) {
       toast(errMsg(e), true);
@@ -233,8 +242,9 @@ export default function Backup({ part }: { part?: string }) {
       toast(errMsg(e), true);
     }
   };
-  const verify = (name: string) =>
-    attempt(async () => {
+  const verify = async (name: string) => {
+    setVerifying(name);
+    await attempt(async () => {
       const r = await api<{ ok: boolean; problems: string[]; files_checked?: number; documents?: number }>(
         `/api/backup/local/${encodeURIComponent(name)}/verify/`,
         { method: "POST", json: {} },
@@ -244,6 +254,8 @@ export default function Backup({ part }: { part?: string }) {
         !r.ok,
       );
     });
+    setVerifying("");
+  };
   const del = (name: string) =>
     confirm(`Delete ${name}?`) &&
     attempt(async () => {
@@ -354,14 +366,17 @@ export default function Backup({ part }: { part?: string }) {
                         {fmtDateTime(f.modified)}
                       </td>
                       <td class="right">
-                        <button onClick={() => verify(f.name)}>Verify</button>{" "}
-                        <button
-                          onClick={() =>
-                            attempt(() => download(`/api/backup/local/${encodeURIComponent(f.name)}/download/`, f.name))
-                          }
+                        <button disabled={!!verifying} onClick={() => verify(f.name)}>
+                          {verifying === f.name ? "Verifying…" : "Verify"}
+                        </button>{" "}
+                        {/* the browser saves it as it comes: it may be larger than the memory */}
+                        <a
+                          class="button"
+                          href={`/api/backup/local/${encodeURIComponent(f.name)}/download/`}
+                          download={f.name}
                         >
                           Download
-                        </button>{" "}
+                        </a>{" "}
                         <button class="danger" onClick={() => del(f.name)}>
                           Delete
                         </button>
@@ -470,6 +485,16 @@ export default function Backup({ part }: { part?: string }) {
                   value={secrets.local_passphrase}
                   onInput={(e) => setSecrets({ ...secrets, local_passphrase: (e.target as HTMLInputElement).value })}
                 />
+                {secrets.local_passphrase && (
+                  <input
+                    type="password"
+                    autocomplete="new-password"
+                    aria-label="Passphrase again"
+                    placeholder="once more"
+                    value={again}
+                    onInput={(e) => setAgain((e.target as HTMLInputElement).value)}
+                  />
+                )}
                 {ov.secrets.local_passphrase_set && (
                   <button type="button" onClick={() => clearSecret("local_passphrase")}>
                     Remove
@@ -479,7 +504,8 @@ export default function Backup({ part }: { part?: string }) {
             </label>
             <p class="muted">
               Archives are <code>tar.zst</code>; with a passphrase they are encrypted (age, scrypt) and named{" "}
-              <code>.age</code>. Every archive is read back and verified after it is written.
+              <code>.age</code>. Every archive is read back and verified after it is written.{" "}
+              <b>Nobody can open them without the passphrase</b>: keep a copy of it outside this server.
             </p>
           </section>
 
@@ -713,6 +739,7 @@ export default function Backup({ part }: { part?: string }) {
                 onClick={() => {
                   setDraft(ov.settings);
                   setSecrets({ pbs_password: "", local_passphrase: "" });
+                  setAgain("");
                 }}
               >
                 Discard

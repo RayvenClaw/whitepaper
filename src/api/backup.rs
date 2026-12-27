@@ -1,14 +1,14 @@
 //! Administrator API for backups (superuser only).
 use crate::api::extract::{Json, Path};
 use crate::{
+    api::documents,
     auth::AuthUser,
     backup,
     error::{ApiError, ApiResult},
     state::AppState,
 };
 use axum::{
-    body::Body,
-    extract::State,
+    extract::{Request, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -129,23 +129,13 @@ pub async fn local_download(
     State(st): State<AppState>,
     u: AuthUser,
     Path(name): Path<String>,
+    req: Request,
 ) -> ApiResult<Response> {
     admin(&u)?;
     let path = local_file(&st, &name).await?;
-    let f = tokio::fs::File::open(&path).await?;
-    let len = f.metadata().await?.len();
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (header::CONTENT_LENGTH, len.to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{name}\""),
-            ),
-        ],
-        Body::from_stream(tokio_util::io::ReaderStream::new(f)),
-    )
-        .into_response())
+    // an archive never changes, so a download that was broken off can go on
+    let (kind, tag) = (documents::disposition("attachment", &name), name);
+    documents::serve_file(path, req, Some("application/octet-stream"), kind, Some(tag)).await
 }
 
 pub async fn local_delete(

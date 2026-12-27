@@ -10,6 +10,7 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | `GET /api/documents/{id}/history/` | Always `[]` | No audit log in v1 |
 | Sessions | The SPA signs in with `POST /api/auth/login/` (HttpOnly cookie) instead of allauth's headless endpoints; `/api/token/` is unchanged | Different web-UI auth stack |
 | Two-factor | TOTP + recovery codes only (no WebAuthn); Basic auth is refused for accounts with 2FA | Smaller surface; Basic auth cannot carry a code |
+| Tags inside tags | `parent` is always `null` and `children` empty; another `parent` is refused (400). Imported ones stand next to each other | Not implemented |
 | Accounts | The only active superuser cannot be deleted, deactivated or demoted (400) | Nobody would be left who can manage users |
 | Request bodies | JSON only, except for `POST /api/token/` (also forms, as documented upstream) and `post_document`; others get 415 | A form cannot say whether `3` is a number or a title |
 | Passwords | Minimum 8 characters, not numeric-only, not the username | Replaces Django's validator set |

@@ -363,6 +363,12 @@ impl Entity {
         } else if !partial {
             return Err(ApiError::field("name", "This field is required."));
         }
+        if self.kind == "tag" && o.get("parent").is_some_and(|p| !p.is_null()) {
+            return Err(ApiError::field(
+                "parent",
+                "This server has no tags inside other tags.",
+            ));
+        }
         for (c, ty) in self.columns() {
             let Some(v) = o.get(*c) else { continue };
             let b = match ty {
@@ -430,10 +436,10 @@ impl Entity {
         u.require(&self.perm("add"))?;
         let cols = self.parse_body(&body, false)?;
         let owner = match body.get("owner") {
-            Some(Value::Null) => None,
-            Some(v) => v.as_i64(),
+            Some(v) => owner_in(&st.pool, v).await?,
             None => Some(u.id),
         };
+        check_perms(&st.pool, body.get("set_permissions")).await?;
         let name = body["name"].as_str().unwrap_or("").trim().to_string();
         self.check_unique(st, &name, owner, None).await?;
         let mut names: Vec<&str> = cols.iter().map(|(c, _)| *c).collect();
@@ -514,10 +520,10 @@ impl Entity {
                 .fetch_one(&st.pool)
                 .await?;
         let owner = match body.get("owner") {
-            Some(Value::Null) => None,
-            Some(v) => v.as_i64(),
+            Some(v) => owner_in(&st.pool, v).await?,
             None => cur_owner,
         };
+        check_perms(&st.pool, body.get("set_permissions")).await?;
         if let Some(n) = body.get("name").and_then(|n| n.as_str()) {
             self.check_unique(st, n.trim(), owner, Some(id)).await?;
         }

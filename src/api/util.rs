@@ -348,6 +348,86 @@ pub async fn guard_sharing(
     }
 }
 
+/// A text from a request. Anything that is none is refused: taken for an empty one it would erase what is there.
+pub fn text_in(field: &str, v: &Value) -> ApiResult<String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Null => Err(ApiError::field(field, "This field may not be null.")),
+        _ => Err(ApiError::field(field, "Not a valid string.")),
+    }
+}
+
+/// Who is to own something. Only `null` means nobody: what nobody owns is seen by everybody, so anything that is no user is
+/// refused and not taken for that.
+pub async fn owner_in(pool: &crate::sql::Pool, v: &Value) -> ApiResult<Option<i64>> {
+    let id = match v {
+        Value::Null => return Ok(None),
+        Value::String(s) => s.parse().ok(),
+        v => v.as_i64(),
+    };
+    let id: i64 =
+        id.ok_or_else(|| ApiError::field("owner", "Incorrect type. Expected pk value."))?;
+    known(pool, "owner", "users", &[id]).await?;
+    Ok(Some(id))
+}
+
+async fn known(pool: &crate::sql::Pool, field: &str, table: &str, ids: &[i64]) -> ApiResult<()> {
+    let there: Vec<i64> = crate::sql::scalar(format!("SELECT id FROM {table} WHERE id {IN_IDS}"))
+        .bind(id_list(ids))
+        .fetch_all(pool)
+        .await?;
+    match ids.iter().find(|i| !there.contains(i)) {
+        Some(i) => Err(ApiError::field(
+            field,
+            &format!("Invalid pk \"{i}\" - object does not exist."),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Permission, kind of subject and who, of a `set_permissions` body.
+type Shares = Vec<(&'static str, &'static str, Vec<i64>)>;
+
+fn shares(sp: &Value) -> ApiResult<Shares> {
+    let wrong = |what: &str| ApiError::field("set_permissions", what);
+    if !sp.is_object() && !sp.is_null() {
+        return Err(wrong("Invalid data. Expected a dictionary."));
+    }
+    let mut out = vec![];
+    for perm in ["view", "change"] {
+        let of = &sp[perm];
+        if !of.is_object() && !of.is_null() {
+            return Err(wrong("Invalid data. Expected a dictionary."));
+        }
+        for (subject, key) in [("user", "users"), ("group", "groups")] {
+            let ids = match &of[key] {
+                Value::Null => vec![],
+                Value::Array(a) => a
+                    .iter()
+                    .map(|v| match v {
+                        Value::String(s) => s.parse().ok(),
+                        v => v.as_i64(),
+                    })
+                    .collect::<Option<Vec<i64>>>()
+                    .ok_or_else(|| wrong("A valid integer is required."))?,
+                _ => return Err(wrong("Expected a list of items.")),
+            };
+            out.push((perm, subject, ids));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether a `set_permissions` body can be taken: before anything else of a request is done.
+pub async fn check_perms(pool: &crate::sql::Pool, sp: Option<&Value>) -> ApiResult<()> {
+    for (_, subject, ids) in shares(sp.unwrap_or(&Value::Null))? {
+        let table = if subject == "user" { "users" } else { "groups" };
+        known(pool, "set_permissions", table, &ids).await?;
+    }
+    Ok(())
+}
+
 /// Replace object permissions from `set_permissions` body.
 pub async fn set_perms(pool: &crate::sql::Pool, kind: &str, id: i64, sp: &Value) -> ApiResult<()> {
     let mut tx = pool.begin().await?;
@@ -364,7 +444,7 @@ pub async fn share(
     sp: &Value,
     merge: bool,
 ) -> ApiResult<()> {
-    let list = id_list(ids);
+    let (list, shares) = (id_list(ids), shares(sp)?);
     if !merge {
         crate::sql::query(format!(
             "DELETE FROM object_perms WHERE object_type = ? AND object_id {IN_IDS}"
@@ -374,15 +454,9 @@ pub async fn share(
         .execute(&mut *tx)
         .await?;
     }
-    for perm in ["view", "change"] {
-        for (sub, key) in [("user", "users"), ("group", "groups")] {
-            let who: Vec<i64> = sp[perm][key]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
-                .unwrap_or_default();
-            crate::sql::query("INSERT OR IGNORE INTO object_perms (object_type, object_id, subject_type, subject_id, perm) SELECT ?, o.value, ?, w.value, ? FROM json_each(?) o, json_each(?) w")
-                .bind(kind).bind(sub).bind(perm).bind(&list).bind(id_list(&who)).execute(&mut *tx).await?;
-        }
+    for (perm, subject, who) in shares {
+        crate::sql::query("INSERT OR IGNORE INTO object_perms (object_type, object_id, subject_type, subject_id, perm) SELECT ?, o.value, ?, w.value, ? FROM json_each(?) o, json_each(?) w")
+            .bind(kind).bind(subject).bind(perm).bind(&list).bind(id_list(&who)).execute(&mut *tx).await?;
     }
     Ok(())
 }

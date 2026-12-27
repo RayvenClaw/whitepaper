@@ -51,3 +51,31 @@ Files SHALL be sent a few at a time, with how many are done, and the browser SHA
 #### Scenario: Two hundred files
 - **WHEN** 200 files are dropped on the page
 - **THEN** three are sent at a time, and the page says how many of the 200 are done
+
+### Requirement: Preview on phones
+Browsers that cannot show a PDF inside a page SHALL show its pages as pictures, one below the other, which open the PDF when touched. `GET /api/documents/{id}/page/{n}/` SHALL give such a picture to those who may see the document.
+
+#### Scenario: Phone without the app
+- **WHEN** a PDF with three pages is opened on an iPhone
+- **THEN** all three can be scrolled through and read
+
+### Requirement: Drafts are private
+What was written but not saved SHALL stay in the browser for the account that wrote it only. Signing out SHALL delete it, after asking if there is any.
+
+#### Scenario: Shared computer
+- **WHEN** somebody begins a letter and signs out, and another person signs in
+- **THEN** the other one finds no letter
+
+### Requirement: Encryption without a slip
+A new passphrase for backups SHALL have to be entered twice, and the page SHALL say that nobody can open them without it.
+
+#### Scenario: Slip of a finger
+- **WHEN** the two are not the same
+- **THEN** nothing is saved, and the page says why
+
+### Requirement: Downloads of any size
+Backups SHALL be saved by the browser while they arrive, and a download that was broken off SHALL be able to go on.
+
+#### Scenario: Large backup
+- **WHEN** a backup of 30 GB is downloaded with a computer that has 8 GB of memory
+- **THEN** it is saved

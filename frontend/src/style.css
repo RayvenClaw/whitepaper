@@ -1208,6 +1208,17 @@ tr.sel {
   background: #fff;
   object-fit: contain;
 }
+.preview .pages {
+  display: grid;
+  gap: 0.75rem;
+}
+.preview .pages img {
+  position: static;
+  display: block;
+  height: auto;
+  /* about the room it will take, so that not all of them are fetched at once */
+  min-height: 60dvh;
+}
 @media (max-width: 1000px) {
   .detail {
     grid-template-columns: minmax(0, 1fr);
@@ -1216,7 +1227,7 @@ tr.sel {
     order: 0;
   }
   .preview iframe,
-  .preview img {
+  .preview > img {
     position: static;
     height: 60dvh;
   }

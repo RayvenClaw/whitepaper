@@ -1,6 +1,7 @@
 import { type JSX, render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { ApiError, api, authed, login, logout } from "./api";
+import { leaveDrafts } from "./drafts";
 import { Icon, type IconName } from "./icons";
 import { GO, shown, useKeys } from "./keys";
 import { activeKey, type Entry, groups, menuViews, recount, SETTINGS, startHref } from "./menu";
@@ -308,7 +309,7 @@ function Shell() {
               class="outbtn"
               title="Sign out"
               onClick={() => {
-                if (mayLeave()) void logout().then(() => (me.value = null));
+                if (mayLeave() && leaveDrafts(confirm)) void logout().then(() => (me.value = null));
               }}
             >
               <Icon name="out" />

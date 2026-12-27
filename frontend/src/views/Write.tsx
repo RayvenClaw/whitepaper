@@ -1,39 +1,12 @@
 // Memos and letters: written here, made into a PDF by the server, filed like any other document.
 import { useEffect, useRef, useState } from "preact/hooks";
 import { AboutFields, LookFields } from "../about";
+import { type Draft, EMPTY, type Kind, keepDraft, readDraft } from "../drafts";
 import { isoDay, type Letter, longDate, lost, type Memo, makePdf, pdfName, readNote } from "../notes";
 import { type About, byName, type Look, nameIn, prefs, setPrefs, type Template } from "../prefs";
 import { navigate, params, path } from "../router";
 import { attempt, errMsg, Head, Link, Modal, Tabs, toast } from "../ui";
 import { upload } from "../uploads";
-
-type Kind = "memo" | "letter";
-interface Draft {
-  title: string;
-  text: string;
-  recipient: string;
-  placeDate: string;
-  /** Undefined until changed: then that of the last letter. */
-  sender?: string;
-  contact?: string;
-}
-const EMPTY: Draft = { title: "", text: "", recipient: "", placeDate: "" };
-const key = (k: Kind) => `whitepaper-draft-${k}`;
-const readDraft = (k: Kind): Draft => {
-  try {
-    return { ...EMPTY, ...(JSON.parse(localStorage.getItem(key(k)) ?? "{}") as Partial<Draft>) };
-  } catch {
-    return EMPTY;
-  }
-};
-const keepDraft = (k: Kind, d: Draft | null) => {
-  try {
-    if (d) localStorage.setItem(key(k), JSON.stringify(d));
-    else localStorage.removeItem(key(k));
-  } catch {
-    // without storage a draft lasts as long as the page
-  }
-};
 
 export default function Write() {
   const kind: Kind = params(path.value).get("kind") === "letter" ? "letter" : "memo";

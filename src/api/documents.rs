@@ -9,8 +9,8 @@ use crate::{
 use axum::{
     Extension,
     extract::{Query, Request, State},
-    http::{HeaderMap, StatusCode, Uri},
-    response::Response,
+    http::{HeaderMap, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -460,23 +460,23 @@ async fn update(
     require_change(&st, &u, id).await?;
     let o = obj(&b)?;
     guard_sharing(&st.pool, &u, "document", "documents", id, &b).await?;
+    check_perms(&st.pool, o.get("set_permissions")).await?;
+    let owner = match o.get("owner") {
+        Some(v) => Some(owner_in(&st.pool, v).await?),
+        None => None,
+    };
     let mut tx = st.pool.begin().await?;
     if let Some(v) = o.get("title") {
+        let title: String = text_in("title", v)?.chars().take(128).collect();
         crate::sql::query("UPDATE documents SET title = ? WHERE id = ?")
-            .bind(
-                v.as_str()
-                    .unwrap_or("")
-                    .chars()
-                    .take(128)
-                    .collect::<String>(),
-            )
+            .bind(title)
             .bind(id)
             .execute(&mut *tx)
             .await?;
     }
     if let Some(v) = o.get("content") {
         crate::sql::query("UPDATE documents SET content = ? WHERE id = ?")
-            .bind(v.as_str().unwrap_or(""))
+            .bind(text_in("content", v)?)
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -619,9 +619,9 @@ async fn update(
             .await?;
         }
     }
-    if let Some(v) = o.get("owner") {
+    if let Some(owner) = owner {
         crate::sql::query("UPDATE documents SET owner_id = ? WHERE id = ?")
-            .bind(v.as_i64())
+            .bind(owner)
             .bind(id)
             .execute(&mut *tx)
             .await?;
@@ -631,11 +631,11 @@ async fn update(
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    if let Some(sp) = o.get("set_permissions") {
+        share(&mut tx, "document", &[id], sp, false).await?;
+    }
     crate::search::reindex_tx(&mut tx, &[id]).await?;
     tx.commit().await?;
-    if let Some(sp) = o.get("set_permissions") {
-        set_perms(&st.pool, "document", id, sp).await?;
-    }
     crate::files::refresh_filename(&st, id).await.ok();
     let r = load_row(&st, &u, id, false).await?;
     Ok(Json(
@@ -715,7 +715,7 @@ pub async fn soft_delete(st: &AppState, ids: &[i64]) -> ApiResult<()> {
 
 // ---- files ----------------------------------------------------------------------------
 
-async fn serve_file(
+pub async fn serve_file(
     path: std::path::PathBuf,
     req: Request,
     content_type: Option<&str>,
@@ -869,6 +869,49 @@ fn inline_type(mime: &str) -> &'static str {
             "text/plain; charset=utf-8"
         }
         None => "application/octet-stream",
+    }
+}
+
+/// About 150 dpi for a page of A4: enough to read, and to enlarge a little.
+const PAGE_WIDTH: u32 = 1240;
+
+/// One page as a picture, for browsers that cannot show a PDF inside a page, as on most phones.
+pub async fn page(
+    State(st): State<AppState>,
+    u: AuthUser,
+    Path((id, n)): Path<(i64, i32)>,
+    req: Request,
+) -> ApiResult<Response> {
+    let f = select_file(&st, &u, id, false, false).await?;
+    if f.mime != "application/pdf" || n < 1 {
+        return Err(ApiError::not_found());
+    }
+    let tag = format!("\"{}-{n}\"", f.etag);
+    let versioned = req.uri().query().is_some_and(|q| q.starts_with("v="));
+    let headers = [
+        (header::ETAG, tag.clone()),
+        (header::CONTENT_TYPE, "image/webp".into()),
+        (
+            header::CACHE_CONTROL,
+            crate::serve::keep_for(versioned).into(),
+        ),
+    ];
+    let known = req.headers().get(header::IF_NONE_MATCH);
+    if known.is_some_and(|k| k.as_bytes() == tag.as_bytes()) {
+        return Ok((StatusCode::NOT_MODIFIED, headers).into_response());
+    }
+    let picture = tokio::task::spawn_blocking(move || {
+        let pdf = std::fs::read(&f.path)?;
+        crate::thumbs::file(&crate::render::render_page(&pdf, n - 1, PAGE_WIDTH)?)
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
+    match picture {
+        Ok(p) => Ok((headers, p).into_response()),
+        Err(e) => {
+            tracing::debug!("page {n} of document {id}: {e:#}");
+            Err(ApiError::not_found())
+        }
     }
 }
 

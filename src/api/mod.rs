@@ -522,6 +522,7 @@ pub fn router(st: AppState) -> Router {
         )
         .route("/api/documents/{id}/download/", get(documents::download))
         .route("/api/documents/{id}/preview/", get(documents::preview))
+        .route("/api/documents/{id}/page/{n}/", get(documents::page))
         .route("/api/documents/{id}/thumb/", get(documents::thumb))
         .route("/api/documents/{id}/metadata/", get(documents::metadata))
         .route(
@@ -1808,6 +1809,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_download_of_a_backup_can_go_on_where_it_broke_off() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let dir = st.cfg.data_dir.join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "whitepaper-backup-20260101T000000Z.tar.zst";
+        std::fs::write(dir.join(name), "0123456789").unwrap();
+        let get = async |t: &str, range: Option<&str>| {
+            let uri = format!("/api/backup/local/{name}/download/");
+            let mut r = Request::get(uri).header("authorization", format!("Token {t}"));
+            if let Some(range) = range {
+                r = r.header("range", range);
+            }
+            let r = app
+                .clone()
+                .oneshot(r.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let (s, h) = (r.status(), r.headers().clone());
+            let b = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (s, h, String::from_utf8_lossy(&b).to_string())
+        };
+        let (s, h, b) = get(&t, None).await;
+        assert_eq!((s, b.as_str()), (StatusCode::OK, "0123456789"));
+        assert!(h["content-disposition"].to_str().unwrap().contains(name));
+        let (s, _, b) = get(&t, Some("bytes=7-")).await;
+        assert_eq!((s, b.as_str()), (StatusCode::PARTIAL_CONTENT, "789"));
+        let (_, other) = account(&app, &t, "eve", json!(["view_document"])).await;
+        assert_eq!(get(&other, None).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn phones_get_pages_as_pictures() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let page = |w: f32| crate::pdfgen::PdfPage {
+            img: image::DynamicImage::new_luma8(100, 140),
+            jpeg: None,
+            words: vec![],
+            size_pt: Some((w, 842.0)),
+            dpi: 72.0,
+        };
+        let pdf = crate::pdfgen::build(&[page(595.0), page(421.0)], "t").unwrap();
+        let id = ingest(&st, "two.pdf", &pdf).await;
+        let get = async |token: &str, uri: String, known: Option<&str>| {
+            let mut r = Request::get(uri).header("authorization", format!("Token {token}"));
+            if let Some(k) = known {
+                r = r.header("if-none-match", k);
+            }
+            let r = app
+                .clone()
+                .oneshot(r.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let (s, h) = (r.status(), r.headers().clone());
+            (
+                s,
+                h,
+                axum::body::to_bytes(r.into_body(), 1 << 24).await.unwrap(),
+            )
+        };
+        let uri = |n: i32| format!("/api/documents/{id}/page/{n}/?v=1");
+        let (s, h, b) = get(&t, uri(2), None).await;
+        assert_eq!(
+            (s, &h["content-type"]),
+            (StatusCode::OK, &"image/webp".parse().unwrap())
+        );
+        assert!(h["cache-control"].to_str().unwrap().contains("immutable"));
+        let img = image::load_from_memory(&b).unwrap();
+        assert_eq!((img.width(), img.height()), (1240, 2480));
+        let tag = h["etag"].to_str().unwrap();
+        assert_eq!(get(&t, uri(2), Some(tag)).await.0, StatusCode::NOT_MODIFIED);
+        for n in [-1, 0, 3] {
+            assert_eq!(get(&t, uri(n), None).await.0, StatusCode::NOT_FOUND, "{n}");
+        }
+        let (_, eve) = account(&app, &t, "eve", json!(["view_document"])).await;
+        crate::sql::query("UPDATE documents SET owner_id = 1")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(get(&eve, uri(2), Some(tag)).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn downloads_have_names_that_say_what_they_are() {
         let (app, st, _d) = app().await;
         let t = login(&app).await;
@@ -2538,6 +2623,114 @@ mod tests {
             crate::sql::query("INSERT INTO object_perms (object_type, object_id, subject_type, subject_id, perm) VALUES (?,?,'user',?,?)")
                 .bind(kind).bind(id).bind(user).bind(*p).execute(&st.pool).await.unwrap();
         }
+    }
+
+    /// What cannot be understood is refused. Before, an owner that was no number made something visible to everybody.
+    #[tokio::test]
+    async fn owners_and_permissions_have_to_exist() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let (ann, _) = account(&app, &t, "ann", json!([])).await;
+        document(&st, 1, Some(1), "text/plain", "text").await;
+        let send = async |method: &str, uri: &str, b: Value| {
+            call(&app, method, uri, Some(&t), Some(b), None).await
+        };
+        let (s, _, tag) = send("POST", "/api/tags/", json!({"name": "a"})).await;
+        assert_eq!((s, &tag["owner"]), (StatusCode::CREATED, &json!(1)));
+        let tag = format!("/api/tags/{}/", tag["id"]);
+        let bulk =
+            |p: Value| json!({"documents": [1], "method": "set_permissions", "parameters": p});
+        let objects = |k: &str, v: &Value| json!({"objects": [1], "object_type": "tags", "operation": "set_permissions", k: v});
+        let users = |v: Value| json!({"view": {"users": v}});
+        for owner in [
+            json!("x"),
+            json!([ann]),
+            json!(1.5),
+            json!(999),
+            json!(true),
+        ] {
+            for (m, uri, b) in [
+                ("PATCH", "/api/documents/1/", json!({"owner": owner})),
+                ("PATCH", &tag, json!({"owner": owner})),
+                ("POST", "/api/tags/", json!({"name": "b", "owner": owner})),
+                (
+                    "POST",
+                    "/api/documents/bulk_edit/",
+                    bulk(json!({"owner": owner})),
+                ),
+                ("POST", "/api/bulk_edit_objects/", objects("owner", &owner)),
+            ] {
+                let (s, _, j) = send(m, uri, b).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST, "{uri} {owner}: {j}");
+            }
+        }
+        for sp in [
+            json!(5),
+            json!({"view": [ann]}),
+            users(json!(ann)),
+            users(json!(["x"])),
+            users(json!([999])),
+        ] {
+            for (m, uri, b) in [
+                (
+                    "PATCH",
+                    "/api/documents/1/",
+                    json!({"title": "new", "set_permissions": sp}),
+                ),
+                ("PATCH", &tag, json!({"name": "new", "set_permissions": sp})),
+                (
+                    "POST",
+                    "/api/tags/",
+                    json!({"name": "b", "set_permissions": sp}),
+                ),
+                (
+                    "POST",
+                    "/api/documents/bulk_edit/",
+                    bulk(json!({"owner": null, "set_permissions": sp})),
+                ),
+                (
+                    "POST",
+                    "/api/bulk_edit_objects/",
+                    objects("permissions", &sp),
+                ),
+            ] {
+                let (s, _, j) = send(m, uri, b).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST, "{uri} {sp}: {j}");
+            }
+        }
+        for b in [
+            json!({"title": null}),
+            json!({"content": null}),
+            json!({"content": ["x"]}),
+        ] {
+            let (s, _, _) = send("PATCH", "/api/documents/1/", b).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST);
+        }
+        let (s, _, _) = send("POST", "/api/tags/", json!({"name": "b", "parent": 1})).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        let get = async |u: &str| call(&app, "GET", u, Some(&t), None, None).await.2;
+        let d = get("/api/documents/1/?full_perms=true").await;
+        assert_eq!(
+            (
+                &d["owner"],
+                &d["title"],
+                &d["content"],
+                &d["permissions"]["view"]["users"]
+            ),
+            (&json!(1), &json!("t"), &json!("text"), &json!([])),
+            "nothing was changed"
+        );
+        assert_eq!(get("/api/tags/").await["count"], 1);
+        assert_eq!(get(&tag).await["name"], "a");
+
+        let b = json!({"owner": ann.to_string(), "title": 5, "set_permissions": users(json!([1]))});
+        let (s, _, d) = send("PATCH", "/api/documents/1/", b).await;
+        assert_eq!(
+            (s, &d["owner"], &d["title"]),
+            (StatusCode::OK, &json!(ann), &json!("5"))
+        );
+        let (_, _, d) = send("PATCH", "/api/documents/1/", json!({"owner": null})).await;
+        assert!(d["owner"].is_null());
     }
 
     /// Something shared with a user can be changed as far as allowed, but not taken over or destroyed.

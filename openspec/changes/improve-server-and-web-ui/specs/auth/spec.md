@@ -30,3 +30,14 @@ Every failed sign-in, with a password or Basic authentication, SHALL be logged i
 #### Scenario: Made-up address
 - **WHEN** a client sends `X-Forwarded-For: 1.2.3.4` through a reverse proxy, which adds the address it sees
 - **THEN** the log has the address the proxy saw
+
+### Requirement: Owners and permissions that exist
+An `owner` that is neither `null` nor an existing user, and a `set_permissions` with anything but existing users and groups, SHALL be refused with 400 before anything of the request takes effect.
+
+#### Scenario: Not a number
+- **WHEN** a client sends `{"owner": [3]}` for a document of the user 1
+- **THEN** the answer is 400 and the document still belongs to user 1, instead of to nobody, which everybody can see
+
+#### Scenario: Unknown user
+- **WHEN** a document is shared with the user 999, who does not exist
+- **THEN** the answer is 400, instead of a success that shared it with nobody

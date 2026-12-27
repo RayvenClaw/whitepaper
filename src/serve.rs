@@ -7,6 +7,14 @@ use axum::{
 use std::{path::Path, time::SystemTime};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+/// How long a browser may keep a file: for good if its version is in its address, else it has to ask each time.
+pub fn keep_for(versioned: bool) -> &'static str {
+    match versioned {
+        true => "private, max-age=31536000, immutable",
+        false => "private, max-age=0, must-revalidate",
+    }
+}
+
 /// Parsed `Range: bytes=…` (single range only; several ranges are answered with the whole file).
 #[derive(Debug, PartialEq)]
 pub enum Range {
@@ -92,13 +100,7 @@ pub async fn file(
         .header(header::CONTENT_TYPE, content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::LAST_MODIFIED, http_date(modified))
-        .header(
-            header::CACHE_CONTROL,
-            match keep {
-                true => "private, max-age=31536000, immutable",
-                false => "private, max-age=0, must-revalidate",
-            },
-        );
+        .header(header::CACHE_CONTROL, keep_for(keep));
     if let Ok(v) = HeaderValue::from_str(disposition) {
         base.headers_mut()
             .unwrap()

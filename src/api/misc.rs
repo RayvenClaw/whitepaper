@@ -2395,10 +2395,15 @@ pub async fn bulk_edit_objects(
             }
         }
         _ => {
+            check_perms(&st.pool, b.get("permissions")).await?;
+            let owner = match b.get("owner") {
+                Some(o) => Some(owner_in(&st.pool, o).await?),
+                None => None,
+            };
             for id in ids {
-                if let Some(o) = b.get("owner") {
+                if let Some(o) = owner {
                     crate::sql::query(format!("UPDATE {table} SET owner_id = ? WHERE id = ?"))
-                        .bind(o.as_i64())
+                        .bind(o)
                         .bind(id)
                         .execute(&st.pool)
                         .await?;

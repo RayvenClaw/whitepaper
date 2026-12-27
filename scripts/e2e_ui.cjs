@@ -218,7 +218,7 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   let loaded = 0; const previews = (r) => { if (/\/preview\//.test(r.url())) loaded = Date.now(); }; p.on("request", previews);
   await p.goto(base + "/upload"); await p.setInputFiles("input[type=file]", { name: "foto2.jpg", mimeType: "image/jpeg", buffer: Buffer.concat([photo, Buffer.from("x")]) });
   await p.click(".proposal button:has-text('Cut to fit')", { timeout: 120000 }); await p.waitForSelector(".toast:has-text('Cut to fit')");
-  await p.click(".uploads a:has-text('open document')"); await p.waitForSelector(".detail iframe"); const oid = docId();
+  await p.click(".uploads a:has-text('open document')"); await p.waitForSelector(".detail .preview :is(iframe, img)"); const oid = docId();
   await p.waitForFunction(() => !document.querySelector("details summary .badge"), null, { timeout: 120000 }); await p.waitForTimeout(1500);
   p.off("request", previews); const made = Date.parse(await modified(oid));
   check("a document opened while it is being cut ends up showing the cut", loaded > made && (await cropState(oid)) === "1:applied" && Math.abs((await thumbShape(oid)) - 0.707) < 0.03, `${loaded} ${made}`);
@@ -243,7 +243,7 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   };
   await p.goto(base + "/upload/scan"); await p.setInputFiles("input[type=file][multiple]", [1, 2].map((n) => ({ name: `d${n}.jpg`, mimeType: "image/jpeg", buffer: Buffer.concat([dim, Buffer.from(String(n))]) })));
   await p.waitForFunction(() => document.querySelectorAll(".scans img").length === 2); await p.click("button:has-text('as PDF')");
-  await p.click(".uploads a:has-text('open document')", { timeout: 120000 }); await p.waitForSelector(".detail iframe"); const did = docId();
+  await p.click(".uploads a:has-text('open document')", { timeout: 120000 }); await p.waitForSelector(".detail .preview :is(iframe, img)"); const did = docId();
   check("a badly lit scan is stored as it was sent", (await white(did)) < 0.05 && (await lookState(did)) === "");
   await p.click("summary:has-text('File tools')"); await openLooks();
   await p.waitForSelector(".looks .large img"); await p.screenshot({ path: `${shots}/clean-up.png` });
@@ -284,7 +284,7 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
     return c.toDataURL("image/jpeg", 0.85);
   }, "data:image/png;base64," + require("fs").readFileSync(`${fx}/rechnung_stadtwerke.png`).toString("base64"))).split(",")[1], "base64");
   await p.goto(base + "/upload"); await p.setInputFiles("input[type=file]", { name: "gefaltet.jpg", mimeType: "image/jpeg", buffer: waves });
-  await p.click(".uploads a:has-text('open document')", { timeout: 120000 }); await p.waitForSelector(".detail iframe"); const bid = docId();
+  await p.click(".uploads a:has-text('open document')", { timeout: 120000 }); await p.waitForSelector(".detail .preview :is(iframe, img)"); const bid = docId();
   await p.click("summary:has-text('File tools')"); await openLooks();
   check("creases stay unless somebody ticks it", !(await p.isChecked(".modal label:has-text('Smooth out creases') input")));
   const flatter = p.waitForResponse((r) => /look=bw&smooth=1/.test(r.url())); await p.check(".modal label:has-text('Smooth out creases') input");
@@ -406,6 +406,31 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   check("sign-in asks for the authentication code", true);
   await p.fill("input[name=c]", codes[0]); await p.click("button.primary"); await p.waitForSelector("text=Dashboard");
   check("recovery code signs in", true);
+
+  // ---- phones, which cannot show a PDF inside a page
+  const phone = await browser.newContext({ storageState: await ctx.storageState(), viewport: { width: 390, height: 780 }, hasTouch: true, isMobile: true });
+  const pp = await phone.newPage(); pp.on("pageerror", (e) => errors.push("phone: " + e.message));
+  const twoPages = (await (await ctx.request.get(base + "/api/documents/?page_size=100&fields=id,page_count")).json()).results.find((d) => d.page_count > 1);
+  await pp.goto(`${base}/documents/${twoPages.id}`); await pp.click("button:has-text('Preview')"); await pp.waitForSelector(".pages img");
+  await pp.waitForFunction(() => document.querySelector(".pages img").naturalWidth > 1000, null, { timeout: 15000 });
+  check("a phone shows the pages as pictures", (await pp.locator(".pages img").count()) === twoPages.page_count && !(await pp.locator("iframe").count()) && (await pp.evaluate(() => document.documentElement.scrollWidth <= innerWidth)));
+  await pp.screenshot({ path: `${shots}/pages-phone.png` }); await phone.close();
+
+  // ---- backup: a passphrase with a slip would show when it is too late
+  await p.goto(base + "/backup/settings"); const secret2 = p.locator("input[type=password]").first();
+  await secret2.fill("correct horse"); await p.fill("[aria-label='Passphrase again']", "correct hrose"); await p.click("button:has-text('Save settings')"); await p.waitForSelector(".toast.err:has-text('not the same')");
+  await p.fill("[aria-label='Passphrase again']", "correct horse"); await p.click("button:has-text('Save settings')"); await p.waitForSelector("text=Backup settings saved");
+  check("the passphrase of backups has to be the same twice", true);
+  await p.goto(base + "/backup"); await p.click("button:has-text('Local only')"); await p.waitForSelector("a[download$='.age']", { timeout: 30000 });
+  const [saved] = await Promise.all([p.waitForEvent("download"), p.click("a[download$='.age']")]);
+  check("an encrypted backup is made and saved by the browser itself", require("fs").statSync(await saved.path()).size > 1000 && (await p.locator(".badge:has-text('verified')").count()) > 0);
+
+  // ---- a letter that was begun is nothing for the next one at this computer
+  await p.goto(base + "/write"); await p.fill("textarea", "Only for me"); answer = false; await p.click("button:has-text('Sign out')");
+  check("signing out asks before it deletes a draft", (await p.locator("textarea").inputValue()) === "Only for me"); answer = true;
+  await p.click("button:has-text('Sign out')"); await p.waitForSelector("input[name=u]");
+  check("no draft is left in the browser", !(await p.evaluate(() => JSON.stringify(localStorage))).includes("Only for me"));
+  await login(user, pass); await p.waitForSelector("input[name=c]"); await p.fill("input[name=c]", codes[1]); await p.click("button.primary"); await p.waitForSelector("text=Dashboard");
 
   // ---- admin: create a limited user and sign in as them
   await p.goto(base + "/admin"); await p.click("button:has-text('New group')"); await p.fill(".modal input[type=text]", "Buchhaltung");

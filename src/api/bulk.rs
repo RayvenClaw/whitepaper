@@ -343,11 +343,12 @@ pub async fn execute(
             return done(&docs);
         }
         "set_permissions" => {
+            check_perms(&st.pool, params.get("set_permissions")).await?;
             if let Some(o) = params.get("owner") {
                 crate::sql::query(format!(
                     "UPDATE documents SET owner_id = ? WHERE id {IN_IDS}"
                 ))
-                .bind(o.as_i64())
+                .bind(owner_in(&st.pool, o).await?)
                 .bind(&list)
                 .execute(&mut *tx)
                 .await?;

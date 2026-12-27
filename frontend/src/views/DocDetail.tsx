@@ -61,6 +61,30 @@ function QueueNav({ id }: { id: number }) {
   );
 }
 
+/** Phones cannot show a PDF inside a page: Android has no reader for it, and an iPhone shows the first page only. */
+const drawsPages = () =>
+  navigator.pdfViewerEnabled === false || matchMedia("(pointer: coarse) and (max-width: 1000px)").matches;
+
+function Reader({ doc, src }: { doc: Doc; src: string }) {
+  const [drawn, setDrawn] = useState(drawsPages);
+  if (!drawn || !doc.page_count) return <iframe src={src} title={doc.title} />;
+  return (
+    <div class="pages">
+      {Array.from({ length: doc.page_count }, (_, i) => (
+        <a key={i} href={src} target="_blank" rel="noopener" title="Open the PDF">
+          <img
+            src={fileUrl(doc, `page/${i + 1}`)}
+            alt={`Page ${i + 1} of ${doc.page_count}`}
+            loading="lazy"
+            // the server cannot draw it: whatever the browser makes of the file
+            onError={() => i === 0 && setDrawn(false)}
+          />
+        </a>
+      ))}
+    </div>
+  );
+}
+
 /** Drawn anew for every document (see `show` in main.tsx), so `id` never changes here. */
 export default function DocDetail({ id }: { id: number }) {
   const [doc, setDoc] = useState<Doc>();
@@ -327,7 +351,7 @@ export default function DocDetail({ id }: { id: number }) {
               isImage ? (
                 <img src={src} alt={doc.title} />
               ) : (
-                <iframe src={src} title={doc.title} />
+                <Reader doc={doc} src={src} />
               )
             ) : (
               <p class="muted">{noPreview ? "No preview available." : "Loading preview…"}</p>

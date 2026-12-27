@@ -176,7 +176,7 @@ export const fileChanged = (id: number) => changed.set(id, Date.now());
  * The address of a document's file or thumbnail. The time of the last change stands in it: a browser keeps what it got for
  * that address and never has to ask again, and a file that changes gets another one.
  */
-export const fileUrl = (d: { id: number; modified?: string }, what: "preview" | "thumb") => {
+export const fileUrl = (d: { id: number; modified?: string }, what: "preview" | "thumb" | `page/${number}`) => {
   const v = changed.get(d.id) ?? d.modified;
   return `/api/documents/${d.id}/${what}/${v ? `?v=${encodeURIComponent(v)}` : ""}`;
 };

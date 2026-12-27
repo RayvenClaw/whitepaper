@@ -102,6 +102,11 @@ export default function Upload() {
                 {can("change_document") && <CropProposals id={it.docId} />}
               </>
             )}
+            {it.notes?.map((n) => (
+              <div key={n} class="muted">
+                {n}
+              </div>
+            ))}
             {it.status === "failure" && <div class="err">{it.msg}</div>}
             {it.status === "revoked" && it.msg && <div class="muted">{it.msg}</div>}
           </li>
