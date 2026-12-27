@@ -134,7 +134,8 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a"); await p.keyboard.press("a"); await p.waitForSelector(".bulk"); const some = await p.locator(".bulk b").innerText();
   await p.click(".bulk button:has-text('Select all 3')"); check("all that was found is selected, not only this page", /^2 selected/.test(some) && /^3 selected/.test(await p.locator(".bulk b").innerText()));
   await p.click(".bulk button:has-text('Delete')"); await p.waitForSelector("main :text('No documents match')"); await p.click(".toast button:has-text('Undo')"); await p.waitForSelector("table.docs .c-title a");
-  await p.keyboard.press("n"); await p.waitForSelector(".pager:has-text('Page 2 / 2')"); check("several come back, too, and N turns the page", (await p.locator("table.docs tbody tr").count()) === 1);
+  await p.keyboard.press("n"); await p.waitForSelector(".pager:has-text('Page 2 / 2')");
+  const turned = await p.waitForFunction(() => document.querySelectorAll("table.docs tbody tr").length === 1, null, { timeout: 5000 }).catch(() => null); check("several come back, too, and N turns the page", !!turned);
   await p.selectOption(".pager select", "25"); await p.waitForFunction(() => document.querySelectorAll("table.docs tbody tr").length === 3);
 
   // ---- bulk edit, trash, restore
@@ -428,9 +429,9 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await secret2.fill("correct horse"); await p.fill("[aria-label='Passphrase again']", "correct hrose"); await p.click("button:has-text('Save settings')"); await p.waitForSelector(".toast.err:has-text('not the same')");
   await p.fill("[aria-label='Passphrase again']", "correct horse"); await p.click("button:has-text('Save settings')"); await p.waitForSelector("text=Backup settings saved");
   check("the passphrase of backups has to be the same twice", true);
-  await p.goto(base + "/backup"); await p.click("button:has-text('Local only')"); await p.waitForSelector("a[download$='.age']", { timeout: 30000 });
+  await p.goto(base + "/backup"); await p.click("button:has-text('Local only')"); await p.waitForSelector("a[download$='.age']", { timeout: 30000 }); await p.waitForSelector(".badge:has-text('verified')", { timeout: 30000 });
   const [saved] = await Promise.all([p.waitForEvent("download"), p.click("a[download$='.age']")]);
-  check("an encrypted backup is made and saved by the browser itself", require("fs").statSync(await saved.path()).size > 1000 && (await p.locator(".badge:has-text('verified')").count()) > 0);
+  check("an encrypted backup is made and saved by the browser itself", require("fs").statSync(await saved.path()).size > 1000);
 
   // ---- a letter that was begun is nothing for the next one at this computer
   await p.goto(base + "/write"); await p.fill("textarea", "Only for me"); answer = false; await p.click("button:has-text('Sign out')");
