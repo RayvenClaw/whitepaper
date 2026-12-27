@@ -21,6 +21,24 @@ pub const VERSION: &str = match nonempty(option_env!("WHITEPAPER_VERSION")) {
 /// The commit the image was built from, when the build said.
 pub const COMMIT: Option<&str> = nonempty(option_env!("WHITEPAPER_COMMIT"));
 
+/// Where the source code of this build can be had, when the build said. The licence wants whoever gets the program to be
+/// able to get that, too.
+pub const SOURCE: Option<&str> = nonempty(option_env!("WHITEPAPER_SOURCE"));
+
+/// What `--version` prints; `-V` has the number only.
+pub fn long() -> &'static str {
+    static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let build = short_commit()
+        .map(|c| format!(" ({c})"))
+        .unwrap_or_default();
+    let source = SOURCE
+        .map(|s| format!("\nSource code: {s}"))
+        .unwrap_or_default();
+    TEXT.get_or_init(|| format!(
+        "{VERSION}{build}\nLicence: GNU General Public License, version 3 <https://gnu.org/licenses/gpl-3.0.html>.\nThis is free software: you are free to change and redistribute it.\nThere is NO WARRANTY, to the extent permitted by law.{source}"
+    ))
+}
+
 /// The commit shortened to 12 characters, for display.
 pub fn short_commit() -> Option<&'static str> {
     COMMIT.map(|c| c.get(..12).unwrap_or(c))

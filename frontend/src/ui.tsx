@@ -1,27 +1,40 @@
 import { signal } from "@preact/signals";
 import type { ComponentChildren, JSX } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { blobUrl, fileUrl } from "./api";
+import { fileUrl } from "./api";
 import { formatDay, formatTime } from "./dates";
 import { Icon } from "./icons";
 import { prefs } from "./prefs";
 import { navigate } from "./router";
 import { appName } from "./session";
 
-export const toasts = signal<{ id: number; msg: string; error?: boolean }[]>([]);
+interface Toast {
+  id: number;
+  msg: string;
+  error?: boolean;
+  /** A word that does something about it, e.g. "Undo". */
+  action?: [string, () => void];
+}
+export const toasts = signal<Toast[]>([]);
 let tid = 0;
-export function toast(msg: string, error = false) {
+const drop = (id: number) => {
+  toasts.value = toasts.value.filter((t) => t.id !== id);
+};
+export function toast(msg: string, error = false, action?: Toast["action"]) {
   const id = ++tid;
-  toasts.value = [...toasts.value, { id, msg, error }];
-  setTimeout(() => (toasts.value = toasts.value.filter((t) => t.id !== id)), error ? 6000 : 3000);
+  toasts.value = [...toasts.value, { id, msg, error, action }];
+  setTimeout(drop, action ? 10_000 : error ? 6000 : 3000, id);
 }
 export const errMsg = (e: unknown) => {
   if (e && typeof e === "object" && "body" in e) {
     const b = (e as { body: unknown }).body;
     if (b && typeof b === "object")
-      return Object.entries(b as Record<string, unknown>)
-        .map(([k, v]) => (k === "detail" ? String(v) : `${k}: ${[v].flat().join(" ")}`))
-        .join("; ");
+      return (
+        Object.entries(b as Record<string, unknown>)
+          // these two are about the request as a whole, the others name a field
+          .map(([k, v]) => (/^(detail|non_field_errors)$/.test(k) ? "" : `${k}: `) + [v].flat().join(" "))
+          .join("; ")
+      );
   }
   return e instanceof Error ? e.message : String(e);
 };
@@ -168,6 +181,16 @@ export function Toasts() {
       {toasts.value.map((t) => (
         <div key={t.id} class={`toast${t.error ? " err" : ""}`}>
           {t.msg}
+          {t.action && (
+            <button
+              onClick={() => {
+                drop(t.id);
+                t.action?.[1]();
+              }}
+            >
+              {t.action[0]}
+            </button>
+          )}
         </div>
       ))}
     </div>
@@ -180,6 +203,7 @@ export function Link({
   class: c,
   title,
   current,
+  tabIndex,
   onFollow,
 }: {
   href: string;
@@ -188,6 +212,7 @@ export function Link({
   title?: string;
   /** This link is the page being shown (navigation menus). */
   current?: boolean;
+  tabIndex?: number;
   /** Runs just before the page changes. */
   onFollow?: () => void;
 }) {
@@ -196,6 +221,7 @@ export function Link({
       href={href}
       title={title}
       class={current ? "active" : c}
+      tabIndex={tabIndex}
       aria-current={current ? "page" : undefined}
       onClick={(e: MouseEvent) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.button) return;
@@ -209,19 +235,11 @@ export function Link({
   );
 }
 
-export function Thumb({ id, title }: { id: number; title: string }) {
-  const [src, setSrc] = useState<string>();
-  const url = fileUrl(id, "thumb");
-  useEffect(() => {
-    let on = true;
-    blobUrl(url)
-      .then((u) => on && setSrc(u))
-      .catch(() => {});
-    return () => {
-      on = false;
-    };
-  }, [url]);
-  return src ? <img class="thumb" src={src} alt={title} loading="lazy" /> : <div class="thumb ph" aria-hidden="true" />;
+export function Thumb({ d, title = "" }: { d: { id: number; modified?: string }; title?: string }) {
+  const src = fileUrl(d, "thumb");
+  const [bad, setBad] = useState("");
+  if (bad === src) return <div class="thumb ph" aria-hidden="true" />;
+  return <img class="thumb" src={src} alt={title} loading="lazy" decoding="async" onError={() => setBad(src)} />;
 }
 
 export function Async<P extends object>({
@@ -252,10 +270,12 @@ export function Async<P extends object>({
 export function Modal({
   title,
   onClose,
+  class: c = "",
   children,
 }: {
   title: string;
   onClose: () => void;
+  class?: string;
   children: ComponentChildren;
 }) {
   const box = useRef<HTMLDivElement>(null);
@@ -290,7 +310,7 @@ export function Modal({
   // A click beside the dialog does not close it: it would throw away what was typed, or a key shown only once.
   return (
     <div class="modal-bg">
-      <div class="modal" role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} ref={box}>
+      <div class={`modal ${c}`} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} ref={box}>
         <h2>{title}</h2>
         {children}
       </div>

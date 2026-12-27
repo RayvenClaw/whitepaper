@@ -1,0 +1,23 @@
+{
+  "id": "/",
+  "name": "whitepaper",
+  "short_name": "whitepaper",
+  "description": "Your document archive",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7f6f3",
+  "theme_color": "#0b6e6a",
+  "icons": [
+    { "src": "/favicon.svg", "type": "image/svg+xml", "sizes": "any" },
+    { "src": "/icon-192.png", "type": "image/png", "sizes": "192x192" },
+    { "src": "/icon-512.png", "type": "image/png", "sizes": "512x512" },
+    { "src": "/icon-maskable.png", "type": "image/png", "sizes": "512x512", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "Documents", "url": "/documents" },
+    { "name": "Inbox", "url": "/documents?inbox=true" },
+    { "name": "Upload", "url": "/upload" },
+    { "name": "Scan", "url": "/upload/scan" }
+  ]
+}

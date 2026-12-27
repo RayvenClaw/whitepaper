@@ -76,7 +76,11 @@ pub async fn serve(uri: Uri, headers: HeaderMap) -> Response {
             h.insert(name, v);
         }
     };
-    set(header::CONTENT_TYPE, crate::mime::from_path(path));
+    let kind = crate::mime::from_path(path);
+    match kind.starts_with("text/") {
+        true => set(header::CONTENT_TYPE, &format!("{kind}; charset=utf-8")),
+        false => set(header::CONTENT_TYPE, kind),
+    }
     set(header::VARY, "accept-encoding");
     set(header::ETAG, &tag);
     if let Some(e) = encoding {
@@ -124,7 +128,10 @@ mod tests {
             let r = get(path, &[]).await;
             assert_eq!(
                 (r.status(), &r.headers()["content-type"]),
-                (StatusCode::OK, &HeaderValue::from_static("text/html"))
+                (
+                    StatusCode::OK,
+                    &HeaderValue::from_static("text/html; charset=utf-8")
+                )
             );
             assert!(
                 r.headers()["content-security-policy"]

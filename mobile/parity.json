@@ -53,7 +53,8 @@
       "profile": ["fn open_account"],
       "security": ["fn open_password", "fn open_totp", "fn open_sessions", "fn open_phones"],
       "api": ["fn open_token"],
-      "server": ["fn open_config"]
+      "server": ["fn open_config"],
+      "about": ["Page::About"]
     },
     "choice": {
       "upload": ["\"upload_about\""],
@@ -154,6 +155,7 @@
   "browser": {
     "choice: appearance.size": "The app follows the font size set for the whole phone.",
     "choice: appearance.corners": "Looks of the web page's boxes.",
+    "choice: keys": "Keys of a computer's keyboard.",
     "choice: appearance.width": "About wide windows only.",
     "choice: appearance.menu": "The app has tabs instead of a menu at the side.",
     "choice: menuOrder": "The app has tabs instead of a menu at the side.",

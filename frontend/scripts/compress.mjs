@@ -20,4 +20,6 @@ for (const f of files) {
   before += data.length;
   after += br.length;
 }
-console.log(`compressed ${files.length} files: ${(before / 1024).toFixed(0)} KB, with brotli ${(after / 1024).toFixed(0)} KB`);
+console.log(
+  `compressed ${files.length} files: ${(before / 1024).toFixed(0)} KB, with brotli ${(after / 1024).toFixed(0)} KB`,
+);

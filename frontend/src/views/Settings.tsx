@@ -3,6 +3,7 @@ import type { JSX } from "preact";
 import { navigate } from "../router";
 import { can, me } from "../session";
 import { Head, Link } from "../ui";
+import { AboutPage } from "./settings/about";
 import { ApiPage, ProfilePage, SecurityPage } from "./settings/account";
 import { InboxPage, NewPage, SharingPage, WritingPage } from "./settings/filing";
 import { AppearancePage, DashboardPage, DocumentPage, ListPage, MenuPage } from "./settings/look";
@@ -41,6 +42,7 @@ const GROUPS: {
     ],
   },
   { title: "Administration", admin: true, pages: [["server", "Server", ServerPage]] },
+  { title: "whitepaper", pages: [["about", "About", AboutPage]] },
 ];
 
 export default function Settings({ part }: { part?: string }) {

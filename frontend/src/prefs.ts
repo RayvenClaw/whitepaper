@@ -46,6 +46,8 @@ export interface Prefs {
   appearance: Appearance;
   dateFormat: DateFormat;
   timeFormat: TimeFormat;
+  /** Single letters do something where nothing is typed (keys.ts). */
+  keys: boolean;
 
   /** The page shown first: the key of a menu entry, or `view:3`. */
   start: string;
@@ -109,6 +111,7 @@ export const DEFAULTS: Prefs = {
   },
   dateFormat: "auto",
   timeFormat: "auto",
+  keys: true,
   start: "dashboard",
   menuOrder: [],
   hiddenMenu: [],

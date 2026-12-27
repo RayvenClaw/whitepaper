@@ -839,8 +839,12 @@ fn inline_type(mime: &str) -> &'static str {
         "text/csv",
     ];
     match SAFE.iter().find(|s| **s == mime) {
+        // without it browsers guess, and wrongly for umlauts
+        Some(s) if s.starts_with("text/") => "text/plain; charset=utf-8",
         Some(s) => s,
-        None if mime.starts_with("text/") || mime == "message/rfc822" => "text/plain",
+        None if mime.starts_with("text/") || mime == "message/rfc822" => {
+            "text/plain; charset=utf-8"
+        }
         None => "application/octet-stream",
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Browser end-to-end test of the web UI (Playwright + headless Chromium).
-// usage: node scripts/e2e_ui.cjs http://localhost:8203 admin 'admin-pass-1' /path/to/fixtures
+// usage: scripts/fixtures.py /tmp/fx && node scripts/e2e_ui.cjs http://localhost:8203 admin 'admin-pass-1' /tmp/fx
 const { chromium } = require("playwright");
 const crypto = require("crypto");
 const [base, user, pass, fx = "/tmp/fx"] = process.argv.slice(2);
@@ -55,18 +55,18 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.screenshot({ path: `${shots}/upload.png` });
 
   // ---- list, search (umlauts), auto-matching
-  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a");
   check("three documents listed", (await p.locator("table.docs tbody tr").count()) === 3);
   check("auto-matched correspondent and tag shown", /Stadtwerke München/.test(await p.locator("table.docs").innerText()) && /Rechnung/.test(await p.locator("table.docs").innerText()));
   await p.fill("input[type=search]", "hohe"); await p.keyboard.press("Enter"); await p.waitForTimeout(900);
-  check("search ignores diacritics (\"hohe\" finds \"Höhe\" in the OCR text)", (await p.locator("table.docs tbody tr a").count()) >= 1);
+  check("search ignores diacritics (\"hohe\" finds \"Höhe\" in the OCR text)", (await p.locator("table.docs .c-title a").count()) >= 1);
   await p.fill("input[type=search]", "Stadtwerke"); await p.keyboard.press("Enter"); await p.waitForTimeout(900);
-  const hits = await p.locator("table.docs tbody tr a").count();
+  const hits = await p.locator("table.docs .c-title a").count();
   check("full-text search with highlights", hits >= 2 && (await p.locator(".hl .match").count()) >= 1, `hits=${hits}`);
   await p.screenshot({ path: `${shots}/search.png` });
 
   // ---- document detail: edit, note, custom field, share link
-  await p.click("table.docs tbody tr a >> nth=0"); await p.waitForSelector(".detail");
+  await p.click("table.docs .c-title a >> nth=0"); await p.waitForSelector(".detail");
   await p.fill("input[maxlength='128']", "Stadtwerke Januar 2025"); await p.fill("input[type=number]", "4711");
   await p.click("button:has-text('Save')"); await p.waitForSelector("text=Saved");
   await p.locator("details:has-text('Notes') summary").click(); await p.fill("textarea", "Notiz zum Beleg"); await p.click("button:has-text('Add')"); await p.waitForSelector(".note");
@@ -89,38 +89,62 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   // ---- custom field, created in the UI, set on several documents, filtered by
   await p.goto(base + "/manage"); await p.click("button[role=tab]:has-text('Custom fields')"); await p.click("button:has-text('New custom field')");
   await p.fill(".modal input[type=text]", "Betrag netto"); await p.selectOption(".modal select", "float"); await p.click(".modal button.primary"); await p.waitForSelector("td:has-text('Betrag netto')");
-  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a");
   for (const n of [0, 1]) await p.locator("tbody input[type=checkbox]").nth(n).check();
-  await p.click(".bulk button:has-text('Custom field')"); await p.fill(".modal input[type=number]", "42.5"); await p.click(".modal button.primary"); await p.waitForSelector(".toast:has-text('Done')");
+  await p.click(".bulk button:has-text('Custom field')"); await p.fill(".modal input[type=number]", "42.5"); await p.click(".modal button.primary"); await p.waitForSelector(".toast:has-text('2 documents changed')");
   await p.click("button:has-text('More filters')"); await p.selectOption(".more form select", { label: "Betrag netto" }); await p.selectOption(".more select[aria-label=Condition]", "gte");
   await p.fill(".more input[aria-label=Value]", "40"); await p.click(".more button:has-text('Apply')"); await p.waitForSelector(".active-filters"); await p.waitForTimeout(600);
-  check("custom field created, set in bulk and used as a filter", (await p.locator("table.docs tbody tr a").count()) === 2);
+  check("custom field created, set in bulk and used as a filter", (await p.locator("table.docs .c-title a").count()) === 2);
   await p.click("button:has-text('Clear filters')"); await p.selectOption("select[aria-label='Document type']", "none"); await p.waitForTimeout(600);
-  check("filter for documents without a type", (await p.locator("table.docs tbody tr a").count()) === 3);
+  check("filter for documents without a type", (await p.locator("table.docs .c-title a").count()) === 3);
 
   // ---- going through a list
-  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a"); await p.click("table.docs tbody tr a >> nth=0"); await p.waitForSelector(".queue");
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a"); await p.click("table.docs .c-title a >> nth=0"); await p.waitForSelector(".queue");
   await p.click(".queue button:has-text('Next')"); await p.waitForSelector(".queue:has-text('2 of 3')");
   check("next document of the list", true);
 
   // ---- several at once with Shift; the menu counts what waits
-  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a");
   await p.locator("tbody input[type=checkbox]").nth(0).click(); await p.locator("tbody input[type=checkbox]").nth(2).click({ modifiers: ["Shift"] });
   check("Shift ticks all in between", /^3 selected/.test(await p.locator(".bulk b").innerText()));
-  await p.evaluate(() => fetch("/api/tags/", { method: "POST", headers: { "X-Requested-With": "whitepaper", "Content-Type": "application/json" }, body: JSON.stringify({ name: "Eingang", is_inbox_tag: true }) })); await p.reload(); await p.waitForSelector("table.docs tbody tr a");
+  await p.evaluate(() => fetch("/api/tags/", { method: "POST", headers: { "X-Requested-With": "whitepaper", "Content-Type": "application/json" }, body: JSON.stringify({ name: "Eingang", is_inbox_tag: true }) })); await p.reload(); await p.waitForSelector("table.docs .c-title a");
   await p.locator("tbody input[type=checkbox]").nth(0).click(); await p.selectOption(".bulk select[aria-label='Add tag']", { label: "Eingang" });
   const counted = (n) => p.waitForFunction((n) => { const c = [...document.querySelectorAll("aside a")].find((a) => /Inbox/.test(a.textContent))?.querySelector(".count"); return n ? c?.textContent.startsWith(String(n)) : !c; }, n, { timeout: 5000 }).then(() => true, () => false);
-  const up = await counted(1); await p.click("aside a:has-text('Inbox')"); await p.waitForSelector("h1:has-text('Inbox')"); await p.waitForFunction(() => document.querySelectorAll("table.docs tbody tr a").length === 1); await p.click("table.docs tbody tr a"); await p.click("button:has-text('Remove from inbox')");
+  const up = await counted(1); await p.click("aside a:has-text('Inbox')"); await p.waitForSelector("h1:has-text('Inbox')"); await p.waitForFunction(() => document.querySelectorAll("table.docs .c-title a").length === 1); await p.click("table.docs .c-title a"); await p.click("button:has-text('Remove from inbox')");
   check("the menu counts what is in the inbox, and at once", up && (await counted(0)));
 
+  // ---- by keyboard: find from anywhere, shortcuts, and none of them while typing
+  await p.goto(base + "/dashboard"); await p.waitForSelector("h1:has-text('Dashboard')"); await p.keyboard.press("Control+k"); await p.waitForSelector(".finder input:focus");
+  await p.keyboard.type("munch"); await p.waitForSelector(".finder [role=option]:has-text('Correspondent')"); const offered = await p.locator(".finder [role=option]").allInnerTexts();
+  check("the finder knows labels and documents", offered.some((x) => /Stadtwerke München\nCorrespondent/.test(x)) && offered.some((x) => /^Search all/.test(x)), offered.join(" | "));
+  await p.fill(".finder input", "revenue"); await p.waitForSelector(".finder [role=option]:has(img)"); await p.keyboard.press("Enter"); await p.waitForSelector(".detail");
+  check("Enter opens the document found", (await p.locator(".finder").count()) === 0 && /quartalsbericht/.test(await p.locator(".meta h1").innerText()));
+  await p.keyboard.press("e"); await p.keyboard.press("End"); await p.keyboard.type(" gd?"); await p.keyboard.press("Control+s"); await p.waitForSelector(".toast:has-text('Saved')");
+  check("letters typed in a field are letters, and Ctrl+S saves", /documents\/\d+$/.test(p.url()) && (await p.locator(".modal").count()) === 0 && /gd\?$/.test(await p.locator(".meta h1").innerText()));
+  await p.locator(".meta h1").click(); await p.keyboard.press("Escape"); await p.evaluate(() => document.activeElement.blur()); await p.keyboard.press("?"); await p.waitForSelector("dl.keys"); await p.keyboard.press("g"); await p.keyboard.press("Escape");
+  await p.keyboard.press("g"); await p.keyboard.press("t"); await p.waitForSelector("h1:has-text('Tasks')");
+  check("shortcuts are listed, and lead to pages", true);
+
+  // ---- deleting can be taken back at once; everything a filter finds is chosen, not only the page
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a"); await p.click("table.docs .c-title a >> nth=0"); await p.waitForSelector(".savebar"); const gone = p.url();
+  await p.click(".savebar button:has-text('Delete')"); await p.waitForSelector(".toast button:has-text('Undo')"); const status = async () => (await ctx.request.get(gone.replace("/documents/", "/api/documents/") + "/")).status();
+  const away = await status(); await p.click(".toast button:has-text('Undo')"); await p.waitForURL(gone); await p.waitForSelector(".savebar");
+  check("a deleted document comes back with Undo", away === 404 && (await status()) === 200, String(away));
+  await p.evaluate(async () => { const h = { "X-Requested-With": "whitepaper", "Content-Type": "application/json" }; const me = await (await fetch("/api/ui_settings/")).json(); await fetch("/api/ui_settings/", { method: "POST", headers: h, body: JSON.stringify({ settings: { ...me.settings, whitepaper: { ...me.settings.whitepaper, pageSize: 2 } } }) }); });
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a"); await p.keyboard.press("a"); await p.waitForSelector(".bulk"); const some = await p.locator(".bulk b").innerText();
+  await p.click(".bulk button:has-text('Select all 3')"); check("all that was found is selected, not only this page", /^2 selected/.test(some) && /^3 selected/.test(await p.locator(".bulk b").innerText()));
+  await p.click(".bulk button:has-text('Delete')"); await p.waitForSelector("main :text('No documents match')"); await p.click(".toast button:has-text('Undo')"); await p.waitForSelector("table.docs .c-title a");
+  await p.keyboard.press("n"); await p.waitForSelector(".pager:has-text('Page 2 / 2')"); check("several come back, too, and N turns the page", (await p.locator("table.docs tbody tr").count()) === 1);
+  await p.selectOption(".pager select", "25"); await p.waitForFunction(() => document.querySelectorAll("table.docs tbody tr").length === 3);
+
   // ---- bulk edit, trash, restore
-  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a");
   await p.check(".listhead input[type=checkbox]"); await p.waitForSelector(".bulk");
   await p.click(".bulk button:has-text('Delete')"); await p.waitForSelector("main :text('No documents match')");
   await p.goto(base + "/trash"); await p.waitForSelector("table tbody tr");
   check("bulk delete moves documents to the trash", (await p.locator("table tbody tr").count()) === 3);
   await p.locator("tbody input[type=checkbox]").first().check(); await p.click("button:has-text('Restore selected')"); await p.waitForSelector(".toast:has-text('Restored')");
-  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a");
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a");
   check("restore brings a document back", (await p.locator("table.docs tbody tr").count()) === 1);
 
   // ---- saved view appears in the sidebar
@@ -239,11 +263,11 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.click(".uploads a:has-text('open document')", { timeout: 120000 }); await p.waitForSelector("summary:has-text('File tools')"); const asked = p.waitForResponse((r) => /\/looks\//.test(r.url())); await p.reload(); await asked;
   await p.click("summary:has-text('File tools')"); await p.waitForSelector("button:has-text('Cut page…')");
   check("a document of text is not offered to be cleaned up", (await p.locator("button:has-text('Clean up scan…')").count()) === 0);
-  await p.goto(`${base}/documents`); await p.waitForSelector("table.docs tbody tr a"); await p.check(".listhead input[type=checkbox]"); await p.waitForSelector(".bulk"); was = await modified(did);
+  await p.goto(`${base}/documents`); await p.waitForSelector("table.docs .c-title a"); await p.check(".listhead input[type=checkbox]"); await p.waitForSelector(".bulk"); was = await modified(did);
   await p.screenshot({ path: `${shots}/clean-up-bulk.png` });
   await p.selectOption(".bulk select[aria-label='Clean up scans']", { label: "Grey" }); await p.waitForSelector(".toast:has-text('being changed')"); await reread(did, was);
   check("several documents are cleaned up at once", (await lookState(did)) === "1:gray,2:gray");
-  await p.goto(`${base}/documents`); await p.waitForSelector("table.docs tbody tr a"); await p.check(".listhead input[type=checkbox]"); await p.waitForSelector(".bulk"); was = await modified(did);
+  await p.goto(`${base}/documents`); await p.waitForSelector("table.docs .c-title a"); await p.check(".listhead input[type=checkbox]"); await p.waitForSelector(".bulk"); was = await modified(did);
   await p.selectOption(".bulk select[aria-label='Clean up scans']", { label: "Black and white, smoothed" }); await reread(did, was);
   check("several documents are smoothed out at once", (await lookState(did)) === "1:bw+smooth,2:bw+smooth", await lookState(did));
 
@@ -300,7 +324,7 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.getByLabel("First page").selectOption("documents"); await kept("start", (s) => s.whitepaper.start === "documents"); await p.goto(base + "/");
   check("the chosen first page opens", await p.waitForSelector("h1:has-text('Documents')", { timeout: 5000 }).then(() => true, () => false));
   await p.goto(base + "/settings/list"); await p.check("label:text-is('Pages') input"); await p.uncheck("label:text-is('Preview') input"); await kept("columns", (s) => s.whitepaper.columns?.includes("pages") && !s.whitepaper.columns.includes("preview"));
-  await p.goto(base + "/documents"); await p.waitForSelector("table.docs tbody tr a"); const heads = (await p.locator("table.docs th").allInnerTexts()).map((x) => x.trim());
+  await p.goto(base + "/documents"); await p.waitForSelector("table.docs .c-title a"); const heads = (await p.locator("table.docs th").allInnerTexts()).map((x) => x.trim());
   check("the list has the chosen columns, and dates as chosen", heads.includes("Pages") && !(await p.locator("table.docs .thumb").count()) && /\d{4}-\d\d-\d\d/.test(await p.locator("table.docs td.c-created").first().innerText()), heads.join());
   await p.click("table.docs th button:has-text('Title')"); await p.waitForFunction(() => /ordering=title/.test(location.search)); await p.waitForSelector("th[aria-sort=ascending]"); await p.waitForTimeout(500);
   const titles = await p.locator("table.docs td.c-title a").allInnerTexts();
@@ -360,7 +384,7 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.click("th button:has-text('Documents')"); let u = await uses(); const most = u.every((x, i) => !i || u[i - 1] >= x);
   await p.click("th button:has-text('Documents')"); u = await uses();
   check("a list is sorted by its headings", most && u.every((x, i) => !i || u[i - 1] <= x) && (await p.getAttribute("th:has-text('Documents')", "aria-sort")) === "ascending");
-  await p.goto(base + "/documents"); await p.click("table.docs tbody tr a >> nth=0"); await p.waitForSelector("[aria-label='Find a tag']");
+  await p.goto(base + "/documents"); await p.click("table.docs .c-title a >> nth=0"); await p.waitForSelector("[aria-label='Find a tag']");
   await p.fill("[aria-label='Find a tag']", "osterr"); await p.keyboard.press("Enter");
   check("a tag is found by typing", (await p.locator("[aria-label='Chosen tags'] >> text=Österreich").count()) === 1);
   await p.click("form .savebar button:has-text('Save') >> nth=0"); await p.waitForSelector(".toast"); check("and saved", /Saved/.test(await toastText()));

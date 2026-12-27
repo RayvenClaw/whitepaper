@@ -146,6 +146,14 @@ export function AppearancePage() {
           onChange={(timeFormat) => set({ timeFormat })}
         />
       </Card>
+      <Card title="Keyboard" resets={["keys"]}>
+        <Switch
+          label="Single letters as shortcuts"
+          hint="For example N for the next page, or ? for the list of all shortcuts. Never while you type in a field."
+          on={p.keys}
+          onChange={(keys) => set({ keys })}
+        />
+      </Card>
     </>
   );
 }

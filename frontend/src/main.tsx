@@ -2,6 +2,7 @@ import { type JSX, render } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { ApiError, api, authed, login, logout } from "./api";
 import { Icon, type IconName } from "./icons";
+import { GO, shown, useKeys } from "./keys";
 import { activeKey, type Entry, groups, menuViews, recount, SETTINGS, startHref } from "./menu";
 import { prefs } from "./prefs";
 import { match, mayLeave, navigate, path } from "./router";
@@ -36,7 +37,7 @@ function Login() {
       const msg = errMsg(err);
       // the server asks for the second factor after a correct password
       if (err instanceof ApiError && /MFA code is required/i.test(msg)) setNeedCode(true);
-      else toast(msg.replace(/^non_field_errors: /, ""), true);
+      else toast(msg, true);
     } finally {
       setBusy(false);
     }
@@ -81,6 +82,8 @@ function Login() {
   );
 }
 
+const Finder = () => import("./views/Finder");
+const KeyHelp = () => import("./views/KeyHelp");
 const loaders = {
   dashboard: () => import("./views/Dashboard"),
   documents: () => import("./views/Documents"),
@@ -242,8 +245,22 @@ function Shell() {
     document.title = page ? `${page} · ${name}` : name;
   }, [path.value, page, name]);
   const icons = prefs().appearance.menu === "icons";
+  const [over, setOver] = useState<"find" | "keys" | null>(null);
+  const close = () => setOver(null);
+  useKeys({
+    "mod+k": () => setOver("find"),
+    "/": () => {
+      const field = document.querySelector<HTMLInputElement>("main [role=search] input");
+      if (field) field.select();
+      else setOver("find");
+    },
+    "?": () => setOver("keys"),
+    ...Object.fromEntries(GO.map(([k, href]) => [`g ${k}`, () => navigate(href)])),
+  });
   return (
     <div class="shell">
+      {over === "find" && <Async load={Finder} onClose={close} />}
+      {over === "keys" && <Async load={KeyHelp} onClose={close} />}
       {drag && <div class="dropover">Drop to upload</div>}
       <aside class={menu ? "open" : ""}>
         <div class="top">
@@ -254,6 +271,15 @@ function Shell() {
             <Icon name={menu ? "close" : "menu"} /> Menu
           </button>
         </div>
+        <button class="findbtn" title={icons ? "Find" : undefined} onClick={() => setOver("find")}>
+          <Icon name="search" />
+          <span class="name">Find…</span>
+          <span class="name keys" aria-hidden="true">
+            {shown("mod+k").map((k) => (
+              <kbd key={k}>{k}</kbd>
+            ))}
+          </span>
+        </button>
         <Menu active={active} />
         <div class="foot">
           <nav aria-label="Settings">

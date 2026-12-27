@@ -30,7 +30,7 @@ export default function Dashboard() {
       .then(setStats)
       .catch(() => {});
     if (can("view_document")) {
-      const newest = { ordering: "-added", page_size: p.cards, fields: "id,title,added,created" };
+      const newest = { ordering: "-added", page_size: p.cards, fields: "id,title,added,created,modified" };
       api<Page<Doc>>(`/api/documents/?${qs({ is_in_inbox: true, ...newest })}`)
         .then((r) => {
           setInbox(r.results);
@@ -161,7 +161,7 @@ function Numbers({ stats: s }: { stats: Stats }) {
         .map(([n, label, href]) => {
           const inside = (
             <>
-              <b>{n}</b>
+              <b>{n?.toLocaleString()}</b>
               <span>{label}</span>
             </>
           );
@@ -260,7 +260,7 @@ function Card({ d, onFollow }: { d: Doc; onFollow: () => void }) {
   return (
     <li>
       <Link href={`/documents/${d.id}`} onFollow={onFollow}>
-        <Thumb id={d.id} title={d.title} />
+        <Thumb d={d} title={d.title} />
         <span>
           {d.title}
           <small>{fmtDate(d.added)}</small>
@@ -279,7 +279,7 @@ function ViewPart({ v }: { v: SavedView }) {
       ...toApi(viewFilters(v)),
       ordering: viewOrder(v),
       page_size: prefs().cards,
-      fields: "id,title,added,created",
+      fields: "id,title,added,created,modified",
     };
     api<Page<Doc>>(`/api/documents/?${qs(query)}`)
       .then(setData)

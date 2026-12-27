@@ -63,6 +63,7 @@ use tower_http::compression::CompressionLayer;
 #[command(
     name = "whitepaper",
     version = version::VERSION,
+    long_version = version::long(),
     about = "Lean paperless-ngx compatible document archive"
 )]
 struct Cli {

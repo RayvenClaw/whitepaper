@@ -6,6 +6,8 @@ export interface Me {
   user: { id: number; username: string; is_superuser: boolean; is_staff: boolean; groups: number[] };
   permissions: string[];
   settings: Settings;
+  /** What this server is, and where its source code can be had. */
+  about?: { version: string; source: string | null };
 }
 export const me = signal<Me | null>(null);
 export const can = (perm: string) => !!me.value && (me.value.user.is_superuser || me.value.permissions.includes(perm));

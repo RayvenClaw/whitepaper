@@ -6,6 +6,7 @@ import { cleanAll } from "../clean";
 import { tagColors } from "../colors";
 import { ActiveFilters, addId, MoreFilters } from "../filters";
 import { Icon } from "../icons";
+import { useKeys } from "../keys";
 import { recount } from "../menu";
 import { COLUMNS, type Column, columnsOf, prefs, setPrefs, sorted } from "../prefs";
 import { LOOKS, type Look } from "../quad";
@@ -24,6 +25,7 @@ import {
   tags,
 } from "../session";
 import { Permissions } from "../sharing";
+import { trashed } from "../trash";
 import {
   attempt,
   errMsg,
@@ -61,6 +63,8 @@ const orderName = (o: string) => {
 const headOf = (c: Column) =>
   c.startsWith("cf:") ? customFields.value.find((f) => `cf:${f.id}` === c)?.name : COLUMNS.find(([k]) => k === c)?.[1];
 
+const count = (n: number) => (n === 1 ? "1 document" : `${n.toLocaleString()} documents`);
+
 const Tags = ({ ids }: { ids: number[] }) => (
   <>
     {ids.map((id) => {
@@ -85,7 +89,12 @@ const classOf = (c: Column) => {
 function cell(d: Doc, c: Column): ComponentChildren {
   switch (c) {
     case "preview":
-      return <Thumb id={d.id} title="" />;
+      return (
+        // the title beside it leads there too, and one stop for the keyboard is enough
+        <Link href={`/documents/${d.id}`} class="sheet" tabIndex={-1} title={d.title}>
+          <Thumb d={d} />
+        </Link>
+      );
     case "title":
       return (
         <>
@@ -242,10 +251,24 @@ export default function Documents({ path }: { path: string }) {
   };
   useEffect(load, [path, pageSize]);
 
+  const shown = data?.results.map((d) => d.id) ?? [];
+  const whole = shown.length > 0 && shown.every((id) => sel.has(id));
+  /** All the filter finds; very long results come without their ids. */
+  const every = data?.all ?? [];
+  const pages = data ? Math.ceil(data.count / pageSize) : 1;
+  const turn = (by: number) => page + by >= 1 && page + by <= pages && set({ page: String(page + by) });
+  useKeys({
+    a: () => setSel(whole ? new Set() : new Set(shown)),
+    n: () => turn(1),
+    p: () => turn(-1),
+  });
+
   const bulk = async (method: string, parameters: Record<string, unknown> = {}) => {
+    const documents = [...sel];
     try {
-      await api("/api/documents/bulk_edit/", { method: "POST", json: { documents: [...sel], method, parameters } });
-      toast("Done");
+      await api("/api/documents/bulk_edit/", { method: "POST", json: { documents, method, parameters } });
+      if (method === "delete") trashed(count(documents.length), documents, load);
+      else toast(`${count(documents.length)} changed`);
       recount();
       load();
     } catch (e) {
@@ -257,7 +280,7 @@ export default function Documents({ path }: { path: string }) {
       download("/api/documents/bulk_download/", "documents.zip", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ documents: [...sel], content: "archive", compression: "deflated" }),
+        body: JSON.stringify({ documents: [...sel], content: "archive" }),
       }),
     );
 
@@ -352,7 +375,12 @@ export default function Documents({ path }: { path: string }) {
       {sel.size > 0 && (
         <div class="bulk" role="toolbar" aria-label="Bulk actions">
           <b>
-            {sel.size} selected{" "}
+            {sel.size.toLocaleString()} selected{" "}
+            {whole && every.length > sel.size && (
+              <button class="quiet more-of" onClick={() => setSel(new Set(every))}>
+                Select all {every.length.toLocaleString()}
+              </button>
+            )}
             <button class="quiet" onClick={() => setSel(new Set())}>
               Clear
             </button>
@@ -382,7 +410,10 @@ export default function Documents({ path }: { path: string }) {
                 />
               )}
               {customFields.value.length > 0 && <button onClick={() => setDialog("field")}>Custom field…</button>}
-              {sel.size > 1 && can("add_document") && <button onClick={() => setDialog("merge")}>Merge…</button>}
+              {/* their order is chosen from what is on this page */}
+              {sel.size > 1 && [...sel].every((id) => shown.includes(id)) && can("add_document") && (
+                <button onClick={() => setDialog("merge")}>Merge…</button>
+              )}
               <select
                 aria-label="Clean up scans"
                 title="White paper and dark writing, without shadows. The original files are kept."
@@ -409,7 +440,7 @@ export default function Documents({ path }: { path: string }) {
               <button onClick={() => setDialog("permissions")}>Permissions…</button>
               <button
                 onClick={() =>
-                  confirm(`Read the text of ${sel.size} document(s) again? The text stored now is replaced.`) &&
+                  confirm(`Read the text of ${count(sel.size)} again? The text stored now is replaced.`) &&
                   bulk("reprocess")
                 }
               >
@@ -419,7 +450,12 @@ export default function Documents({ path }: { path: string }) {
           )}
           <button onClick={zip}>Download ZIP</button>
           {can("delete_document") && (
-            <button class="danger" onClick={() => confirm(`Move ${sel.size} document(s) to trash?`) && bulk("delete")}>
+            <button
+              class="danger"
+              onClick={() =>
+                (!prefs().askTrash || confirm(`Move ${count(sel.size)} to the trash?`)) && void bulk("delete")
+              }
+            >
               Delete
             </button>
           )}
@@ -428,7 +464,7 @@ export default function Documents({ path }: { path: string }) {
       {dialog === "permissions" && <Permissions ids={[...sel]} onClose={() => setDialog(null)} onSaved={load} />}
       {dialog === "field" && (
         <FieldDialog
-          count={sel.size}
+          n={sel.size}
           onClose={() => setDialog(null)}
           onApply={(parameters) => {
             setDialog(null);
@@ -453,15 +489,13 @@ export default function Documents({ path }: { path: string }) {
             type="checkbox"
             aria-label="Select all"
             disabled={!data?.results.length}
-            checked={!!data && data.results.length > 0 && sel.size === data.results.length}
-            onChange={(e) =>
-              setSel((e.target as HTMLInputElement).checked ? new Set(data?.results.map((d) => d.id)) : new Set())
-            }
+            checked={whole}
+            onChange={(e) => setSel((e.target as HTMLInputElement).checked ? new Set(shown) : new Set())}
           />
           Select all
         </label>
         <span class="muted" role="status">
-          {data && (data.count === 1 ? "1 document" : `${data.count.toLocaleString()} documents`)}
+          {data && count(data.count)}
         </span>
         <select
           aria-label="Sort"
@@ -493,11 +527,7 @@ export default function Documents({ path }: { path: string }) {
             {data?.results.map((d) => (
               <li key={d.id} class={sel.has(d.id) ? "sel" : ""}>
                 <Tick id={d.id} name={d.title} on={sel.has(d.id)} onToggle={toggle} />
-                {columns.includes("preview") && (
-                  <Link href={`/documents/${d.id}`} class="sheet" title={d.title}>
-                    <Thumb id={d.id} title="" />
-                  </Link>
-                )}
+                {columns.includes("preview") && cell(d, "preview")}
                 {columns
                   .filter((c) => c !== "preview")
                   .map((c) => {
@@ -649,11 +679,11 @@ function Pick({
 }
 
 function FieldDialog({
-  count,
+  n,
   onClose,
   onApply,
 }: {
-  count: number;
+  n: number;
   onClose: () => void;
   onApply: (parameters: Record<string, unknown>) => void;
 }) {
@@ -662,7 +692,7 @@ function FieldDialog({
   const def = customFields.value.find((f) => f.id === field);
   const v = def?.data_type === "boolean" ? !!value : value;
   return (
-    <Modal title={`Custom field on ${count} document${count === 1 ? "" : "s"}`} onClose={onClose}>
+    <Modal title={`Custom field on ${count(n)}`} onClose={onClose}>
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -695,7 +725,7 @@ function FieldDialog({
             type="button"
             class="danger"
             onClick={() =>
-              confirm(`Remove “${def?.name}” and its value from ${count} document(s)?`) &&
+              confirm(`Remove “${def?.name}” and its value from ${count(n)}?`) &&
               onApply({ add_custom_fields: {}, remove_custom_fields: [field] })
             }
           >

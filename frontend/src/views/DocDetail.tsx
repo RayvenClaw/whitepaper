@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { TagChips, TagField } from "../about";
-import { api, blobUrl, type Doc, download, type Entity, fileChanged, fileUrl, type Page } from "../api";
+import { api, apiFetch, type Doc, download, type Entity, fileChanged, fileUrl, type Page } from "../api";
 import { CfInput } from "../cf";
 import { CleanTool } from "../clean";
 import { CropProposals, CropTool, recutting } from "../crops";
+import { useKeys } from "../keys";
 import { recount } from "../menu";
 import { parsePages } from "../pages";
 import { type Panel, prefs, sorted } from "../prefs";
@@ -22,6 +23,7 @@ import {
   tags,
 } from "../session";
 import { Permissions, ShareLinks } from "../sharing";
+import { trashed } from "../trash";
 import { attempt, errMsg, fmtDate, Link, Modal, Seg, Thumb, toast, Verbatim } from "../ui";
 
 const toForm = (d: Doc): Partial<Doc> => ({
@@ -108,8 +110,11 @@ export default function DocDetail({ id }: { id: number }) {
     if (!doc || !wantsPreview) return;
     let on = true;
     setNoPreview(false);
-    blobUrl(fileUrl(id, "preview"))
-      .then((u) => on && setSrc(u))
+    // the address stays the same when only the title and the like are saved: the reader keeps its place in the file
+    const url = fileUrl(doc, "preview");
+    // a frame cannot tell that there is no file
+    apiFetch(url, { method: "HEAD" })
+      .then((r) => on && (r.ok ? setSrc(url) : setNoPreview(true)))
       .catch(() => on && setNoPreview(true));
     return () => {
       on = false;
@@ -132,6 +137,20 @@ export default function DocDetail({ id }: { id: number }) {
     }
     wasCutting.current = cutting;
   }, [cutting]);
+
+  const formBox = useRef<HTMLFormElement>(null);
+  const titleField = useRef<HTMLInputElement>(null);
+  const step = (n: number) => {
+    const ids = queue.value?.ids ?? [];
+    const to = ids.includes(id) ? ids[ids.indexOf(id) + n] : undefined;
+    if (to !== undefined) navigate(`/documents/${to}`);
+  };
+  useKeys({
+    j: () => step(1),
+    k: () => step(-1),
+    e: () => titleField.current?.focus(),
+    "mod+s": () => !busy && formBox.current?.requestSubmit(),
+  });
 
   if (failed)
     return (
@@ -190,8 +209,15 @@ export default function DocDetail({ id }: { id: number }) {
       dirty.current = false;
       setNote("");
       setGuard(null);
+      const before = queue.value;
       onward();
-      if (queue.value) queue.value = { ...queue.value, ids: queue.value.ids.filter((x) => x !== id) };
+      if (before) queue.value = { ...before, ids: before.ids.filter((x) => x !== id) };
+      recount();
+      const back = () => {
+        queue.value = before;
+        navigate(`/documents/${id}`);
+      };
+      trashed(`“${doc.title}”`, [id], back);
     } catch (e) {
       toast(errMsg(e), true);
     }
@@ -312,7 +338,7 @@ export default function DocDetail({ id }: { id: number }) {
         <section class="meta">
           <h1>{doc.title}</h1>
           <div class="actions">
-            <a class="button" href={fileUrl(id, "preview")} target="_blank" rel="noopener">
+            <a class="button" href={fileUrl(doc, "preview")} target="_blank" rel="noopener">
               Open
             </a>
             <button
@@ -345,14 +371,16 @@ export default function DocDetail({ id }: { id: number }) {
             />
           )}
           <form
+            ref={formBox}
             onSubmit={(e) => {
               e.preventDefault();
-              void save().then((ok) => ok && afterSave === "next" && at >= 0 && onward());
+              if (edit) void save().then((ok) => ok && afterSave === "next" && at >= 0 && onward());
             }}
           >
             <label>
               Title
               <input
+                ref={titleField}
                 value={form.title ?? ""}
                 disabled={!edit}
                 maxLength={128}
@@ -649,7 +677,8 @@ function Similar({ id, open }: { id: number; open: boolean }) {
   const load = () =>
     attempt(async () =>
       setDocs(
-        (await api<Page<Doc>>(`/api/documents/?more_like_id=${id}&page_size=6&fields=id,title,created,added`)).results,
+        (await api<Page<Doc>>(`/api/documents/?more_like_id=${id}&page_size=6&fields=id,title,created,added,modified`))
+          .results,
       ),
     );
   return (
@@ -660,7 +689,7 @@ function Similar({ id, open }: { id: number; open: boolean }) {
           {docs.map((d) => (
             <li key={d.id}>
               <Link href={`/documents/${d.id}`}>
-                <Thumb id={d.id} title="" />
+                <Thumb d={d} />
                 <span>
                   {d.title}
                   <small>{fmtDate(d.created)}</small>

@@ -162,28 +162,17 @@ export function apiFetch(path: string, init: RequestInit = {}): Promise<Response
   return fetch(path, { ...init, headers });
 }
 
-/** Authenticated fetch -> cached object URL, for previews and thumbnails. */
-const blobCache = new Map<string, Promise<string>>();
-export function blobUrl(path: string): Promise<string> {
-  let p = blobCache.get(path);
-  if (!p) {
-    p = apiFetch(path).then(async (r) => {
-      if (!r.ok) throw new ApiError(r.status, null);
-      return URL.createObjectURL(await r.blob());
-    });
-    blobCache.set(path, p);
-    // a failure is not cached, so the next view tries again
-    p.catch(() => blobCache.delete(path));
-    if (blobCache.size > 300) blobCache.delete(blobCache.keys().next().value as string);
-  }
-  return p;
-}
-
-/** Documents whose file changed in this session: their address gets a new suffix, past every cache. */
+/** Documents whose file changed in this session, and when: the server says so only once it is done with them. */
 const changed = new Map<number, number>();
 export const fileChanged = (id: number) => changed.set(id, Date.now());
-export const fileUrl = (id: number, what: "preview" | "thumb") =>
-  `/api/documents/${id}/${what}/${changed.has(id) ? `?v=${changed.get(id)}` : ""}`;
+/**
+ * The address of a document's file or thumbnail. The time of the last change stands in it: a browser keeps what it got for
+ * that address and never has to ask again, and a file that changes gets another one.
+ */
+export const fileUrl = (d: { id: number; modified?: string }, what: "preview" | "thumb") => {
+  const v = changed.get(d.id) ?? d.modified;
+  return `/api/documents/${d.id}/${what}/${v ? `?v=${encodeURIComponent(v)}` : ""}`;
+};
 
 /** Offer a blob as a file download. */
 export function saveBlob(blob: Blob, name: string) {

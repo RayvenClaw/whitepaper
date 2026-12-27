@@ -22,6 +22,7 @@ const PATHS = {
   down: "M6 9.5l6 6 6-6",
   list: "M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01",
   grid: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  search: "M10.5 4.5a6 6 0 1 0 0 12 6 6 0 0 0 0-12zM15 15l5 5",
   filter: "M4 6h16M7 12h10M10 18h4",
   sidebar: "M4 5h16v14H4zM9.5 5v14",
   out: "M10 4H5v16h5M14 8l4 4-4 4M18 12H9",

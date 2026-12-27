@@ -293,7 +293,7 @@ pub async fn ui_settings(State(st): State<AppState>, u: AuthUser) -> ApiResult<J
         }
     }
     Ok(Json(
-        json!({"user": user, "settings": settings, "permissions": perms}),
+        json!({"user": user, "settings": settings, "permissions": perms, "about": {"version": st.cfg.version, "source": crate::version::SOURCE}}),
     ))
 }
 pub async fn ui_settings_post(
