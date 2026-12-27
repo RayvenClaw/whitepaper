@@ -81,8 +81,10 @@ RUN useradd --system --uid 1000 --create-home --home-dir /usr/src/paperless pape
  && chown -R paperless /usr/src/paperless /backups
 COPY --from=build /src/target/release/whitepaper /usr/local/bin/whitepaper
 COPY --from=pdfium /pdfium/lib/libpdfium.so /opt/whitepaper/lib/libpdfium.so
-# The other programs in this image are works of their own; their terms are in /usr/share/doc/*/copyright.
+# The other programs in this image are works of their own; their terms are in /usr/share/doc/*/copyright, and where their
+# source code is, in sources.txt. After everything that installs packages.
 COPY --from=build /src/LICENSE /src/frontend/dist/notices.txt /usr/share/doc/whitepaper/
+RUN --mount=type=bind,source=docker/sources.sh,target=/sources.sh sh /sources.sh >/usr/share/doc/whitepaper/sources.txt
 ENV PAPERLESS_DATA_DIR=/usr/src/paperless/data \
     PAPERLESS_MEDIA_ROOT=/usr/src/paperless/media \
     PAPERLESS_CONSUMPTION_DIR=/usr/src/paperless/consume \

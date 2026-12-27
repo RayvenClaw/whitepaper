@@ -127,6 +127,8 @@ whitepaper, that is the server, its web UI and the app, is free software: you ma
 It is version 3 only, not "or any later version", because the app is made with [Slint](https://slint.dev), which can be had under exactly that version. Works
 of others that are part of it are under licences that allow this. The app shows their notices under *About*, the web UI under *Settings → About*, and the
 image has them in `/usr/share/doc/whitepaper`. The image also has programs that whitepaper only starts, such as Tesseract and the Proxmox Backup client; their
-terms are in `/usr/share/doc/*/copyright`.
+terms are in `/usr/share/doc/*/copyright`, and where to get their source code is in `/usr/share/doc/whitepaper/sources.txt`.
+
+The skills in `.agents/skills` are from [OpenSpec](https://github.com/Fission-AI/OpenSpec), under the [MIT licence](.agents/skills/LICENSE-OpenSpec).
 
 whitepaper speaks the API of [paperless-ngx](https://github.com/paperless-ngx/paperless-ngx), which is under the GPL, too, but is not part of that project.

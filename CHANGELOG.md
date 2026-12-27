@@ -2,6 +2,12 @@
 
 What changed for those who use whitepaper, newest first. Versions are the release tags. The details are in the commit messages.
 
+## Unreleased
+
+### Added
+
+- The image says where to get the source code of the Debian and Proxmox programs in it: `/usr/share/doc/whitepaper/sources.txt`.
+
 ## 1.0.0 - 2026-12-27
 
 ### Changed
