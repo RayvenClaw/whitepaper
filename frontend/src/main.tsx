@@ -173,7 +173,7 @@ function Menu({ active }: { active: string }) {
               <div class="group" key={title}>
                 {title && <small>{title}</small>}
                 {shown.map((e) => (
-                  <MenuLink key={e.key} e={e} active={active} count={counts[e.key]} bad={e.key === "tasks"} />
+                  <MenuLink key={e.key} e={e} active={active} count={counts[e.key]} bad={e.key !== "inbox"} />
                 ))}
               </div>
             )

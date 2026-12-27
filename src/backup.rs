@@ -788,18 +788,23 @@ pub fn unpack_phone_backup(
 // ---- Proxmox Backup Server -----------------------------------------------------------------------------------------
 
 pub fn client_available() -> Option<String> {
-    let out = Command::new("proxmox-backup-client")
-        .arg("version")
-        .output()
-        .ok()?;
-    out.status.success().then(|| {
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    })
+    // it is part of the image, or it is not
+    static VERSION: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let ask = || {
+        let out = Command::new("proxmox-backup-client")
+            .arg("version")
+            .output()
+            .ok()?;
+        out.status.success().then(|| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+    };
+    VERSION.get_or_init(ask).clone()
 }
 
 pub fn key_path(cfg: &Config) -> PathBuf {
@@ -1275,8 +1280,22 @@ pub fn list_local(dir: &Path) -> Result<Vec<(String, u64, String)>> {
 
 // ---- scheduler ------------------------------------------------------------------------------------------------------------------
 
+/// What stands beside a backup that ended with the server.
+const INTERRUPTED: &str = "The server was stopped while the backup was running.";
+
 pub fn spawn_scheduler(st: AppState) {
     tokio::spawn(async move {
+        // nothing runs yet, so these never ended
+        let left = crate::sql::query(
+            "UPDATE backup_runs SET status = 'failed', finished = ?, error = ? WHERE status = 'running'",
+        )
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(INTERRUPTED)
+        .execute(&st.pool)
+        .await;
+        if let Err(e) = left {
+            tracing::warn!("backup scheduler: {e:#}");
+        }
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             if let Err(e) = tick(&st).await {
@@ -1286,40 +1305,63 @@ pub fn spawn_scheduler(st: AppState) {
     });
 }
 
+/// That time on that day. When clocks are put forward an hour is missing, and it is the time after it; when they are put
+/// back an hour comes twice, and it is the first.
+fn moment<T: chrono::TimeZone>(
+    tz: &T,
+    day: chrono::NaiveDate,
+    time: chrono::NaiveTime,
+) -> chrono::DateTime<T> {
+    let local = day.and_time(time);
+    let missing = || tz.from_local_datetime(&(local + chrono::Duration::hours(1)));
+    tz.from_local_datetime(&local)
+        .earliest()
+        .or_else(|| missing().earliest())
+        .unwrap_or_else(|| tz.from_utc_datetime(&local))
+}
+
+/// When a backup is due on that day, if it is.
+fn due<T: chrono::TimeZone>(
+    s: &Schedule,
+    tz: &T,
+    day: chrono::NaiveDate,
+) -> Option<chrono::DateTime<T>> {
+    use chrono::Datelike;
+    let weekday = day.weekday().num_days_from_monday() as u8;
+    let time = chrono::NaiveTime::parse_from_str(&s.time, "%H:%M").ok()?;
+    (s.enabled && (s.weekdays.is_empty() || s.weekdays.contains(&weekday)))
+        .then(|| moment(tz, day, time))
+}
+
+/// The next time the schedule starts a backup, after now.
+pub fn next_run(s: &Schedule) -> Option<String> {
+    let now = chrono::Local::now();
+    (0..8)
+        .filter_map(|n| due(s, &chrono::Local, now.date_naive() + chrono::Days::new(n)))
+        .find(|t| *t > now)
+        .map(|t| t.to_rfc3339())
+}
+
 async fn tick(st: &AppState) -> Result<()> {
     let s = settings(st).await?;
-    if !s.schedule.enabled || is_running() {
-        return Ok(());
-    }
     let now = chrono::Local::now();
-    use chrono::Datelike;
-    if !s.schedule.weekdays.is_empty()
-        && !s
-            .schedule
-            .weekdays
-            .contains(&(now.weekday().num_days_from_monday() as u8))
-    {
+    let Some(due) = due(&s.schedule, &chrono::Local, now.date_naive()).filter(|t| *t <= now) else {
+        return Ok(());
+    };
+    if is_running() {
         return Ok(());
     }
-    let due = chrono::NaiveTime::parse_from_str(&s.schedule.time, "%H:%M")?;
-    if now.time() < due {
-        return Ok(());
-    }
-    // already run (successfully or not) since today's due time?
-    let since = now
-        .date_naive()
-        .and_time(due)
-        .and_local_timezone(chrono::Local)
-        .single()
-        .map(|t| t.with_timezone(&chrono::Utc).to_rfc3339())
-        .unwrap_or_default();
-    let done: i64 = crate::sql::scalar(
-        "SELECT count(*) FROM backup_runs WHERE trigger_source = 'schedule' AND started >= ?",
+    // Once is enough, whether it succeeded or not. One that was interrupted is made up for, but not again and again: it may
+    // be the backup that brings the server down.
+    let (done, interrupted) = crate::sql::query_as::<(i64, i64)>(
+        "SELECT coalesce(sum(error IS NOT ?1), 0), coalesce(sum(error IS ?1), 0) FROM backup_runs WHERE trigger_source = 'schedule' AND started >= ?2",
     )
-    .bind(since)
-    .fetch_one(&st.pool)
-    .await?;
-    if done > 0 {
+    .bind(INTERRUPTED)
+    .bind(due.to_utc().to_rfc3339())
+    .fetch_optional(&st.pool)
+    .await?
+    .unwrap_or_default();
+    if done > 0 || interrupted > 1 {
         return Ok(());
     }
     tracing::info!("starting scheduled backup");
@@ -1358,6 +1400,115 @@ pub fn secret_is_set(cfg: &Config, env_name: &str, stored: &str) -> bool {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// Central Europe in 2026: summer time from 29 March, 2:00, to 25 October, 3:00.
+    #[derive(Clone, Copy, Debug)]
+    struct Vienna;
+    impl chrono::TimeZone for Vienna {
+        type Offset = chrono::FixedOffset;
+        fn from_offset(_: &Self::Offset) -> Self {
+            Vienna
+        }
+        fn offset_from_local_date(
+            &self,
+            day: &chrono::NaiveDate,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            self.offset_from_local_datetime(&day.and_time(chrono::NaiveTime::MIN))
+        }
+        fn offset_from_local_datetime(
+            &self,
+            t: &chrono::NaiveDateTime,
+        ) -> chrono::MappedLocalTime<Self::Offset> {
+            use chrono::MappedLocalTime as M;
+            let h = |n| chrono::FixedOffset::east_opt(n * 3600).unwrap();
+            match t.to_string().as_str() {
+                t if !("2026-03-29 02:00:00".."2026-10-25 03:00:00").contains(&t) => {
+                    M::Single(h(1))
+                }
+                t if t < "2026-03-29 03:00:00" => M::None,
+                t if t < "2026-10-25 02:00:00" => M::Single(h(2)),
+                _ => M::Ambiguous(h(2), h(1)),
+            }
+        }
+        fn offset_from_utc_date(&self, day: &chrono::NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&day.and_time(chrono::NaiveTime::MIN))
+        }
+        fn offset_from_utc_datetime(&self, t: &chrono::NaiveDateTime) -> Self::Offset {
+            let summer = ("2026-03-29 01:00:00".."2026-10-25 01:00:00").contains(&&*t.to_string());
+            chrono::FixedOffset::east_opt(if summer { 7200 } else { 3600 }).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_backup_is_due_every_day_whatever_the_clocks_do() {
+        let s = Schedule {
+            enabled: true,
+            time: "02:30".into(),
+            weekdays: vec![],
+        };
+        let at = |s: &Schedule, day: &str| {
+            due(s, &Vienna, day.parse().unwrap()).map(|t| t.to_utc().format("%F %H:%M").to_string())
+        };
+        for (day, utc) in [
+            ("2026-01-15", "2026-01-15 01:30"),
+            // there is no half past two on this day, and two of them on the other
+            ("2026-03-29", "2026-03-29 01:30"),
+            ("2026-07-15", "2026-07-15 00:30"),
+            ("2026-10-25", "2026-10-25 00:30"),
+        ] {
+            assert_eq!(at(&s, day).as_deref(), Some(utc), "{day}");
+        }
+        // a Thursday
+        let thursdays = |weekdays| Schedule {
+            weekdays,
+            ..s.clone()
+        };
+        assert!(at(&thursdays(vec![3]), "2026-01-15").is_some());
+        assert!(at(&thursdays(vec![0, 6]), "2026-01-15").is_none());
+        assert!(next_run(&s).unwrap() > chrono::Local::now().to_rfc3339());
+        assert!(
+            next_run(&Schedule {
+                enabled: false,
+                ..s
+            })
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_backup_is_made_up_for_but_not_forever() {
+        let (st, root) = test_state().await;
+        let patch = json!({"schedule": {"enabled": true, "time": "00:00", "weekdays": []}, "local": {"dir": root.join("b").display().to_string()}});
+        save_settings(&st, &patch).await.unwrap();
+        let count = async || {
+            crate::sql::scalar::<i64>("SELECT count(*) FROM backup_runs")
+                .fetch_one(&st.pool)
+                .await
+                .unwrap()
+        };
+        let interrupted = async || {
+            crate::sql::query("INSERT INTO backup_runs (started, trigger_source, status, error) VALUES (?, 'schedule', 'failed', ?)")
+                .bind(chrono::Utc::now().to_rfc3339()).bind(INTERRUPTED).execute(&st.pool).await.unwrap();
+        };
+        interrupted().await;
+        tick(&st).await.unwrap();
+        assert_eq!(count().await, 2, "made up for");
+        tick(&st).await.unwrap();
+        assert_eq!(count().await, 2, "once a day");
+        crate::sql::query("DELETE FROM backup_runs")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        interrupted().await;
+        interrupted().await;
+        tick(&st).await.unwrap();
+        assert_eq!(
+            count().await,
+            2,
+            "it may be the backup that brings the server down"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     async fn test_state() -> (AppState, PathBuf) {
         let root = std::env::temp_dir().join(format!("wp-backup-test-{}", uuid::Uuid::new_v4()));

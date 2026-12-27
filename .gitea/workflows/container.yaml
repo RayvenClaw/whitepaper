@@ -187,6 +187,7 @@ jobs:
           docker buildx build --builder "$BUILDER" --pull \
             --platform linux/amd64 --load -t "$LOCAL_TAG" \
             --build-arg "VERSION=${VERSION#v}" --build-arg "COMMIT=${{ gitea.sha }}" \
+            --build-arg "SOURCE_URL=https://$REGISTRY/${{ gitea.repository }}/src/tag/$VERSION" \
             --label org.opencontainers.image.source=https://$REGISTRY/${{ gitea.repository }} .
       - name: Smoke-test the image (read-only, cap-drop ALL, no-new-privileges)
         run: |
@@ -261,6 +262,7 @@ jobs:
             --platform linux/amd64 \
             --provenance=mode=max --sbom=true \
             --build-arg "VERSION=${VERSION#v}" --build-arg "COMMIT=${{ gitea.sha }}" \
+            --build-arg "SOURCE_URL=https://$REGISTRY/${{ gitea.repository }}/src/tag/$VERSION" \
             --label org.opencontainers.image.source=https://$REGISTRY/${{ gitea.repository }} \
             $tag_args --push .
           echo "pushed $image: $VERSION latest sha-..."

@@ -32,6 +32,13 @@ entry=$(echo "$page" | grep -o 'assets/index-[A-Za-z0-9_-]*\.js' | head -n 1)
 [ "$(status "$base/$entry")" = 200 ] || fail "$entry not served"
 echo "ok   GET / serves the GUI and its entry chunk"
 
+wget -q -O- "$base/licence.txt" | grep -q 'GNU GENERAL PUBLIC LICENSE' || fail "the licence is missing"
+notices=$(wget -q -O- "$base/notices.txt")
+for work in preact axum PDFium libwebp-sys "The Rust standard library"; do
+  echo "$notices" | grep -q "$work" || fail "no notice of $work"
+done
+echo "ok   the licence and the notices of the works of others are there"
+
 phones=$(wget -q -O- --header "Authorization: Token $token" "$base/api/profile/phones/")
 echo "$phones" | grep -q '"address":"https://phone.example.org"' || fail "the phone port is not set up: $phones"
 answer=$(printf 'GET /healthz HTTP/1.0\r\n\r\n' | nc -w 3 whitepaper 8443 | tr -d '\0' || true)

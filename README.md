@@ -30,6 +30,8 @@ docker compose logs whitepaper | grep password   # the password made up on the f
   of the dashboard, the columns of the document list (custom fields too) or cards instead, the layout of a document's page. Kept with the account, so it is the same on every computer.
 * **Writing**: memos and letters (for window envelopes, with address book and templates) become PDF documents; notes from Markdown, text files or Google Keep can be imported.
 * **Deadlines and emergency folder**: the dashboard lists what is due next, by a date field you choose; documents your relatives need are handed out as a ZIP with a page that lists them.
+* **At your fingertips**: Ctrl+K finds documents, labels, views and pages from anywhere; shortcuts lead through lists and documents (`?` lists them); everything a filter
+  finds can be selected at once, and *Undo* brings back what was deleted. The page can be installed like an app.
 * **Search**: SQLite FTS5 — phrases, `AND/OR/NOT`, `prefix*`, `title:`/`tag:`/`correspondent:` fields, autocomplete, more-like-this.
 * **Matching**: `any/all/literal/regex/fuzzy` plus a pure-Rust `auto` classifier (TF-IDF + naive Bayes).
 * **Migration**: import a whole paperless-ngx archive in the web UI or on the command line ([how](#moving-from-paperless-ngx)): files, text, IDs,
@@ -112,9 +114,11 @@ its files (media volume). Mail rules and workflows are not imported, and nested 
 
 ## CLI
 
-`serve` · `phone list|approve <code>|remove <id|all>` · `import <export dir, ZIP file or phone backup>` · `export <dir>` · `reindex` · `user create|passwd|reset-mfa` · `backup run|list|verify|key` · `restore`
+`serve` · `--version` (with licence and source) · `phone list|approve <code>|remove <id|all>` · `import <export dir, ZIP file or phone backup>` · `export <dir>` · `reindex` · `user create|passwd|reset-mfa` · `backup run|list|verify|key` · `restore`
 
 ## Configuration
+
+`TZ` is the time zone of the backup schedule, for example `Europe/Vienna`; without it that is UTC.
 
 `PAPERLESS_*` environment variables (`WHITEPAPER_*` aliases): `DATA_DIR`, `MEDIA_ROOT`, `CONSUMPTION_DIR`, `PORT`,
 `MTLS_PORT`, `MTLS_ADDRESS`, `MTLS_BIND_ADDR`, `ADMIN_USER`, `ADMIN_PASSWORD`, `OCR_MODE` (`skip|redo|force|off`), `OCR_LANGUAGE` (e.g. `deu+eng`), `FILENAME_FORMAT`, `TASK_WORKERS`,
@@ -217,6 +221,7 @@ itself has the documents. The proxy in front of the *web UI* does see passwords 
 cargo test                                   # unit + API integration tests (needs tesseract for the OCR tests)
 scripts/routes_check.py URL USER PASS         # every paperless-ngx route exists
 scripts/e2e_compare.py REF OURS USER PASS FX  # same scenario against real paperless-ngx and whitepaper, diffed
+scripts/fixtures.py FX                        # draws the documents the next one uploads
 node scripts/e2e_ui.cjs URL USER PASS FX      # browser end-to-end test of the web UI (Playwright)
 node scripts/e2e_import_ui.cjs URL USER PASS ZIP   # import page with a real paperless-ngx export (fresh whitepaper)
 scripts/e2e_backup.py URL PASS REPO FINGERPRINT PBSPASS   # backups against a real Proxmox Backup Server + local archives + restores

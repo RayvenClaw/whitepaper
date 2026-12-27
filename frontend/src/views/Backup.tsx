@@ -39,6 +39,9 @@ interface Settings {
   };
 }
 interface Overview {
+  /** By the server's clock, whose time zone stands at the end. */
+  next_run: string | null;
+  server_time: string;
   settings: Settings;
   secrets: {
     pbs_password_set: boolean;
@@ -85,6 +88,9 @@ interface Snapshot {
   encrypted: boolean;
   key_fingerprint?: string;
 }
+
+/** "01:23 (UTC+01:00)": the server need not be in the time zone of whoever looks at it. */
+const clock = (t: string) => `${t.slice(11, 16)} (UTC${t.endsWith("Z") ? "" : t.slice(-6).replace("+00:00", "")})`;
 
 const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const TABS = [
@@ -269,7 +275,7 @@ export default function Backup({ part }: { part?: string }) {
                   ov.settings.schedule.weekdays.length
                     ? ` on ${ov.settings.schedule.weekdays.map((d) => DAYS[d]).join(", ")}`
                     : " every day"
-                }.`
+                }.${ov.next_run ? ` Next: ${fmtDateTime(ov.next_run)}.` : ""}`
               : "It does not run by itself yet."}{" "}
             <Link href="/backup/settings">Change</Link>
           </p>
@@ -379,6 +385,10 @@ export default function Backup({ part }: { part?: string }) {
         <>
           <section class="card">
             <h2>Schedule</h2>
+            <p class="muted">
+              The server’s clock says {clock(ov.server_time)}. The variable <code>TZ</code>, for example{" "}
+              <code>TZ=Europe/Vienna</code>, sets its time zone.
+            </p>
             <label class="inline">
               <input
                 type="checkbox"
@@ -389,7 +399,7 @@ export default function Backup({ part }: { part?: string }) {
             </label>
             <div class="row">
               <label>
-                Time (server time)
+                Time (by the server’s clock)
                 <input
                   type="time"
                   value={s.schedule.time}

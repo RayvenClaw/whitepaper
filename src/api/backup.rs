@@ -26,6 +26,9 @@ async fn overview(st: &AppState) -> ApiResult<Value> {
     let s = backup::settings(st).await?;
     let runs = backup::runs(st, 1).await?;
     Ok(json!({
+        "next_run": backup::next_run(&s.schedule),
+        // in its own time zone, which is the one of the schedule
+        "server_time": chrono::Local::now().to_rfc3339(),
         "settings": s,
         "secrets": {
             "pbs_password_set": backup::secret_is_set(&st.cfg, "PAPERLESS_BACKUP_PBS_PASSWORD", "pbs-password"),

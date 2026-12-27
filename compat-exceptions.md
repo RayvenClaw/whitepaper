@@ -10,11 +10,15 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | `GET /api/documents/{id}/history/` | Always `[]` | No audit log in v1 |
 | Sessions | The SPA signs in with `POST /api/auth/login/` (HttpOnly cookie) instead of allauth's headless endpoints; `/api/token/` is unchanged | Different web-UI auth stack |
 | Two-factor | TOTP + recovery codes only (no WebAuthn); Basic auth is refused for accounts with 2FA | Smaller surface; Basic auth cannot carry a code |
+| Accounts | The only active superuser cannot be deleted, deactivated or demoted (400) | Nobody would be left who can manage users |
+| Request bodies | JSON only, except for `POST /api/token/` (also forms, as documented upstream) and `post_document`; others get 415 | A form cannot say whether `3` is a number or a title |
 | Passwords | Minimum 8 characters, not numeric-only, not the username | Replaces Django's validator set |
 | Managing users and groups | An account that is not superuser can only grant permissions it has, add users to groups it belongs to, and set passwords of users with no more permissions than itself (403 otherwise) | `change_user` or `change_group` would otherwise amount to every permission |
 | Owner and permissions | Only the owner (or a superuser) can change them, also with `PATCH`; someone with change permission gets 403 | Otherwise one shared document could be taken over |
 | Trash | `POST /api/trash/` needs `delete_document`; restoring needs change permission, emptying needs to be the owner | Deleting for good cannot be undone |
 | Secrets in `mail_accounts` and `config` | Answered as `**********`; sending that back keeps the stored value | Nobody needs to read them again |
+| `ui_settings` | Has one more key, `about` (version and address of the source code) | The licence wants users to be able to get the source |
+| Thumbnails | WebP with loss, 500 pixels wide | A tenth of the size |
 | `config` | Of the settings of paperless-ngx only `app_title`, `mode` and `language` do something; the others are stored. `filename_format`, `empty_trash_delay`, `consumer_recursive` and `consumer_subdirs_as_tags` are added (environment variables upstream). Values that cannot be used are refused (400). Superusers also get `environment` and `ocr_languages`, which are facts, not settings | What a setting promises has to happen; the settings page of the web UI uses it |
 | Resetting a user's password (administrator, `user passwd`) | Also revokes the user's API tokens | A stolen token would survive the reset |
 | `checksum` | SHA-256 (upstream: MD5) | Imports re-hash files; clients treat it as opaque |
@@ -28,8 +32,8 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | Search (`query`) | SQLite FTS5 syntax subset (phrases, AND/OR/NOT, `prefix*`, `field:`), not Tantivy syntax; `text`/`title_search` supported | Different engine |
 | API tokens in exporter bundles | Not exported by paperless-ngx, so migrated clients sign in again | Upstream limitation |
 | Storage path / filename templates | `{var}`, `{{ var }}` and un-nested `{% if var %}…{% else %}…{% endif %}`; no filters, loops or `elif` | Subset implemented |
-| `bulk_edit` `edit_pdf`, `remove_password`, `reprocess` of merged docs | Not implemented | Out of v1 scope |
-| Barcodes, ASN separator pages, mail fetching, OIDC, MFA | Not implemented | Deliberately dropped |
+| Barcodes, ASN separator pages, mail fetching, OIDC | Not implemented | Deliberately dropped |
+| `POST /api/trash/` with `"documents": []` | Does nothing | A lost selection must not delete the whole trash; without `documents` it is all of it, as upstream |
 
 ## Verified against a real paperless-ngx 3.6.0
 
@@ -37,7 +41,7 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 PDFs / notes, tasks in API v9 and v10, 40 filter and search queries, edits, notes, share links, bulk and PDF operations,
 permissions for a second user, trash, statistics, config, stubs) against a real paperless-ngx 3.6.0 container and against
 whitepaper, then compares HTTP status codes, response shapes (every JSON key path and type) and selected values.
-`scripts/e2e_ui.cjs` drives the web UI in headless Chromium (37 checks). The real instance was started with
+`scripts/e2e_ui.cjs` drives the web UI in headless Chromium (more than 80 checks). The real instance was started with
 `ghcr.io/paperless-ngx/paperless-ngx:3.6.0` + Redis; its OpenAPI schema (100 paths) was used for the route check, and its
 `document_exporter` output was imported into whitepaper (15/15 documents, files byte-identical, users, permissions, custom
 fields, saved views and share links matched, Django password hashes accepted).

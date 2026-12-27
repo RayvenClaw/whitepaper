@@ -7,5 +7,6 @@ media
 consume
 mobile/*
 !mobile/core
+!mobile/notices.py
 mobile/core/*
 !mobile/core/src

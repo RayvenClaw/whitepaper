@@ -1,12 +1,17 @@
 services:
   whitepaper:
     build: .
+    # it needs no rights, and writes to its volumes only
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
     ports: ["8000:8000"]
     environment:
       PAPERLESS_ADMIN_USER: admin
       # only used on first start; without one a password is made up and written to the log
       PAPERLESS_ADMIN_PASSWORD: ${PAPERLESS_ADMIN_PASSWORD:-}
-      PAPERLESS_OCR_LANGUAGE: eng
+      PAPERLESS_OCR_LANGUAGE: deu+eng
     volumes:
       - data:/usr/src/paperless/data
       - media:/usr/src/paperless/media

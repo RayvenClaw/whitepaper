@@ -68,17 +68,31 @@ export const customFields = signal<CustomField[]>([]);
 export const savedViews = signal<SavedView[]>([]);
 
 /** What waits for the user, shown in the menu: documents in the inbox and tasks that failed. */
-export const waiting = signal<{ inbox?: number; tasks?: number }>({});
+export const waiting = signal<{ inbox?: number; tasks?: number; backup?: number }>({});
+/** When the last backups were looked at: they change once a day, not with every page. */
+let backupsAt = 0;
+let badBackup: number | undefined;
+/** Whether the last backup failed. Nobody looks at that page every day, and a backup is missed when it is too late. */
+async function lastBackup() {
+  if (!me.value?.user.is_superuser) return undefined;
+  if (Date.now() - backupsAt > 10 * 60_000) {
+    backupsAt = Date.now();
+    const runs = await api<{ status: string }[]>("/api/backup/runs/").catch(() => []);
+    badBackup = runs[0] && ["failed", "partial"].includes(runs[0].status) ? 1 : undefined;
+  }
+  return badBackup;
+}
 export async function countWaiting() {
-  const [inbox, failed] = await Promise.all([
+  const [inbox, failed, backup] = await Promise.all([
     can("view_document")
       ? api<Page<unknown>>(`/api/documents/?${qs({ is_in_inbox: true, page_size: 1, fields: "id" })}`).catch(() => null)
       : null,
     can("view_paperlesstask")
       ? api<{ needs_attention: number }>("/api/tasks/status_counts/?acknowledged=false").catch(() => null)
       : null,
+    lastBackup(),
   ]);
-  waiting.value = { inbox: inbox?.count, tasks: failed?.needs_attention };
+  waiting.value = { inbox: inbox?.count, tasks: failed?.needs_attention, backup };
 }
 
 /** All there are of something; nothing where the account may not see any. */
@@ -110,6 +124,7 @@ export async function loadEntities() {
 /** What the account saw is nothing for the one who signs in next. */
 export function forgetEntities() {
   loaded.value = false;
+  backupsAt = 0;
   for (const list of [tags, correspondents, docTypes, storagePaths, customFields, savedViews]) list.value = [];
 }
 

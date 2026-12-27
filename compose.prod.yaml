@@ -17,6 +17,9 @@ services:
     ports:
       - "${WHITEPAPER_HTTP_PORT:-8000}:8000"
     environment:
+      # Time zone of the backup schedule
+      TZ: ${TZ:-Etc/UTC}
+
       # Admin account, created on first start only.
       PAPERLESS_ADMIN_USER: ${PAPERLESS_ADMIN_USER:-admin}
       PAPERLESS_ADMIN_PASSWORD: ${PAPERLESS_ADMIN_PASSWORD:?set PAPERLESS_ADMIN_PASSWORD in .env}

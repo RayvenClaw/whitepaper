@@ -19,7 +19,7 @@ use crate::{
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Multipart, Request, State, multipart::MultipartRejection},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, Uri, header},
     middleware::{self, Next},
     response::Response,
     routing::{any, delete, get, post, put},
@@ -57,7 +57,10 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
         return r;
     }
     req.extensions_mut().insert(ApiVersion(ver));
+    let asked = (req.method().clone(), req.uri().clone());
+    let started = std::time::Instant::now();
     let mut resp = next.run(req).await;
+    log_slow(&asked.0, &asked.1, started.elapsed());
     let h = resp.headers_mut();
     h.insert("x-api-version", HeaderValue::from(ver));
     h.insert(
@@ -75,6 +78,22 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
         h.insert("x-whitepaper-version", v);
     }
     resp
+}
+
+/// Requests that take longer are worth a look.
+const SLOW: std::time::Duration = std::time::Duration::from_millis(500);
+/// Names what was slow by the names of its parameters: what somebody searched for is nothing for a log.
+fn log_slow(method: &Method, uri: &Uri, took: std::time::Duration) {
+    // how long these take is up to the connection
+    let upload = ["/post_document/", "/import/upload/"];
+    if took < SLOW || upload.iter().any(|p| uri.path().ends_with(p)) {
+        return;
+    }
+    let names: Vec<String> = util::url_pairs(uri.query().unwrap_or(""))
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    tracing::warn!(target: "whitepaper::slow", "{method} {} ({}) took {} ms", uri.path(), names.join(", "), took.as_millis());
 }
 
 /// An uploaded file that is removed again unless it was handed over: an upload can break off at any point.
