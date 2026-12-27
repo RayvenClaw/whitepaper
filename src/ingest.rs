@@ -733,6 +733,13 @@ fn make_thumb(img: &DynamicImage) -> DynamicImage {
     ))
 }
 
+/// A page without anything on it, as is often the last one: all of it has the same colour.
+fn is_empty(img: &DynamicImage) -> bool {
+    let bytes = img.as_bytes();
+    let pixel = img.color().bytes_per_pixel() as usize;
+    bytes.len() > pixel && bytes[pixel..] == bytes[..bytes.len() - pixel]
+}
+
 /// Whether this is the text of a page, and not just its number, or letters nobody can read because the file does not say
 /// which they are.
 fn is_text(text: &str) -> bool {
@@ -919,6 +926,9 @@ pub fn extract(
                     }
                 };
                 let to_change = to_change && is_picture;
+                if !to_change && is_empty(&src.img) {
+                    continue;
+                }
                 // corners are those of the page as it was sent, so not without its creases
                 let look = is_picture && !known.contains_key(num) && !chosen.smooth(*num);
                 let mut paper = |src: &Src, o: &ocr::PageOcr, size| {
@@ -1639,6 +1649,15 @@ async fn consume_watcher(st: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_pages_are_told_from_others() {
+        let mut img = image::RgbImage::from_pixel(300, 200, image::Rgb([250, 248, 240]));
+        assert!(is_empty(&DynamicImage::ImageRgb8(img.clone())));
+        img.put_pixel(299, 199, image::Rgb([250, 248, 241]));
+        assert!(!is_empty(&DynamicImage::ImageRgb8(img)));
+        assert!(is_empty(&DynamicImage::new_luma8(3, 3)));
+    }
+
     #[test]
     fn dates() {
         let d =
