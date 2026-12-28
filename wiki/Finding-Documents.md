@@ -11,6 +11,7 @@
 | `"annual statement"` | exactly these words, next to each other |
 | `insurance OR policy` | documents with one or the other |
 | `insurance NOT car` | leaves out those with "car" |
+| `NOT car` | everything without "car" |
 | `inv*` | everything that begins with "inv" |
 | `title:tax` | "tax" in the title |
 

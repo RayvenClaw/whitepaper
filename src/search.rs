@@ -158,11 +158,26 @@ fn loose(term: &str) -> String {
     any(all)
 }
 
+/// What a query looks for, as FTS5 MATCH expressions.
+#[derive(Debug, PartialEq)]
+pub enum Search {
+    /// The documents that match.
+    For(String),
+    /// All but those that match: FTS5 itself can only take away from something found.
+    Without(String),
+}
+
+/// The condition on documents `d` for `Search::Without`, with the expression to be bound.
+pub const WITHOUT: &str =
+    "d.id NOT IN (SELECT rowid FROM documents_fts WHERE documents_fts MATCH ?)";
+
 /// Translate a user query (phrases, AND/OR/NOT, `prefix*`, `field:term`) into an FTS5 MATCH expression. Phrases in quotes
 /// are looked for as they are, and NOT leaves out no more than what was written.
 /// Every term is quoted, so user input can never inject FTS syntax.
-pub fn to_fts_query(q: &str) -> Option<String> {
+pub fn to_fts_query(q: &str) -> Option<Search> {
     let mut parts: Vec<String> = vec![];
+    // what comes after a NOT with nothing before it to take it away from
+    let mut left_out: Vec<String> = vec![];
     let chars: Vec<char> = q.chars().collect();
     let mut i = 0;
     let mut pending_op: Option<&str> = None;
@@ -248,9 +263,8 @@ pub fn to_fts_query(q: &str) -> Option<String> {
             expr = format!("{f} : {expr}");
         }
         match pending_op.take() {
-            Some("NOT") if !parts.is_empty() => {
-                parts.push(format!("NOT {expr}"));
-            }
+            Some("NOT") if parts.is_empty() => left_out.push(expr),
+            Some("NOT") => parts.push(format!("NOT {expr}")),
             Some("OR") if !parts.is_empty() => {
                 parts.push(format!("OR {expr}"));
             }
@@ -259,11 +273,15 @@ pub fn to_fts_query(q: &str) -> Option<String> {
                     parts.push(format!("AND {expr}"));
                 } else {
                     parts.push(expr);
+                    parts.extend(left_out.drain(..).map(|e| format!("NOT {e}")));
                 }
             }
         }
     }
-    (!parts.is_empty()).then(|| parts.join(" "))
+    if !parts.is_empty() {
+        return Some(Search::For(parts.join(" ")));
+    }
+    (!left_out.is_empty()).then(|| Search::Without(left_out.join(" OR ")))
 }
 
 pub async fn autocomplete(
@@ -327,7 +345,7 @@ pub async fn more_like_terms(pool: &crate::sql::Pool, id: i64) -> anyhow::Result
 
 #[cfg(test)]
 mod tests {
-    use super::{to_fts_query, with_split_words};
+    use super::{Search, to_fts_query, with_split_words};
 
     #[test]
     fn words_split_at_the_end_of_a_line_are_whole_in_the_index() {
@@ -344,6 +362,11 @@ mod tests {
 
     #[test]
     fn query_translation() {
+        let to_fts_query = |q: &str| match super::to_fts_query(q) {
+            Some(Search::For(e)) => Some(e),
+            Some(Search::Without(e)) => panic!("only leaves out {e}"),
+            None => None,
+        };
         assert_eq!(
             to_fts_query("foo bar").unwrap(),
             "(\"foo\" OR \"foo\"*) AND (\"bar\" OR \"bar\"*)"
@@ -364,6 +387,22 @@ mod tests {
         assert_eq!(to_fts_query("a\" OR \"b").unwrap(), "\"a\"\"\" OR \"b\"");
         assert!(to_fts_query("   ").is_none());
         assert_eq!(to_fts_query("1\u{0}2").unwrap(), "\"1 2\"");
+        // what is left out may come first
+        assert_eq!(
+            to_fts_query("NOT car NOT title:bus inv* 25").unwrap(),
+            "\"inv\"* NOT \"car\" NOT title : \"bus\" AND \"25\""
+        );
+    }
+
+    #[test]
+    fn a_query_can_only_leave_out() {
+        let without = |e: &str| Some(Search::Without(e.into()));
+        assert_eq!(to_fts_query("NOT car"), without("\"car\""));
+        assert_eq!(
+            to_fts_query("NOT car NOT \"a b\""),
+            without("\"car\" OR \"a b\"")
+        );
+        assert_eq!(to_fts_query("NOT"), None);
     }
 }
 
@@ -391,7 +430,7 @@ fn parse_bound(s: &str, today: chrono::NaiveDate) -> Option<Option<chrono::Naive
             "day" => today.checked_sub_days(chrono::Days::new(n as u64))?,
             "week" => today.checked_sub_days(chrono::Days::new(n as u64 * 7))?,
             "month" => today.checked_sub_months(chrono::Months::new(n))?,
-            "year" => today.checked_sub_months(chrono::Months::new(n * 12))?,
+            "year" => today.checked_sub_months(chrono::Months::new(n.checked_mul(12)?))?,
             _ => return None,
         };
         return Some(Some(d));
@@ -465,5 +504,7 @@ mod range_tests {
         // unparsable ranges stay in the text query instead of silently matching everything
         let (rest, r) = extract_date_ranges("created:[foo to bar]", today);
         assert!(r.is_empty() && rest.contains("created"));
+        let (_, r) = extract_date_ranges("created:[-400000000 year to now]", today);
+        assert!(r.is_empty());
     }
 }

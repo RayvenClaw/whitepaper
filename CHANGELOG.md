@@ -10,6 +10,20 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 - The image says where to get the source code of the Debian and Proxmox programs in it: `/usr/share/doc/whitepaper/sources.txt`.
 - The notices of others' works, in the web UI, the app and the image, begin with where the source code of those works is, PDFium and Skia included.
 
+### Changed
+
+- `PAPERLESS_EMPTY_TRASH_DELAY` is at least one day, as with paperless-ngx. With `0` what was deleted was gone for good within minutes. If it is not a number, the server
+  says so and does not start; before, it silently took 30.
+
+### Fixed
+
+- A search that begins with `NOT` found the documents it was meant to leave out, and so did a bulk edit of everything it found. `NOT car` now finds all without "car".
+- Filters such as "Title contains" now find "Österreich" for "öster", in the app, too. Only the letters from A to Z were found in small and capitals alike.
+- Text and CSV files in the encoding of older Windows programs, or in UTF-16 as Excel writes it, lost their umlauts. *Reprocess* puts right those that are here already.
+- A file that was put into the watched folder a second time, with the same name and time, stayed there until the next restart.
+- Settings that are yes or no are understood in all the ways paperless-ngx does, such as `TRUE` and `Yes`.
+- The container was called unhealthy when `PAPERLESS_BIND_ADDR` was set to one address.
+
 ## 1.0.0 - 2026-12-27
 
 ### Changed

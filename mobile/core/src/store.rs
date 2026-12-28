@@ -418,6 +418,7 @@ impl Store {
         let mut db = Connection::open(dir.join("library.db"))?;
         db.busy_timeout(Duration::from_secs(20))?;
         db.create_collation(crate::names::COLLATION, crate::names::compare)?;
+        crate::names::like_for_all_letters(&db)?;
         // for the order of whole lists: worked out once for each name, not for each comparison
         db.create_scalar_function(
             "name_key",

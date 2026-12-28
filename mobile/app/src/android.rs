@@ -383,7 +383,7 @@ pub extern "system" fn Java_at_linuxio_whitepaper_Bridge_look<'a>(
     ms: jlong,
 ) -> JFloatArray<'a> {
     env.with_env(|env| -> jni::errors::Result<JFloatArray<'a>> {
-        let mut bytes = |b: &JByteBuffer<'a>| -> jni::errors::Result<&'a [u8]> {
+        let bytes = |b: &JByteBuffer<'a>| -> jni::errors::Result<&'a [u8]> {
             let (at, len) = (
                 env.get_direct_buffer_address(b)?,
                 env.get_direct_buffer_capacity(b)?,

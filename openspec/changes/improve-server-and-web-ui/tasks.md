@@ -31,3 +31,8 @@
 - [x] 4.5 Pages as pictures on phones, private drafts, passphrases entered twice, large downloads; verify: API tests, unit tests, browser test
 - [x] 4.6 Views are changed and renamed, in the web UI and the app; verify: browser test, test of the app's screens
 - [x] 5.1 Licence and notices in the image and the web UI; verify: smoke test, `cargo deny`, `licences.test.ts`
+- [x] 6.1 `NOT` at the beginning of a search, also in bulk edits; verify: unit tests, API test
+- [x] 6.2 Filters for small and capital letters of every alphabet, in the app, too; verify: unit test against SQLite's own `LIKE`, API test, test of the app's views, 12 000 documents
+- [x] 6.3 Text files in Windows-1252 and UTF-16; verify: unit test, an upload to a running server
+- [x] 6.4 The same file twice in the watched folder; verify: a running server
+- [x] 6.5 Trash of at least a day, yes and no as paperless-ngx has them, health check at the server's address; verify: unit tests, a running server

@@ -1765,6 +1765,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filters_take_small_and_capital_umlauts_for_the_same() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        document(&st, 1, None, "text/plain", "Die Übergabe").await;
+        crate::sql::query("UPDATE documents SET title = 'Österreich 100%' WHERE id = 1")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        for (filter, count) in [
+            ("title__icontains=%C3%B6sterr", 1),
+            ("title__istartswith=%C3%B6sterr", 1),
+            ("title__iexact=%C3%B6STERREICH%20100%25", 1),
+            ("title__iexact=%C3%B6sterreich%20%25", 0),
+            ("title_content=%C3%BCBERGABE", 1),
+            ("content__icontains=ubergabe", 0),
+        ] {
+            let u = format!("/api/documents/?{filter}");
+            let (_, _, j) = call(&app, "GET", &u, Some(&t), None, None).await;
+            assert_eq!(j["count"], count, "{filter}");
+        }
+    }
+
+    #[tokio::test]
     async fn words_are_found_by_their_beginning_and_when_split() {
         let (app, st, _d) = app().await;
         let t = login(&app).await;
@@ -1783,11 +1806,30 @@ mod tests {
             ("ihre%20NOT%20rechnungen", 1),
             ("rechnung%20NOT%20rechnungen", 2),
             ("rechnung%20NOT%20rechnung", 1),
+            // what is left out may stand first, or alone
+            ("NOT%20rechnungen%20ihre", 1),
+            ("NOT%20rechnung", 2),
+            ("NOT%20rechnung%20NOT%20vertrag", 1),
+            ("NOT%20nowhere", 4),
             ("2025", 0),
             ("2025*", 1),
         ] {
             assert_eq!(found(&app, &t, query).await, count, "{query}");
         }
+        let u = "/api/search/?query=NOT%20rechnung";
+        let (_, _, j) = call(&app, "GET", u, Some(&t), None, None).await;
+        let ids: Vec<_> = j["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["id"].as_i64())
+            .collect();
+        assert_eq!(ids, [Some(4), Some(1)], "{j}");
+        // a bulk edit of everything a search finds goes by the same rules
+        let u = "/api/documents/bulk_edit/";
+        let b = json!({"all": true, "filters": {"query": "NOT rechnung NOT vertrag"}, "method": "reprocess", "parameters": {}});
+        let (_, _, j) = call(&app, "POST", u, Some(&t), Some(b), None).await;
+        assert_eq!(j["affected_documents"], json!([1]), "{j}");
         let u = "/api/documents/?query=rechnung&fields=id";
         let (_, _, j) = call(&app, "GET", u, Some(&t), None, None).await;
         assert_eq!(j["results"][2]["id"], 1, "the very word comes first: {j}");

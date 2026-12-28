@@ -20,3 +20,17 @@ address of the source code if the build was told. `whitepaper --version` SHALL n
 #### Scenario: Missing text
 - **WHEN** a crate has no licence text that could be shown
 - **THEN** the image is not built
+
+### Requirement: Settings that cannot do harm by a slip
+The trash SHALL keep documents for at least one day. A number of days that is none SHALL stop the start with a message. Yes and no SHALL be understood in all the ways paperless-ngx does.
+
+#### Scenario: No days
+- **WHEN** `PAPERLESS_EMPTY_TRASH_DELAY` is `0`
+- **THEN** a deleted document can be taken back for a day
+
+### Requirement: Health of a server with one address
+The health check SHALL ask at the address the server listens on.
+
+#### Scenario: One address
+- **WHEN** `PAPERLESS_BIND_ADDR` is one address of the computer
+- **THEN** the health check succeeds
