@@ -28,6 +28,7 @@ The defaults are those of the image.
 | `PAPERLESS_MTLS_ADDRESS` | | where phones reach that port: `host[:port]` behind a reverse proxy, `mtls://host:port` without one |
 | `PAPERLESS_MTLS_BIND_ADDR` | as `PAPERLESS_BIND_ADDR` | address that port listens on |
 | `PAPERLESS_TASK_WORKERS` | `1` | documents that are read at the same time |
+| `PAPERLESS_THREADS_PER_WORKER` | one for each core, up to 4 | pages of a document that are read at the same time; fewer if little memory is free, as each needs up to 150 MB |
 | `PAPERLESS_EMPTY_TRASH_DELAY` | `30` | days until what is in the trash is deleted for good, at least 1 |
 | `PAPERLESS_COMPAT_VERSION` | `3.6.0` | version of paperless-ngx that apps are told |
 | `TZ` | UTC | time zone of the backup schedule, e.g. `Europe/Vienna` |

@@ -33,6 +33,7 @@ services:
       PAPERLESS_OCR_LANGUAGE: ${PAPERLESS_OCR_LANGUAGE:-deu+eng}   # image ships deu + eng
       PAPERLESS_OCR_MODE: ${PAPERLESS_OCR_MODE:-skip}              # skip | redo | force | off
       PAPERLESS_TASK_WORKERS: ${PAPERLESS_TASK_WORKERS:-}          # empty = default
+      PAPERLESS_THREADS_PER_WORKER: ${PAPERLESS_THREADS_PER_WORKER:-}   # pages read at once; empty = default
 
       # Consumption folder
       PAPERLESS_CONSUMER_RECURSIVE: ${PAPERLESS_CONSUMER_RECURSIVE:-false}

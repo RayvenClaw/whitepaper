@@ -33,6 +33,7 @@ mod ocr;
 mod pdfgen;
 mod pdfops;
 mod phone;
+mod program;
 mod render;
 // where in a photo the sheet is, for the app's camera too
 #[path = "../mobile/core/src/scene.rs"]

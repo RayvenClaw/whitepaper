@@ -2,9 +2,8 @@
 //! Word boxes come from Tesseract's TSV output and feed the invisible text layer of the archive PDF.
 use anyhow::{Context, Result, anyhow, bail};
 use image::{DynamicImage, GrayImage, ImageEncoder};
-use std::io::{Read, Write};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -34,31 +33,10 @@ pub struct PageOcr {
 /// hold up all documents after it.
 const PATIENCE: Duration = Duration::from_secs(600);
 
-/// Wait for a program and read what it writes. One that takes longer than `limit` is stopped.
-fn finish(mut child: Child, limit: Duration) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    fn all(from: Option<impl Read + Send + 'static>) -> mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut b = vec![];
-            if let Some(mut f) = from {
-                let _ = f.read_to_end(&mut b);
-            }
-            let _ = tx.send(b);
-        });
-        rx
-    }
-    let (out, err) = (all(child.stdout.take()), all(child.stderr.take()));
-    // it closes its output when it ends
-    let Ok(out) = out.recv_timeout(limit) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        bail!("stopped after {} minutes", limit.as_secs() / 60);
-    };
-    Ok((child.wait()?, out, err.recv().unwrap_or_default()))
-}
-
 pub struct Engine {
     lang: String,
+    /// Threads for one page.
+    threads: usize,
 }
 
 /// Languages Tesseract has installed (`tesseract --list-langs`).
@@ -95,7 +73,16 @@ impl Engine {
         }
         Ok(Self {
             lang: lang.to_string(),
+            threads: 2,
         })
+    }
+
+    /// The same for pages that are read side by side: one thread each gets more done than two that wait for each other.
+    pub fn side_by_side(&self) -> Engine {
+        Engine {
+            lang: self.lang.clone(),
+            threads: 1,
+        }
     }
 
     fn tesseract(&self, img: &GrayImage, dpi: u32, args: &[&str]) -> Result<String> {
@@ -112,19 +99,24 @@ impl Engine {
             .args(args)
             .env(
                 "OMP_THREAD_LIMIT",
-                std::env::var("OMP_THREAD_LIMIT").unwrap_or_else(|_| "2".into()),
+                std::env::var("OMP_THREAD_LIMIT").unwrap_or_else(|_| self.threads.to_string()),
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .context("starting tesseract")?;
+        // those who use the web UI meanwhile come first
+        #[cfg(unix)]
+        if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+            let _ = rustix::process::setpriority_process(Some(pid), 10);
+        }
         let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| anyhow!("no tesseract stdin"))?;
         let writer = std::thread::spawn(move || stdin.write_all(&bmp)); // separate thread: avoids a pipe deadlock on large pages
-        let done = finish(child, PATIENCE);
+        let done = crate::program::finish(child, PATIENCE);
         let _ = writer.join();
         let (status, out, err) = done?;
         if !status.success() {
@@ -328,25 +320,6 @@ mod tests {
         assert_eq!(p.words.len(), 3);
         assert_eq!((p.words[0].x, p.words[0].w), (10.0, 30.0));
         assert!((p.confidence - 0.92).abs() < 0.01);
-    }
-
-    #[test]
-    fn a_program_that_hangs_is_stopped() {
-        let run = |script: &str, ms| {
-            let c = Command::new("sh")
-                .args(["-c", script])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            finish(c, Duration::from_millis(ms))
-        };
-        let t = std::time::Instant::now();
-        assert!(run("exec sleep 30", 200).is_err());
-        assert!(t.elapsed() < Duration::from_secs(10));
-        let (status, out, err) = run("echo text; echo trouble >&2; exit 3", 10_000).unwrap();
-        assert_eq!(status.code(), Some(3));
-        assert_eq!((&out[..], &err[..]), (&b"text\n"[..], &b"trouble\n"[..]));
     }
 
     fn tesseract_with_german() -> Option<Engine> {
