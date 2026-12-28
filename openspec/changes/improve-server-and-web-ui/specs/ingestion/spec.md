@@ -121,3 +121,10 @@ A file that comes into the watched folder again after it was taken in SHALL be l
 #### Scenario: Copied twice
 - **WHEN** a file was taken in and is copied into the folder once more with its time
 - **THEN** it is taken in without a restart
+
+### Requirement: One page cannot hold up the others
+A page that takes Tesseract longer than 10 minutes SHALL be given up and named in the task.
+
+#### Scenario: Stuck page
+- **WHEN** Tesseract does not come to an end with a page
+- **THEN** the document is taken in without the text of that page, and the documents after it get their turn

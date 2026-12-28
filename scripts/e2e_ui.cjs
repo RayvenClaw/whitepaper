@@ -79,6 +79,27 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   await p.click(".modal button:has-text('Close')");
   await p.screenshot({ path: `${shots}/detail.png` });
 
+  // ---- somebody else changes the same document meanwhile, and buttons are pressed twice
+  const elsewhere = (method, path, json) => p.evaluate(async ([m, u, j]) => { const r = await fetch(u, { method: m, headers: { "X-Requested-With": "x", "Content-Type": "application/json" }, body: j && JSON.stringify(j) }); return r.status === 204 ? null : r.json(); }, [method, path, json]);
+  const docApi = `/api/documents/${p.url().split("/").pop()}/`;
+  const theirTag = await elsewhere("POST", "/api/tags/", { name: "Von anderswo" });
+  await p.reload(); await p.waitForSelector(".detail");
+  const first = await elsewhere("GET", docApi);
+  await elsewhere("PATCH", docApi, { correspondent: null, tags: [...first.tags, theirTag.id] });
+  await p.fill("input[maxlength='128']", "Stadtwerke Jänner 2025"); await p.click("button:has-text('Save')"); await p.waitForSelector(".toast:has-text('Saved')");
+  const both = await elsewhere("GET", docApi);
+  check("saving a title leaves alone what was changed elsewhere", both.title === "Stadtwerke Jänner 2025" && both.correspondent === null && both.tags.includes(theirTag.id), JSON.stringify([both.title, both.correspondent, both.tags]));
+  await elsewhere("PATCH", docApi, { correspondent: first.correspondent, tags: first.tags });
+  await p.locator("details:has-text('Notes') summary").click(); await p.fill("textarea", "Nur einmal");
+  await p.route("**/notes/", async (r) => { await new Promise((ok) => setTimeout(ok, 400)); await r.continue(); });
+  await p.locator("button:text-is('Add')").dblclick({ force: true }); await p.waitForSelector(".note:has-text('Nur einmal')"); await p.waitForTimeout(600); await p.unroute("**/notes/");
+  check("a double click adds one note", (await elsewhere("GET", docApi)).notes.filter((n) => n.note === "Nur einmal").length === 1);
+  await elsewhere("DELETE", `/api/tags/${theirTag.id}/`);
+  await p.reload(); await p.waitForSelector(".detail");
+  await ctx.setOffline(true); await p.fill("input[maxlength='128']", "ohne Netz"); await p.click("button:has-text('Save')"); await p.waitForSelector(".toast.err");
+  check("a lost connection is said in plain words", /No connection to the server/.test(await toastText()), await toastText());
+  await ctx.setOffline(false); await p.fill("input[maxlength='128']", "Stadtwerke Januar 2025"); await p.click("button:has-text('Save')"); await p.waitForSelector(".toast:has-text('Saved')");
+
   // ---- unsaved input: stay on "no", leave on "yes"
   const here = p.url();
   await p.fill("input[maxlength='128']", "not saved"); answer = false; await p.click("aside a:has-text('Tasks')"); await p.waitForTimeout(300);

@@ -86,3 +86,24 @@ The filters and the order the list has now SHALL be able to take the place of th
 #### Scenario: Narrowed down
 - **WHEN** somebody opens a view, adds a tag to the filter and chooses *Save view*
 - **THEN** the page offers to change that view, and after that the menu still has it once
+
+### Requirement: Changes of others stay
+Saving a document SHALL change only what was changed on the page. Tags and custom fields SHALL be added and taken away one by one.
+
+#### Scenario: Phone and computer
+- **WHEN** a document is open in the browser, gets a tag on the phone, and then another title in the browser
+- **THEN** it has both the tag and the title
+
+### Requirement: Forms are sent once
+A form that is on its way SHALL NOT be sent a second time.
+
+#### Scenario: Double click
+- **WHEN** somebody clicks *Add* twice under a note
+- **THEN** the document has the note once
+
+### Requirement: Plain words without a connection
+The web UI and the app SHALL say in plain words when the server cannot be reached, does not answer, or a proxy refuses a file as too large.
+
+#### Scenario: Lost connection
+- **WHEN** somebody saves a document without a connection
+- **THEN** the page says that there is no connection to the server, and keeps what was entered
