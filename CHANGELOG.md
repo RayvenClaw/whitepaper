@@ -15,6 +15,11 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 - `PAPERLESS_EMPTY_TRASH_DELAY` is at least one day, as with paperless-ngx. With `0` what was deleted was gone for good within minutes. If it is not a number, the server
   says so and does not start; before, it silently took 30.
 
+- Several pages of a document are read at the same time, one for each core and up to 4: on four cores a scan with 12 pages took 48 seconds and now takes 13. The server needs more
+  memory for that while it reads, up to 520 MB instead of 260 with pages in colour at 300 dpi; with little free memory it reads fewer at once. `PAPERLESS_THREADS_PER_WORKER` sets
+  the number, `1` is as before. Text recognition also gives way to those who use the web UI meanwhile.
+- The dashboard of superusers says when the last backup failed or is not complete, and the app tells them once. Only the page for backups said so.
+
 ### Fixed
 
 - A search that begins with `NOT` found the documents it was meant to leave out, and so did a bulk edit of everything it found. `NOT car` now finds all without "car".
@@ -29,6 +34,7 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 - A double click on a slow connection sent notes, share links and new tags twice.
 - An upload that got stuck kept the server from stopping, until Docker killed it. It now ends within 8 seconds.
 - A page that Tesseract gets stuck on is given up after 10 minutes and named in the task. It held up all documents after it.
+- A backup to a Proxmox Backup Server that hangs is given up after 24 hours. It kept all later backups from starting until the server was restarted.
 - The web UI and the app say in plain words when the server does not answer, or a proxy in front of it refuses a large file. It said "Failed to fetch" or "HTTP 413".
 - The pages for tasks, backups and the import no longer ask the server for news while nobody sees them.
 
