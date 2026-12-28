@@ -2,19 +2,16 @@
 
 What changed for those who use whitepaper, newest first. Versions are the release tags. The details are in the commit messages.
 
-## Unreleased
+## 1.3.0 - 2026-12-28
 
 ### Added
 
 - A [wiki](https://github.com/RayvenClaw/whitepaper/wiki) explains step by step how to use and run whitepaper.
-- The image says where to get the source code of the Debian and Proxmox programs in it: `/usr/share/doc/whitepaper/sources.txt`.
-- The notices of others' works, in the web UI, the app and the image, begin with where the source code of those works is, PDFium and Skia included.
 
 ### Changed
 
 - `PAPERLESS_EMPTY_TRASH_DELAY` is at least one day, as with paperless-ngx. With `0` what was deleted was gone for good within minutes. If it is not a number, the server
   says so and does not start; before, it silently took 30.
-
 - Several pages of a document are read at the same time, one for each core and up to 4: on four cores a scan with 12 pages took 48 seconds and now takes 13. The server needs more
   memory for that while it reads, up to 520 MB instead of 260 with pages in colour at 300 dpi; with little free memory it reads fewer at once. `PAPERLESS_THREADS_PER_WORKER` sets
   the number, `1` is as before. Text recognition also gives way to those who use the web UI meanwhile.
@@ -37,6 +34,13 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 - A backup to a Proxmox Backup Server that hangs is given up after 24 hours. It kept all later backups from starting until the server was restarted.
 - The web UI and the app say in plain words when the server does not answer, or a proxy in front of it refuses a large file. It said "Failed to fetch" or "HTTP 413".
 - The pages for tasks, backups and the import no longer ask the server for news while nobody sees them.
+
+## 1.0.1 - 2026-12-27
+
+### Added
+
+- The image says where to get the source code of the Debian and Proxmox programs in it: `/usr/share/doc/whitepaper/sources.txt`.
+- The notices of others' works, in the web UI, the app and the image, begin with where the source code of those works is, PDFium and Skia included.
 
 ## 1.0.0 - 2026-12-27
 
