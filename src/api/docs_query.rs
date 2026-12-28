@@ -1,6 +1,7 @@
 //! Document list filtering/ordering (the filter vocabulary of paperless-ngx's DocumentFilterSet).
 use super::util::*;
 use crate::auth::AuthUser;
+use crate::search::{Search, WITHOUT};
 use serde_json::Value;
 
 pub struct DocQuery {
@@ -191,10 +192,11 @@ pub fn build(u: &AuthUser, p: &Params) -> DocQuery {
                 }
                 let v = &text;
                 if v.trim().is_empty() && !ranges.is_empty() { continue; }
-                if let Some(q) = crate::search::to_fts_query(v) {
-                    fts = Some(match fts { Some(prev) => format!("({prev}) AND ({q})"), None => q });
-                } else if !v.trim().is_empty() {
-                    qb.push("1=0", vec![]);
+                match crate::search::to_fts_query(v) {
+                    Some(Search::For(q)) => fts = Some(match fts { Some(prev) => format!("({prev}) AND ({q})"), None => q }),
+                    Some(Search::Without(q)) => qb.push(WITHOUT, vec![Bind::Text(q)]),
+                    None if !v.trim().is_empty() => qb.push("1=0", vec![]),
+                    None => {}
                 }
             }
             "more_like_id" => more_like = v.parse().ok(),

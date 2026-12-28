@@ -2448,12 +2448,23 @@ pub async fn global_search(
         )
             .into_response());
     }
+    use crate::search::{Search, WITHOUT};
     let mut total = 0;
     if u.can("view_document")
-        && let Some(fts) = crate::search::to_fts_query(q)
+        && let Some(search) = crate::search::to_fts_query(q)
     {
-        let rows = crate::sql::query(format!("SELECT d.* FROM documents d JOIN (SELECT rowid AS rid, bm25(documents_fts) AS s FROM documents_fts WHERE documents_fts MATCH ?) x ON x.rid = d.id WHERE d.deleted_at IS NULL AND {} ORDER BY x.s LIMIT 5", u.visible("document", "d")))
-            .bind(fts).fetch_all(&st.pool).await?;
+        let (from, fts) = match search {
+            Search::For(e) => ("JOIN (SELECT rowid AS rid, bm25(documents_fts) AS s FROM documents_fts WHERE documents_fts MATCH ?) x ON x.rid = d.id WHERE d.deleted_at IS NULL".to_string(), e),
+            // nothing found says how well it fits: the latest ones
+            Search::Without(e) => (format!("JOIN (SELECT 0 AS s) x WHERE {WITHOUT} AND d.deleted_at IS NULL"), e),
+        };
+        let rows = crate::sql::query(format!(
+            "SELECT d.* FROM documents d {from} AND {} ORDER BY x.s, d.created DESC, d.id DESC LIMIT 5",
+            u.visible("document", "d")
+        ))
+        .bind(fts)
+        .fetch_all(&st.pool)
+        .await?;
         let docs =
             documents::docs_to_json(&st, &u, &rows, ver.0, false, &Default::default(), false)
                 .await?;
