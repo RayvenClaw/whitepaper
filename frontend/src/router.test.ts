@@ -12,6 +12,7 @@ describe("router", () => {
     expect(match("/documents/:id", "/documents")).toBeNull();
     expect(match("/documents/:id", "/tags/42")).toBeNull();
     expect(match("/", "/")).toEqual({});
+    expect(match("/settings/:part", "/settings/%")).toBeNull();
   });
 
   it("navigates, updating the signal and the address bar", () => {

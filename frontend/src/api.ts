@@ -116,6 +116,14 @@ export interface ShareLink {
   file_version: "archive" | "original";
 }
 
+/** What went wrong when it was not whitepaper that answered but a proxy in front of it, which does not say in its JSON. */
+const without = (status: number) =>
+  status === 413
+    ? "This is larger than the proxy in front of the server lets through."
+    : status >= 502 && status <= 504
+      ? "The server does not answer right now. Try again in a moment."
+      : `The server answered with an error (${status}).`;
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -124,10 +132,16 @@ export class ApiError extends Error {
     super(
       typeof body === "object" && body && "detail" in body
         ? String((body as { detail: unknown }).detail)
-        : `HTTP ${status}`,
+        : without(status),
     );
   }
 }
+
+/** fetch() that says in plain words when nobody could be reached; browsers say "Failed to fetch" and the like. */
+const reach = (path: string, init: RequestInit) =>
+  fetch(path, init).catch((e) => {
+    throw e instanceof TypeError ? new Error("No connection to the server.", { cause: e }) : e;
+  });
 
 export async function api<T = unknown>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
   const headers = new Headers(init.headers);
@@ -138,7 +152,7 @@ export async function api<T = unknown>(path: string, init: RequestInit & { json?
     headers.set("Content-Type", "application/json");
     body = JSON.stringify(init.json);
   }
-  const res = await fetch(path, { ...init, headers, body });
+  const res = await reach(path, { ...init, headers, body });
   if (res.status === 401 && authed.value && !path.startsWith("/api/auth/")) authed.value = false;
   if (res.status === 204) return undefined as T;
   const data = await res.json().catch(() => null);
@@ -166,7 +180,7 @@ export async function logout() {
 export function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   headers.set("X-Requested-With", "whitepaper");
-  return fetch(path, { ...init, headers });
+  return reach(path, { ...init, headers });
 }
 
 /** Documents whose file changed in this session, and when: the server says so only once it is done with them. */
