@@ -34,3 +34,10 @@ The health check SHALL ask at the address the server listens on.
 #### Scenario: One address
 - **WHEN** `PAPERLESS_BIND_ADDR` is one address of the computer
 - **THEN** the health check succeeds
+
+### Requirement: An end in time
+A server that is told to stop SHALL end within 8 seconds, whatever its connections and tasks do. Tasks that were cut off SHALL begin anew at the next start.
+
+#### Scenario: Stuck upload
+- **WHEN** an upload stands still and the container is stopped
+- **THEN** the server ends by itself before Docker kills it

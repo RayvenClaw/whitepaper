@@ -202,6 +202,15 @@ fn error_text(v: &Value) -> Option<String> {
     }
 }
 
+/// What went wrong when it was not whitepaper that answered but a proxy in front of it, which does not say in its JSON.
+fn without_text(s: StatusCode) -> String {
+    match s.as_u16() {
+        413 => "This is larger than the proxy in front of the server lets through.".into(),
+        502..=504 => "The server does not answer right now. Try again in a moment.".into(),
+        _ => format!("The server answered with an error ({s})."),
+    }
+}
+
 /// A file being uploaded: reports progress and stops when the sync is told to.
 struct Sending {
     file: File,
@@ -500,7 +509,7 @@ impl Client {
         let msg = body
             .as_ref()
             .and_then(error_text)
-            .unwrap_or_else(|| format!("The server answered with an error ({s})."));
+            .unwrap_or_else(|| without_text(s));
         Err(match s {
             // a token that is only good for this phone's key: it was removed there
             StatusCode::UNAUTHORIZED if self.with_keys() && self.token.is_some() => {
@@ -956,5 +965,8 @@ mod tests {
             "File type not supported"
         );
         assert_eq!(error_text(&json!({"n": 3})), None);
+        assert!(without_text(StatusCode::PAYLOAD_TOO_LARGE).contains("proxy"));
+        assert!(without_text(StatusCode::BAD_GATEWAY).contains("Try again"));
+        assert!(without_text(StatusCode::IM_A_TEAPOT).contains("418"));
     }
 }

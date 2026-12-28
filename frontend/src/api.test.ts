@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, api, authed, nameOf, qs } from "./api";
+import { ApiError, api, apiFetch, authed, nameOf, qs } from "./api";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -33,6 +33,26 @@ describe("api", () => {
     const err = (await api("/api/documents/9/").catch((e) => e)) as ApiError;
     expect(err).toBeInstanceOf(ApiError);
     expect(err.status).toBe(404);
+  });
+
+  it("says in plain words when it was not whitepaper that answered", async () => {
+    const page = (status: number) => async () => new Response("<h1>nginx</h1>", { status });
+    vi.stubGlobal("fetch", page(413));
+    await expect(api("/api/x/")).rejects.toThrow("larger than the proxy");
+    vi.stubGlobal("fetch", page(502));
+    await expect(api("/api/x/")).rejects.toThrow("does not answer right now");
+    vi.stubGlobal("fetch", async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    await expect(api("/api/x/")).rejects.toThrow("No connection to the server.");
+    await expect(apiFetch("/api/x/")).rejects.toThrow("No connection to the server.");
+  });
+
+  it("lets a request be stopped", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new DOMException("stopped", "AbortError");
+    });
+    await expect(apiFetch("/api/x/")).rejects.toMatchObject({ name: "AbortError" });
   });
 
   it("marks the session as expired on a 401 outside the auth endpoints", async () => {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { api, download, saveBlob } from "../api";
+import { whileSeen } from "../repeat";
 import { navigate, setGuard } from "../router";
 import {
   attempt,
@@ -135,8 +136,7 @@ export default function Backup({ part }: { part?: string }) {
   // while a backup runs, keep refreshing
   useEffect(() => {
     if (!ov?.running && !runs.some((r) => r.status === "running")) return;
-    const t = setInterval(() => load().catch(() => {}), 2500);
-    return () => clearInterval(t);
+    return whileSeen(2500, () => load().catch(() => {}));
   }, [ov?.running, runs[0]?.status]);
 
   const dirty = useRef(false);

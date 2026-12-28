@@ -335,6 +335,7 @@ async fn main() -> Result<()> {
                     None => Ok(()),
                 }
             };
+            tokio::spawn(leave_in_time());
             tokio::try_join!(general.into_future(), inside.into_future(), phones)?;
         }
         Cmd::Healthcheck => {
@@ -602,7 +603,19 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// What runs when the server is told to stop may end, but not for long: Docker kills after 10 seconds, and one upload that
+/// got stuck would otherwise keep the server from ever ending. Tasks that were cut off begin anew at the next start.
+async fn leave_in_time() {
+    shutdown_signal().await;
     tracing::info!("shutting down");
+    // a thread: tasks end with the runtime, which itself waits for the page being read
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        tracing::warn!("not everything ended in time, stopping anyway");
+        std::process::exit(0);
+    });
 }
 
 #[cfg(test)]

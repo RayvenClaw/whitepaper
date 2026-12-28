@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Group, type Page, type User } from "../api";
+import { useOnce } from "../repeat";
 import { can, me } from "../session";
 import { attempt, errMsg, Head, Modal, toast } from "../ui";
 
@@ -119,7 +120,7 @@ export default function Admin() {
       .catch(() => {});
   };
   useEffect(load, []);
-  const save = async () => {
+  const save = useOnce(async () => {
     if (!edit) return;
     try {
       const { preset: _, inherited_permissions: __, ...body } = edit;
@@ -133,7 +134,7 @@ export default function Admin() {
     } catch (e) {
       toast(errMsg(e), true);
     }
-  };
+  });
   const resetMfa = (u: User) =>
     confirm(`Turn off two-factor authentication for ${u.username}? They can set it up again after signing in.`) &&
     attempt(async () => {
@@ -159,7 +160,7 @@ export default function Admin() {
   const mayTouch = (u: User) => root || !u.is_superuser;
   const before = users.find((u) => u.id === edit?.id);
   const pickPreset = (preset: string) => setEdit({ ...edit, preset, user_permissions: PRESETS[preset].perms });
-  const saveGroup = () =>
+  const saveGroup = useOnce(() =>
     attempt(async () => {
       if (!group) return;
       await api(group.id ? `/api/groups/${group.id}/` : "/api/groups/", {
@@ -169,7 +170,8 @@ export default function Admin() {
       setGroup(undefined);
       load();
       toast("Saved");
-    });
+    }),
+  );
   return (
     <>
       <Head title="Users &amp; groups" />

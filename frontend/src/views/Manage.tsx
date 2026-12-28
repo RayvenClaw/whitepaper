@@ -2,8 +2,10 @@ import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import { api, type CustomField, type Entity, type SavedView } from "../api";
 import { CF_TYPES } from "../cf";
+import { changes } from "../changes";
 import { has } from "../names";
 import { prefs, setPrefs } from "../prefs";
+import { useOnce } from "../repeat";
 import { navigate } from "../router";
 import { viewHref } from "../rules";
 import {
@@ -176,7 +178,7 @@ function CustomFields({ filter, onFilter }: Filter) {
   const [edit, setEdit] = useState<FieldDraft | null>(null);
   const [order, setOrder] = useState("name");
   const rows = inOrder(customFields.value, order).filter((f) => has(f.name, filter));
-  const save = () =>
+  const save = useOnce(() =>
     attempt(async () => {
       if (!edit) return;
       const options = edit.options.map((o) => ({ ...o, label: o.label.trim() })).filter((o) => o.label);
@@ -193,7 +195,8 @@ function CustomFields({ filter, onFilter }: Filter) {
       setEdit(null);
       await loadEntities();
       toast("Saved");
-    });
+    }),
+  );
   const del = (f: CustomField) =>
     confirm(
       `Delete the field “${f.name}”?${f.document_count ? ` Its value is removed from ${f.document_count} document(s).` : ""}`,
@@ -373,13 +376,15 @@ export default function Manage({ part }: { part?: string }) {
   const other = (others.find((o) => o.key === part) ?? (kinds.length ? undefined : others[0]))?.key;
   const kind = kinds.find((k) => k.key === part) ?? kinds[0] ?? KINDS[0];
   const [edit, setEdit] = useState<Partial<Entity> | null>(null);
+  const [was, setWas] = useState<Entity>();
   const [filter, setFilter] = useState("");
   const [order, setOrder] = useState(prefs().byUse ? "-count" : "name");
   const rows = inOrder(kind.list.value, order).filter((e) => has(e.name, filter));
-  const save = async () => {
+  const save = useOnce(async () => {
     if (!edit) return;
     try {
-      if (edit.id) await api(`/api/${kind.key}/${edit.id}/`, { method: "PATCH", json: edit });
+      // only what was changed here: the rest may have been changed elsewhere since this list was loaded
+      if (edit.id) await api(`/api/${kind.key}/${edit.id}/`, { method: "PATCH", json: changes(was ?? {}, edit) });
       else await api(`/api/${kind.key}/`, { method: "POST", json: edit });
       setEdit(null);
       await loadEntities();
@@ -387,7 +392,7 @@ export default function Manage({ part }: { part?: string }) {
     } catch (e) {
       toast(errMsg(e), true);
     }
-  };
+  });
   const del = async (e: Entity) => {
     if (!confirm(`Delete “${e.name}”? Documents keep existing; the link is removed.`)) return;
     try {
@@ -488,7 +493,16 @@ export default function Manage({ part }: { part?: string }) {
                     <Link href={`/documents?${kind.filter}=${e.id}`}>{e.document_count}</Link>
                   </td>
                   <td class="right">
-                    {can(`change_${kind.perm}`) && <button onClick={() => setEdit(e)}>Edit</button>}{" "}
+                    {can(`change_${kind.perm}`) && (
+                      <button
+                        onClick={() => {
+                          setWas(e);
+                          setEdit(e);
+                        }}
+                      >
+                        Edit
+                      </button>
+                    )}{" "}
                     {can(`delete_${kind.perm}`) && (
                       <button class="danger" onClick={() => del(e)}>
                         Delete

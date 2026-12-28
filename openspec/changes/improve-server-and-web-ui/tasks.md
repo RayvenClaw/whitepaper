@@ -36,3 +36,6 @@
 - [x] 6.3 Text files in Windows-1252 and UTF-16; verify: unit test, an upload to a running server
 - [x] 6.4 The same file twice in the watched folder; verify: a running server
 - [x] 6.5 Trash of at least a day, yes and no as paperless-ngx has them, health check at the server's address; verify: unit tests, a running server
+- [x] 6.6 An end within 8 seconds; verify: a running server with an upload that got stuck (0.1 s without one)
+- [x] 6.7 A time limit for Tesseract; verify: unit test with a program that hangs
+- [x] 6.8 Only what was changed is saved, forms are sent once, plain words without a connection, no questions from hidden pages; verify: unit tests, browser test with a second person's changes, a slow and a lost connection

@@ -23,6 +23,14 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 - A file that was put into the watched folder a second time, with the same name and time, stayed there until the next restart.
 - Settings that are yes or no are understood in all the ways paperless-ngx does, such as `TRUE` and `Yes`.
 - The container was called unhealthy when `PAPERLESS_BIND_ADDR` was set to one address.
+- Saving a document in the web UI undid what was changed on the phone or in another tab since the page was opened. Now only what was changed on the page is saved, and tags
+  and custom fields are added and taken away one by one. The same goes for tags, correspondents and the like under *Manage*, as a whole field each.
+- What was typed while a document was being saved was lost.
+- A double click on a slow connection sent notes, share links and new tags twice.
+- An upload that got stuck kept the server from stopping, until Docker killed it. It now ends within 8 seconds.
+- A page that Tesseract gets stuck on is given up after 10 minutes and named in the task. It held up all documents after it.
+- The web UI and the app say in plain words when the server does not answer, or a proxy in front of it refuses a large file. It said "Failed to fetch" or "HTTP 413".
+- The pages for tasks, backups and the import no longer ask the server for news while nobody sees them.
 
 ## 1.0.0 - 2026-12-27
 
