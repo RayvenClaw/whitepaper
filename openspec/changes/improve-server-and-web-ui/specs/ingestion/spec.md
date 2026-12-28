@@ -107,3 +107,17 @@ Documents that are to be deleted after merging or splitting SHALL go to the tras
 #### Scenario: Full disk
 - **WHEN** a document is split in two with its original to be deleted, and one of the two cannot be stored
 - **THEN** the original is still there
+
+### Requirement: Text files of older programs
+Text files that are not UTF-8 SHALL be read as UTF-16 if they begin with its mark, else as Windows-1252.
+
+#### Scenario: Export of a bank
+- **WHEN** a CSV file in Windows-1252 with the word "Grüße" is taken in
+- **THEN** a search for "Grüße" finds it
+
+### Requirement: The same file again
+A file that comes into the watched folder again after it was taken in SHALL be looked at again, also if its name and time are the same.
+
+#### Scenario: Copied twice
+- **WHEN** a file was taken in and is copied into the folder once more with its time
+- **THEN** it is taken in without a restart

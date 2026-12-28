@@ -33,3 +33,17 @@ When a choice of a custom field is renamed or removed, or a field deleted, docum
 #### Scenario: Renamed choice
 - **WHEN** the choice "Red" is renamed "Crimson"
 - **THEN** documents that have it are found by "Crimson" and no longer by "Red"
+
+### Requirement: Searches that only leave out
+What follows `NOT` SHALL never be what is found, also if nothing stands before it. A bulk edit of everything a search finds SHALL go by the same rule.
+
+#### Scenario: NOT at the beginning
+- **WHEN** somebody searches for "NOT car"
+- **THEN** all documents without "car" are found, and none with it
+
+### Requirement: Filters for every letter
+Filters that look for a part of a text SHALL take small and capital letters for the same in every alphabet, on the server and in the app.
+
+#### Scenario: Umlauts
+- **WHEN** a filter asks for titles that contain "öster"
+- **THEN** "Österreich" is found
