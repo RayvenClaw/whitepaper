@@ -75,6 +75,8 @@ struct Chosen {
     consumer_subdirs_as_tags: Option<bool>,
 }
 
+const MAX_TRASH_DELAY: i64 = 36_500;
+
 fn text(v: &Value) -> Option<String> {
     v.as_str()
         .map(str::trim)
@@ -135,7 +137,7 @@ pub fn check_choice(key: &str, v: &Value, languages: Option<&[String]>) -> Resul
             crate::files::check_template(v.as_str().unwrap_or_default())
         }
         "empty_trash_delay" => match v.as_i64() {
-            Some(1..=36_500) => Ok(()),
+            Some(1..=MAX_TRASH_DELAY) => Ok(()),
             _ => Err("Enter a number of days from 1 to 36500.".into()),
         },
         "consumer_recursive" | "consumer_subdirs_as_tags" if !v.is_boolean() => {
@@ -154,11 +156,27 @@ fn var(name: &str) -> Option<String> {
 }
 
 fn flag(name: &str, default: bool) -> Result<bool> {
-    match var(name).as_deref() {
-        None => Ok(default),
-        Some("1" | "true" | "yes" | "on" | "True") => Ok(true),
-        Some("0" | "false" | "no" | "off" | "False") => Ok(false),
-        Some(v) => bail!("{name}={v:?}: expected one of true/false"),
+    let Some(v) = var(name) else {
+        return Ok(default);
+    };
+    parse_flag(&v).ok_or_else(|| anyhow::anyhow!("{name}={v:?}: expected one of true/false"))
+}
+
+/// What paperless-ngx takes for yes, and its opposites, in capitals or not.
+fn parse_flag(v: &str) -> Option<bool> {
+    match v.to_lowercase().as_str() {
+        "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
+        "0" | "false" | "f" | "no" | "n" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Days until the trash is emptied. At least one, as with paperless-ngx: with 0 a document would be gone for good within
+/// minutes.
+fn trash_delay(v: &str) -> Result<i64> {
+    match v.trim().parse::<i64>() {
+        Ok(days) => Ok(days.clamp(1, MAX_TRASH_DELAY)),
+        Err(_) => bail!("PAPERLESS_EMPTY_TRASH_DELAY={v:?}: expected a number of days"),
     }
 }
 
@@ -241,8 +259,7 @@ impl Config {
                 ocr_language: var("PAPERLESS_OCR_LANGUAGE").unwrap_or_else(|| "eng".into()),
                 filename_format: var("PAPERLESS_FILENAME_FORMAT"),
                 empty_trash_delay: var("PAPERLESS_EMPTY_TRASH_DELAY")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(30),
+                    .map_or(Ok(30), |v| trash_delay(&v))?,
                 consumer_recursive: flag("PAPERLESS_CONSUMER_RECURSIVE", false)?,
                 consumer_subdirs_as_tags: flag("PAPERLESS_CONSUMER_SUBDIRS_AS_TAGS", false)?,
             },
@@ -295,6 +312,10 @@ impl Config {
         })
     }
 
+    /// Where this server answers from the same computer.
+    pub fn local_address(&self) -> String {
+        local_address(&self.bind)
+    }
     pub fn originals_dir(&self) -> PathBuf {
         self.media_root.join("documents/originals")
     }
@@ -309,9 +330,49 @@ impl Config {
     }
 }
 
+/// One that listens on all addresses does so on 127.0.0.1; one that has an address of its own, only there.
+fn local_address(bind: &str) -> String {
+    match bind.rsplit_once(':') {
+        Some(("0.0.0.0" | "::" | "[::]" | "", port)) => format!("127.0.0.1:{port}"),
+        _ => bind.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_health_check_asks_where_the_server_listens() {
+        for (bind, asked) in [
+            ("0.0.0.0:8000", "127.0.0.1:8000"),
+            ("[::]:8000", "127.0.0.1:8000"),
+            (":::8000", "127.0.0.1:8000"),
+            ("192.0.2.7:80", "192.0.2.7:80"),
+            ("[::1]:8000", "[::1]:8000"),
+        ] {
+            assert_eq!(local_address(bind), asked);
+        }
+    }
+
+    #[test]
+    fn the_trash_keeps_documents_for_a_day_at_least() {
+        for (set, days) in [("0", 1), ("-5", 1), (" 14 ", 14), ("99999999999", 36_500)] {
+            assert_eq!(trash_delay(set).unwrap(), days);
+        }
+        assert!(trash_delay("30d").is_err());
+    }
+
+    #[test]
+    fn yes_and_no_can_be_written_as_for_paperless() {
+        for yes in ["1", "true", "True", "TRUE", "Yes", "y", "T", "on"] {
+            assert_eq!(parse_flag(yes), Some(true), "{yes}");
+        }
+        for no in ["0", "FALSE", "No", "off"] {
+            assert_eq!(parse_flag(no), Some(false), "{no}");
+        }
+        assert_eq!(parse_flag("maybe"), None);
+    }
 
     #[test]
     fn what_is_chosen_goes_before_the_environment() {

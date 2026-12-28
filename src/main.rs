@@ -339,8 +339,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Healthcheck => {
             let cfg = config::Config::from_env()?;
-            let port = cfg.bind.rsplit(':').next().unwrap_or("8000").to_string();
-            let mut s = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}")).await?;
+            let mut s = tokio::net::TcpStream::connect(cfg.local_address()).await?;
             tokio::io::AsyncWriteExt::write_all(&mut s, b"GET /healthz HTTP/1.0\r\n\r\n").await?;
             let mut buf = String::new();
             tokio::io::AsyncReadExt::read_to_string(&mut s, &mut buf).await?;
