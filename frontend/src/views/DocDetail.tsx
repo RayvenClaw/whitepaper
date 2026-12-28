@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { TagChips, TagField } from "../about";
 import { api, apiFetch, type Doc, download, type Entity, fileChanged, fileUrl, type Page } from "../api";
 import { CfInput } from "../cf";
+import { changes, rebase } from "../changes";
 import { CleanTool } from "../clean";
 import { CropProposals, CropTool, recutting } from "../crops";
 import { useKeys } from "../keys";
@@ -36,8 +37,6 @@ const toForm = (d: Doc): Partial<Doc> => ({
   archive_serial_number: d.archive_serial_number,
   custom_fields: d.custom_fields,
 });
-/** For comparing: the order of tags carries no meaning. */
-const snapshot = (f: Partial<Doc>) => JSON.stringify({ ...f, tags: [...(f.tags ?? [])].sort((a, b) => a - b) });
 
 /** Where this document stands in the list it was opened from. */
 function QueueNav({ id }: { id: number }) {
@@ -99,20 +98,20 @@ export default function DocDetail({ id }: { id: number }) {
   const [dialog, setDialog] = useState<"share" | "permissions" | null>(null);
   const [phoneTab, setPhoneTab] = useState<"details" | "preview">("details");
   const alive = useRef(true);
-  const base = useRef("");
+  /** What the form was filled with. */
+  const base = useRef<Partial<Doc>>({});
   const modified = useRef("");
   const dirty = useRef(false);
-  dirty.current = !!doc && (snapshot(form) !== base.current || !!note.trim());
+  dirty.current = !!doc && (Object.keys(changes(base.current, form)).length > 0 || !!note.trim());
 
-  /** Take over what the server has; the form too, unless it holds unsaved input. */
-  const adopt = (d: Doc, keepForm = false) => {
+  /** Take over what the server has. What was entered since the form was like `since` stays. */
+  const adopt = (d: Doc, since = base.current) => {
     setDoc(d);
     modified.current = d.modified;
     document.title = `${d.title} · ${appName()}`;
-    if (keepForm) return;
-    const f = toForm(d);
-    setForm(f);
-    base.current = snapshot(f);
+    const there = toForm(d);
+    base.current = there;
+    setForm((cur) => ({ ...there, ...rebase(since, cur, there) }));
   };
   useEffect(() => {
     api<Doc>(`/api/documents/${id}/`)
@@ -151,7 +150,7 @@ export default function DocDetail({ id }: { id: number }) {
     if (cutting) setProcessing(true);
     else if (wasCutting.current) {
       api<Doc>(`/api/documents/${id}/`)
-        .then((d) => alive.current && adopt(d, dirty.current))
+        .then((d) => alive.current && adopt(d))
         .catch(() => {})
         .finally(() => {
           if (!alive.current) return;
@@ -201,7 +200,12 @@ export default function DocDetail({ id }: { id: number }) {
     const old = inboxTags.filter((t) => doc.tags.includes(t));
     const checked = prefs().saveReviews ? { tags: form.tags?.filter((t) => !old.includes(t)) } : {};
     try {
-      adopt(await api<Doc>(`/api/documents/${id}/`, { method: "PATCH", json: { ...form, ...checked, ...patch } }));
+      // only what was changed here: the rest may have been changed elsewhere since this page was opened
+      const want = { ...form, ...checked, ...patch };
+      let json = changes(base.current, want);
+      if (json.tags || json.custom_fields)
+        json = rebase(base.current, want, toForm(await api<Doc>(`/api/documents/${id}/`)));
+      adopt(await api<Doc>(`/api/documents/${id}/`, { method: "PATCH", json }), form);
       toast("Saved");
       recount();
       return true;
@@ -247,20 +251,23 @@ export default function DocDetail({ id }: { id: number }) {
     }
   };
   const addNote = async () => {
-    if (!note.trim()) return;
+    if (!note.trim() || busy) return;
+    setBusy(true);
     try {
       const notes = await api<Doc["notes"]>(`/api/documents/${id}/notes/`, { method: "POST", json: { note } });
-      setDoc({ ...doc, notes });
+      setDoc((d) => d && { ...d, notes });
       setNote("");
     } catch (e) {
       toast(errMsg(e), true);
+    } finally {
+      setBusy(false);
     }
   };
   const delNote = (nid: number) =>
     confirm("Delete this note?") &&
     attempt(async () => {
       const notes = await api<Doc["notes"]>(`/api/documents/${id}/notes/?id=${nid}`, { method: "DELETE" });
-      setDoc({ ...doc, notes });
+      setDoc((d) => d && { ...d, notes });
     });
   const newEntity = async (kind: "tags" | "correspondents" | "document_types") => {
     const name = prompt("Name");
@@ -287,7 +294,7 @@ export default function DocDetail({ id }: { id: number }) {
       await new Promise((r) => setTimeout(r, 2000));
       const d = await api<Doc>(`/api/documents/${id}/`).catch(() => null);
       if (!alive.current || !d || d.modified === modified.current) continue;
-      adopt(d, dirty.current);
+      adopt(d);
       refresh();
       break;
     }
@@ -582,7 +589,9 @@ export default function DocDetail({ id }: { id: number }) {
                   placeholder="Add a note"
                   aria-label="New note"
                 />
-                <button onClick={addNote}>Add</button>
+                <button disabled={busy} onClick={addNote}>
+                  Add
+                </button>
               </div>
             )}
           </details>
@@ -608,7 +617,7 @@ export default function DocDetail({ id }: { id: number }) {
           onClose={() => setDialog(null)}
           onSaved={() => {
             api<Doc>(`/api/documents/${id}/`)
-              .then((d) => adopt(d, dirty.current))
+              .then((d) => adopt(d))
               // the owner may have given the document away
               .catch(() => {
                 dirty.current = false;

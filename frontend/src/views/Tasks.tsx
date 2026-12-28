@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, api, type Page, type Task } from "../api";
 import { recount } from "../menu";
+import { whileSeen } from "../repeat";
 import { attempt, errMsg, fmtDateTime, Head, Link, Pager, Seg, toast } from "../ui";
 
 const result = (t: Task) =>
@@ -52,9 +53,9 @@ export default function Tasks() {
   useEffect(() => {
     wanted.current = url;
     void load();
-    const t = setInterval(() => load(true), 3000);
+    const stop = whileSeen(3000, () => load(true));
     return () => {
-      clearInterval(t);
+      stop();
       wanted.current = "";
     };
   }, [show, page]);

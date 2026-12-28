@@ -4,6 +4,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, api, apiFetch, authed } from "../api";
 import { nextPart, PART } from "../parts";
+import { whileSeen } from "../repeat";
 import { loadEntities } from "../session";
 import { attempt, copyText, errMsg, Head, Link, toast, Verbatim } from "../ui";
 
@@ -126,8 +127,7 @@ export default function Import() {
   }, []);
   useEffect(() => {
     if (!busy) return;
-    const t = setInterval(() => refresh().catch(() => {}), 1000);
-    return () => clearInterval(t);
+    return whileSeen(1000, () => refresh().catch(() => {}));
   }, [busy]);
   // new labels and views show up without reloading the page
   const imported = j?.state === "done";

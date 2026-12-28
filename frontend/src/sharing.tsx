@@ -3,6 +3,7 @@ import { useEffect, useState } from "preact/hooks";
 import { api, type Doc, type Group, type Page, type ShareLink, type User } from "./api";
 import { has } from "./names";
 import { prefs } from "./prefs";
+import { useOnce } from "./repeat";
 import { can, me } from "./session";
 import { attempt, copyText, fmtDate, fmtDateTime, Link, Modal, toast } from "./ui";
 
@@ -36,13 +37,14 @@ export function ShareLinks({ document: doc, filter = "" }: { document?: number; 
     if (can("view_sharelink")) void load();
     else setLinks([]);
   }, [doc]);
-  const create = () =>
+  const create = useOnce(() =>
     attempt(async () => {
       const expiration = days ? new Date(Date.now() + Number(days) * 86_400_000).toISOString() : null;
       const json = { document: doc, file_version: version, expiration };
       setFresh(await api<ShareLink>("/api/share_links/", { method: "POST", json }));
       if (can("view_sharelink")) await load();
-    });
+    }),
+  );
   const revoke = (s: ShareLink) =>
     confirm("Revoke this link? It stops working for everyone who has it.") &&
     attempt(async () => {
