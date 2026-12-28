@@ -999,6 +999,7 @@ impl Engine {
             }
         }
         self.pull_account(s, c)?;
+        self.tell_backup(s, c)?;
         let listed = self.list_all(c)?;
         let local: HashMap<i64, (String, String)> =
             s.db.prepare("SELECT id, server, added FROM docs")?
@@ -1047,6 +1048,31 @@ impl Engine {
             tx.commit()?;
         }
         self.pull_texts(s, c)
+    }
+
+    /// Whoever looks after the server learns that its last backup failed, once for each. Nobody looks at that page by chance.
+    fn tell_backup(&self, s: &Store, c: &Client) -> Net<()> {
+        let account = s.account();
+        if account["user"]["is_superuser"] != true {
+            return Ok(());
+        }
+        let run = match c.get("/api/backup/", &[]) {
+            Ok(v) => v["last_run"].clone(),
+            Err(NetError::Refused(..)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let id = run["id"].to_string();
+        let what = match run["status"].as_str() {
+            Some("failed") => "failed",
+            Some("partial") => "is not complete",
+            _ => return Ok(()),
+        };
+        if s.get("told_backup").as_ref() != Some(&id) {
+            let why = run["error"].as_str().unwrap_or("See Server backup.");
+            s.notice(&format!("The server's last backup {what}: {why}"))?;
+            s.set("told_backup", &id)?;
+        }
+        Ok(())
     }
 
     /// What the account may do and has chosen on the web page, and the documents of the saved views whose
