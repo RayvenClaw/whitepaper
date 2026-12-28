@@ -818,6 +818,43 @@ fn look_for_paper(
     Some(c)
 }
 
+/// The characters that Windows-1252 has from 0x80 on, where Latin-1 has none. Five are not in use.
+const WINDOWS_1252: [char; 32] = [
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+];
+
+/// The text in a text file. Mostly it is UTF-8, but the exports of banks and older Windows programs are often in the
+/// encoding of Western Europe, and Excel also writes UTF-16.
+fn read_text(bytes: &[u8]) -> String {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = rest.as_chunks().0.iter().map(|c| unit(*c)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xff, 0xfe, rest @ ..] => return utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => return utf16(rest, u16::from_be_bytes),
+        _ => {}
+    }
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let (mut good, mut bad) = (0, 0);
+    for c in bytes.utf8_chunks() {
+        good += c.valid().chars().filter(|c| !c.is_ascii()).count();
+        bad += usize::from(!c.invalid().is_empty());
+    }
+    // a damaged place or two in what is UTF-8 otherwise
+    if good >= bad {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    bytes
+        .iter()
+        .map(|b| match b {
+            0x80..=0x9f => WINDOWS_1252[*b as usize - 0x80],
+            b => char::from(*b),
+        })
+        .collect()
+}
+
 /// Placeholder thumbnail for documents we cannot rasterise: a page with grey "text lines".
 fn placeholder_thumb(text: &str) -> DynamicImage {
     let (w, h) = (500u32, 700u32);
@@ -1073,7 +1110,7 @@ pub fn extract(
             })
         }
         _ => {
-            let text = String::from_utf8_lossy(bytes).into_owned();
+            let text = read_text(bytes);
             Ok(Extracted {
                 thumb: Some(placeholder_thumb(&text)),
                 content: text,
@@ -1618,7 +1655,9 @@ fn scan(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
 }
 
 async fn consume_watcher(st: AppState) {
-    if std::fs::create_dir_all(&st.cfg.consumption_dir).is_err() {
+    if let Err(e) = std::fs::create_dir_all(&st.cfg.consumption_dir) {
+        let dir = st.cfg.consumption_dir.display();
+        tracing::warn!("nothing is taken in from {dir}: {e}");
         return;
     }
     let mut seen: std::collections::HashMap<PathBuf, (u64, std::time::SystemTime)> =
@@ -1631,6 +1670,8 @@ async fn consume_watcher(st: AppState) {
             st.cfg.consumer_recursive(),
             &mut files,
         );
+        // what is gone may come again, with the same time: whoever copies a file often keeps it
+        failed.retain(|(p, _)| p.exists());
         let mut present: HashSet<PathBuf> = HashSet::new();
         for p in files {
             let Ok(meta) = std::fs::metadata(&p) else {
@@ -1718,6 +1759,26 @@ mod tests {
         assert_eq!(date_of(&format!("zahlbar bis {}", day(14))), None);
         // it is still offered, for a field that says when something is due
         assert_eq!(find_dates(&text).len(), 2);
+    }
+    #[test]
+    fn texts_are_read_in_the_encoding_they_have() {
+        assert_eq!(read_text("Grüße, 5 €".as_bytes()), "Grüße, 5 €");
+        assert_eq!(read_text("\u{feff}Datum;Betrag".as_bytes()), "Datum;Betrag");
+        assert_eq!(
+            read_text(b"Gr\xfc\xdfe \x84M\xfcnchen\x93, 5 \x80"),
+            "Grüße „München“, 5 €"
+        );
+        for (start, unit) in [
+            ([0xff, 0xfe], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ([0xfe, 0xff], u16::to_be_bytes),
+        ] {
+            let mut b = start.to_vec();
+            b.extend("Übergabe €".encode_utf16().flat_map(unit));
+            assert_eq!(read_text(&b), "Übergabe €");
+        }
+        // damaged, but still UTF-8
+        assert_eq!(read_text(b"\xc3\xbc \xc3\xb6 \xff"), "ü ö \u{fffd}");
+        assert_eq!(read_text(b""), "");
     }
     #[test]
     fn sniff() {
