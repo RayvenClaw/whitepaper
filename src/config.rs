@@ -14,6 +14,8 @@ pub struct Config {
     pub consumption_dir: PathBuf,
     pub consumer_ignore: Vec<String>,
     pub task_workers: usize,
+    /// Pages of one document that are read at the same time; `None` leaves it to the server.
+    pub pages_at_once: Option<usize>,
     pub admin_user: Option<String>,
     pub admin_password: Option<String>,
     /// What can also be set in the web UI, as the environment has it.
@@ -220,13 +222,15 @@ impl Config {
             }
             (None, None) => None,
         };
-        let task_workers = match var("PAPERLESS_TASK_WORKERS") {
-            Some(v) => v.parse().map_err(|_| {
-                anyhow::anyhow!("PAPERLESS_TASK_WORKERS={v:?}: expected a positive integer")
-            })?,
-            None => 1usize,
-        }
-        .max(1);
+        let count = |name: &str| -> Result<Option<usize>> {
+            let Some(v) = var(name) else { return Ok(None) };
+            let n = v.parse::<usize>();
+            Ok(Some(n.map_err(|_| {
+                anyhow::anyhow!("{name}={v:?}: expected a positive integer")
+            })?))
+        };
+        let task_workers = count("PAPERLESS_TASK_WORKERS")?.unwrap_or(1).max(1);
+        let pages_at_once = count("PAPERLESS_THREADS_PER_WORKER")?.map(|n| n.max(1));
         Ok(Self {
             bind: format!("{bind}:{port}"),
             phone,
@@ -252,6 +256,7 @@ impl Config {
                     ]
                 }),
             task_workers,
+            pages_at_once,
             admin_user: var("PAPERLESS_ADMIN_USER"),
             admin_password,
             env: Changeable {

@@ -20,7 +20,10 @@ use std::{
     collections::HashSet,
     io::Cursor,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -879,6 +882,73 @@ fn placeholder_thumb(text: &str) -> DynamicImage {
     DynamicImage::ImageRgb8(img)
 }
 
+/// How many pages of a document are read at the same time: one for each core, as long as there is memory for them.
+fn lanes(cfg: &crate::config::Config) -> usize {
+    cfg.pages_at_once.unwrap_or_else(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        lanes_for(cores / cfg.task_workers, memory() / cfg.task_workers as u64)
+    })
+}
+fn lanes_for(cores: usize, memory: u64) -> usize {
+    // the pixels of a page in colour and Tesseract take up to 150 MB; the rest stays free for others
+    const PAGE: u64 = 400 << 20;
+    cores.min((memory / PAGE) as usize).clamp(1, 4)
+}
+/// Bytes of memory that can be used now; where that is not known, as many as there could be.
+fn memory() -> u64 {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let free = read("/proc/meminfo")
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|v| v.trim().trim_end_matches(" kB").parse::<u64>().ok())
+        .map_or(u64::MAX, |kb| kb << 10);
+    // a container may be allowed less than the computer has; part of that is in use already
+    let limit = read("/sys/fs/cgroup/memory.max").trim().parse::<u64>();
+    free.min(limit.map_or(u64::MAX, |l| l / 2))
+}
+
+/// Do `work` for each of `0..n`, up to `lanes` at a time. The results come in order.
+fn side_by_side<T: Send>(lanes: usize, n: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let lane = || {
+        let mut done = vec![];
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                return done;
+            }
+            done.push((i, work(i)));
+        }
+    };
+    let mut all = std::thread::scope(|s| {
+        let others: Vec<_> = (1..lanes.min(n)).map(|_| s.spawn(lane)).collect();
+        let mut all = lane();
+        for t in others {
+            all.extend(t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+        }
+        all
+    });
+    all.sort_by_key(|(i, _)| *i);
+    all.into_iter().map(|(_, r)| r).collect()
+}
+
+/// What reading a page of a PDF gave. The pixels are gone by then.
+#[derive(Default)]
+struct PageRead {
+    notes: Vec<String>,
+    crop: Option<Corners>,
+    thumb: Option<DynamicImage>,
+    text: Option<ocr::PageOcr>,
+    put: Option<Put>,
+}
+/// What has to be done to the page.
+enum Put {
+    /// Another one takes its place.
+    Instead(Vec<u8>),
+    /// The text goes over the picture, which has this size and place.
+    Over((u32, u32), crops::Rect),
+}
+
 /// `chosen` is what somebody decided for the pages; for the others a cut is looked for.
 pub fn extract(
     st: &AppState,
@@ -896,26 +966,42 @@ pub fn extract(
     } else {
         engine(st)
     };
-    let read = |img: &DynamicImage, notes: &mut Vec<String>| -> ocr::PageOcr {
-        match &eng {
+    let shared = eng.as_ref().map(|e| e.side_by_side());
+    // the engine for as many pages at the same time
+    let engine_for = |n: usize| match n {
+        0 | 1 => eng.as_deref(),
+        _ => shared.as_ref(),
+    };
+    let lanes = lanes(&st.cfg);
+    // the same trouble with every page is told once
+    let tell = |notes: &mut Vec<String>, new: Vec<String>| {
+        for n in new {
+            if !notes.contains(&n) {
+                notes.push(n);
+            }
+        }
+    };
+    let read = |eng: Option<&Engine>, img: &DynamicImage, notes: &mut Vec<String>| {
+        match eng {
             Some(e) => match e.recognize(img, dpi_for(img) as u32) {
                 Ok((o, turns)) => return ocr::PageOcr { turns, ..o },
                 Err(err) => notes.push(format!("OCR failed: {err:#}")),
             },
-            None if mode != crate::config::OcrMode::Off && notes.is_empty() => {
+            None if mode != crate::config::OcrMode::Off => {
                 notes.push("OCR unavailable (Tesseract missing or language not installed): text not extracted".into());
             }
             None => {}
         }
-        Default::default()
+        ocr::PageOcr::default()
     };
     // the text of a page, and the page as it is stored: upright, and cleaned up if somebody asked for that
-    let ocr_page = |s: &Src,
+    let ocr_page = |eng: Option<&Engine>,
+                    s: &Src,
                     page: u32,
                     notes: &mut Vec<String>|
      -> (ocr::PageOcr, DynamicImage, Option<Vec<u8>>) {
         let Some(how) = chosen.looks.get(&page) else {
-            let o = read(&s.img, notes);
+            let o = read(eng, &s.img, notes);
             return match o.turns {
                 0 => (o, s.img.clone(), s.jpeg.clone()),
                 t => (o, turned(&s.img, t), None),
@@ -923,7 +1009,7 @@ pub fn extract(
         };
         // evenly lit, bad photos are read better, too
         let gray = clean::clean(&s.img, Look::Gray);
-        let mut o = read(&gray, notes);
+        let mut o = read(eng, &gray, notes);
         let long = |i: &DynamicImage| i.width().max(i.height()) as f32;
         let before = long(&gray);
         let img = match how.look {
@@ -952,8 +1038,12 @@ pub fn extract(
             let mut texts = crate::render::page_texts(bytes, &doc, pages.iter());
             let mut glyphs = pdfgen::Glyphs::new(&mut doc);
             let (mut thumb, mut changed, mut sure) = (None, false, vec![]);
-            for (idx, (num, pid)) in pages.iter().enumerate() {
+            let all: Vec<_> = pages.iter().collect();
+            let eng = engine_for(lanes.min(all.len()));
+            let read_page = |idx: usize| -> Result<PageRead> {
                 use crate::config::OcrMode::*;
+                let (num, pid) = all[idx];
+                let mut out = PageRead::default();
                 let had = !texts[idx].printed.is_empty();
                 // each page for itself: a letter may come with scans behind it
                 let to_read = match mode {
@@ -967,11 +1057,10 @@ pub fn extract(
                     if !known.contains_key(num)
                         && crops::is_scan(&doc, *pid)
                         && let Ok(s) = crops::page_picture(&doc, bytes, idx, *pid)
-                        && let Some(c) = sheet::propose(&s.img, None)
                     {
-                        crops.push((*num, c));
+                        out.crop = sheet::propose(&s.img, None);
                     }
-                    continue;
+                    return Ok(out);
                 }
                 // the scan itself where there is one; other pages are drawn, to be read
                 let picture = crops::page_picture_at(&doc, bytes, idx, *pid);
@@ -986,20 +1075,19 @@ pub fn extract(
                     Ok(f) => f,
                     Err(e) => {
                         let what = if to_change { "changed" } else { "OCR'd" };
-                        notes.push(format!("page {num} not {what}: {e:#}"));
-                        continue;
+                        out.notes.push(format!("page {num} not {what}: {e:#}"));
+                        return Ok(out);
                     }
                 };
                 let to_change = to_change && is_picture;
                 if !to_change && is_empty(&src.img) {
-                    continue;
+                    return Ok(out);
                 }
                 // corners are those of the page as it was sent, so not without its creases
                 let look = is_picture && !known.contains_key(num) && !chosen.smooth(*num);
-                let mut paper = |src: &Src, o: &ocr::PageOcr, size| {
-                    if look && let Some(c) = look_for_paper(src, o, size, eng.as_deref()) {
-                        crops.push((*num, c));
-                    }
+                let paper = |src: &Src, o: &ocr::PageOcr, size| match look {
+                    true => look_for_paper(src, o, size, eng),
+                    false => None,
                 };
                 let o = if to_change || (had && matches!(mode, Redo | Force)) {
                     // another picture, or the same without the text it had
@@ -1008,12 +1096,10 @@ pub fn extract(
                     } else {
                         src
                     };
-                    let (o, img, jpeg) =
-                        ocr_page(&src, if to_change { *num } else { 0 }, &mut notes);
-                    paper(&src, &o, (img.width(), img.height()));
-                    if idx == 0 {
-                        thumb = Some(make_thumb(&img));
-                    }
+                    let page = if to_change { *num } else { 0 };
+                    let (o, img, jpeg) = ocr_page(eng, &src, page, &mut out.notes);
+                    out.crop = paper(&src, &o, (img.width(), img.height()));
+                    out.thumb = (idx == 0).then(|| make_thumb(&img));
                     let mut only = pdfgen::Pdf::new();
                     only.add(&PdfPage {
                         dpi: dpi_for(&img),
@@ -1022,23 +1108,35 @@ pub fn extract(
                         words: o.words.clone(),
                         size_pt: turned_size(&src, o.turns),
                     })?;
-                    crops::replace_page(&mut doc, *pid, &only.finish(name)?)?;
-                    changed = true;
+                    out.put = Some(Put::Instead(only.finish(name)?));
                     o
                 } else {
-                    let o = read(&src.img, &mut notes);
+                    let o = read(eng, &src.img, &mut out.notes);
                     let (w, h) = (src.img.width(), src.img.height());
                     let size = if o.turns % 2 == 1 { (h, w) } else { (w, h) };
-                    paper(&src, &o, size);
-                    if idx == 0 {
-                        thumb = Some(make_thumb(&turned(&src.img, o.turns)));
-                    }
-                    if !o.words.is_empty() {
-                        crops::lay_over(&mut doc, *pid, &mut glyphs, &o.words, size, at, o.turns)?;
-                        changed = true;
-                    }
+                    out.crop = paper(&src, &o, size);
+                    out.thumb = (idx == 0).then(|| make_thumb(&turned(&src.img, o.turns)));
+                    out.put = (!o.words.is_empty()).then_some(Put::Over(size, at));
                     o
                 };
+                out.text = Some(o);
+                Ok(out)
+            };
+            let done = side_by_side(lanes, all.len(), read_page);
+            for (idx, ((num, pid), page)) in pages.iter().zip(done).enumerate() {
+                let page = page?;
+                tell(&mut notes, page.notes);
+                crops.extend(page.crop.map(|c| (*num, c)));
+                thumb = thumb.or(page.thumb);
+                let Some(o) = page.text else { continue };
+                changed |= page.put.is_some();
+                match page.put {
+                    Some(Put::Instead(with)) => crops::replace_page(&mut doc, *pid, &with)?,
+                    Some(Put::Over(size, at)) => {
+                        crops::lay_over(&mut doc, *pid, &mut glyphs, &o.words, size, at, o.turns)?
+                    }
+                    None => {}
+                }
                 if !o.words.is_empty() {
                     sure.push(o.confidence);
                     texts[idx].all = crate::render::with_filled_in(&o.text, &texts[idx].filled_in);
@@ -1076,26 +1174,39 @@ pub fn extract(
         m if m.starts_with("image/") => {
             let mut archive = Archive::new();
             let mut n = 0;
-            for (page, s) in (1u32..).zip(decode_pages(bytes, m)?) {
-                n = page as i64;
-                let s = match s {
-                    Ok(s) => chosen.sheet(page, s),
-                    // one bad page is no reason to refuse the others
-                    Err(e) if page > 1 => {
-                        notes.push(format!("page {page} could not be read: {e:#}"));
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                let (o, img, jpeg) = ocr_page(&s, page, &mut notes);
-                if !known.contains_key(&page)
-                    && !chosen.smooth(page)
-                    && let Some(c) =
-                        look_for_paper(&s, &o, (img.width(), img.height()), eng.as_deref())
-                {
-                    crops.push((page, c));
+            let mut sheets = (1u32..).zip(decode_pages(bytes, m)?);
+            loop {
+                let taken: Vec<_> = sheets.by_ref().take(lanes).collect();
+                if taken.is_empty() {
+                    break;
                 }
-                archive.add(o, img, jpeg, None)?;
+                let mut some = vec![];
+                for (page, s) in taken {
+                    n = page as i64;
+                    match s {
+                        Ok(s) => some.push((page, chosen.sheet(page, s))),
+                        // one bad page is no reason to refuse the others
+                        Err(e) if page > 1 => {
+                            notes.push(format!("page {page} could not be read: {e:#}"));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                let eng = engine_for(some.len());
+                let done = side_by_side(lanes, some.len(), |i| {
+                    let (page, s) = &some[i];
+                    let mut notes = vec![];
+                    let (o, img, jpeg) = ocr_page(eng, s, *page, &mut notes);
+                    let crop = (!known.contains_key(page) && !chosen.smooth(*page))
+                        .then(|| look_for_paper(s, &o, (img.width(), img.height()), eng))
+                        .flatten();
+                    (o, img, jpeg, crop, notes)
+                });
+                for ((page, _), (o, img, jpeg, crop, new)) in some.iter().zip(done) {
+                    tell(&mut notes, new);
+                    crops.extend(crop.map(|c| (*page, c)));
+                    archive.add(o, img, jpeg, None)?;
+                }
             }
             let thumb = archive.thumb.take();
             let (archive, content, conf) = archive.finish(name)?;
@@ -1715,6 +1826,35 @@ async fn consume_watcher(st: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_computers_read_one_page_at_a_time() {
+        const GB: u64 = 1 << 30;
+        assert_eq!(lanes_for(4, 8 * GB), 4);
+        assert_eq!(lanes_for(16, 64 * GB), 4);
+        assert_eq!(lanes_for(4, GB), 2);
+        assert_eq!(lanes_for(4, GB / 4), 1);
+        assert_eq!(lanes_for(0, u64::MAX), 1);
+    }
+
+    #[test]
+    fn side_by_side_keeps_the_order() {
+        let most = AtomicUsize::new(0);
+        let now = AtomicUsize::new(0);
+        let slow = |i: usize| {
+            most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(if i == 0 { 60 } else { 10 }));
+            now.fetch_sub(1, Ordering::SeqCst);
+            i * 2
+        };
+        assert_eq!(
+            side_by_side(3, 9, slow),
+            (0..9).map(|i| i * 2).collect::<Vec<_>>()
+        );
+        assert!((2..=3).contains(&most.load(Ordering::SeqCst)));
+        assert_eq!(side_by_side(4, 0, slow), Vec::<usize>::new());
+        assert_eq!(side_by_side(1, 2, slow), [0, 2]);
+    }
+
     #[test]
     fn empty_pages_are_told_from_others() {
         let mut img = image::RgbImage::from_pixel(300, 200, image::Rgb([250, 248, 240]));

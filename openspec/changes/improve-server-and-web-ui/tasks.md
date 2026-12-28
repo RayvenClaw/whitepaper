@@ -39,3 +39,6 @@
 - [x] 6.6 An end within 8 seconds; verify: a running server with an upload that got stuck (0.1 s without one)
 - [x] 6.7 A time limit for Tesseract; verify: unit test with a program that hangs
 - [x] 6.8 Only what was changed is saved, forms are sent once, plain words without a connection, no questions from hidden pages; verify: unit tests, browser test with a second person's changes, a slow and a lost connection
+- [x] 7.1 Pages read side by side; verify: unit tests, scans with 12 and 30 pages and a TIFF with 6 taken in before and after (same text, 48.5 s before and 12.1 s after on four cores, memory of the server 257 MB and 439 MB, 257 MB with one page at a time)
+- [x] 7.2 Failed backups are told; verify: test of the app's sync, browser test
+- [x] 7.3 A time limit for the Proxmox client; verify: unit test with a program that hangs

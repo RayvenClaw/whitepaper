@@ -44,3 +44,17 @@ database, and SHALL NOT put any of it unencrypted beside the backups.
 #### Scenario: Large archive in a small container
 - **WHEN** the database has 2 GB and `/tmp` is in memory
 - **THEN** the check needs disk space in the data directory, and no more memory than usual
+
+### Requirement: Failed backups are told
+Superusers SHALL learn that the last backup failed or is not complete without opening the page for backups: on the dashboard, and in the app once for each.
+
+#### Scenario: Full disk
+- **WHEN** the backup of the night fails
+- **THEN** the dashboard says so with the reason, and the app shows a notice after its next sync
+
+### Requirement: One backup cannot hold up the others
+A backup to a Proxmox Backup Server SHALL be given up after 24 hours.
+
+#### Scenario: Server that stops answering
+- **WHEN** the client hangs in the middle of a backup
+- **THEN** the backup counts as failed, and later ones start again

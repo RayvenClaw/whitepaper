@@ -2,7 +2,7 @@
 mod key;
 mod server;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use server::Server;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use whitepaper_mobile_core::{
@@ -600,6 +600,28 @@ fn a_refused_edit_is_reported_and_undone() {
         st.notices()
     );
     assert!(!s.state().docs.contains_key(&2));
+}
+
+#[test]
+fn a_failed_backup_of_the_server_is_told_once() {
+    let s = Server::start();
+    let p = Phone::signed_in(&s);
+    let run = |id: i64, status: &str| json!({"last_run": {"id": id, "status": status, "error": "disk full"}});
+    let told = |v: Value, superuser: bool| {
+        let account = json!({"user": {"is_superuser": superuser}});
+        let mut st = s.state();
+        st.answers.insert("GET /api/ui_settings/".into(), account);
+        st.answers.insert("GET /api/backup/".into(), v);
+        drop(st);
+        assert_eq!(p.sync(), Outcome::Done);
+        p.store().notices().unwrap().len()
+    };
+    assert_eq!(told(run(1, "failed"), false), 0, "not theirs to mend");
+    assert_eq!(told(run(1, "success"), true), 0);
+    assert_eq!(told(run(2, "failed"), true), 1);
+    assert_eq!(told(run(2, "failed"), true), 1);
+    assert_eq!(told(run(3, "partial"), true), 2);
+    assert!(p.store().notices().unwrap()[0].1.contains("disk full"));
 }
 
 #[test]

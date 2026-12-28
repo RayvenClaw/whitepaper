@@ -100,6 +100,13 @@ const check = (name, ok, extra = "") => { (ok ? passed++ : failed++); console.lo
   check("a lost connection is said in plain words", /No connection to the server/.test(await toastText()), await toastText());
   await ctx.setOffline(false); await p.fill("input[maxlength='128']", "Stadtwerke Januar 2025"); await p.click("button:has-text('Save')"); await p.waitForSelector(".toast:has-text('Saved')");
 
+  // ---- a backup that failed
+  await p.route("**/api/backup/", (r) => r.fulfill({ json: { last_run: { id: 1, status: "failed", error: "disk full" } } }));
+  const back = p.url(); await p.goto(base + "/"); await p.waitForSelector("[role=alert]:has-text('disk full')");
+  await p.unroute("**/api/backup/"); await p.reload(); await p.waitForSelector("h1:has-text('Dashboard')"); await p.waitForTimeout(400);
+  check("the dashboard says when the last backup failed, and only then", (await p.locator("[role=alert]").count()) === 0);
+  await p.goto(back); await p.waitForSelector(".detail");
+
   // ---- unsaved input: stay on "no", leave on "yes"
   const here = p.url();
   await p.fill("input[maxlength='128']", "not saved"); answer = false; await p.click("aside a:has-text('Tasks')"); await p.waitForTimeout(300);

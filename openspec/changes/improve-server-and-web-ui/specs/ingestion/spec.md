@@ -36,12 +36,16 @@ the first page SHALL be read again once.
 - **WHEN** a fax-compressed TIFF with three pages in black and white is uploaded
 - **THEN** the document has three pages, and the text of all of them can be searched
 
-### Requirement: Memory for one page
-While a scan is taken in, the server SHALL hold the pixels of one page at a time.
+### Requirement: Memory for the pages being read
+While a scan is taken in, the server SHALL hold the pixels of those pages only that are being read: one for each core, at most four, and fewer when little memory is free. `PAPERLESS_THREADS_PER_WORKER` SHALL set another number.
 
 #### Scenario: Long scan
-- **WHEN** a PDF with 30 scanned pages in colour at 300 dpi is taken in
-- **THEN** the server needs less than 300 MB for it, and not more for 100 such pages
+- **WHEN** a PDF with 30 scanned pages in colour at 300 dpi is taken in, one page at a time
+- **THEN** the server needs less than 300 MB for it, and hardly more for 100 such pages
+
+#### Scenario: Four cores
+- **WHEN** the same PDF is taken in on four cores with enough free memory
+- **THEN** four pages are read at the same time, and the text is the same and in the same order
 
 ### Requirement: Text of PDFs as people read it
 The text of a PDF SHALL be read by where its words are on the page: words stay apart and rows of a table stay in one line, whether the page is turned or cropped. Without the library that does this, the words SHALL be read as

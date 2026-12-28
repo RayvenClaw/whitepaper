@@ -18,6 +18,12 @@ interface Stats {
   document_file_type_counts: { mime_type: string; mime_type_count: number }[];
 }
 
+/** The server's last backup. */
+interface LastRun {
+  status: string;
+  error: string | null;
+}
+
 export default function Dashboard() {
   const p = prefs();
   const [stats, setStats] = useState<Stats>();
@@ -25,7 +31,12 @@ export default function Dashboard() {
   const [inbox, setInbox] = useState<Doc[]>();
   const [inboxIds, setInboxIds] = useState<number[]>([]);
   const [recent, setRecent] = useState<Doc[]>();
+  const [backup, setBackup] = useState<LastRun | null>(null);
   useEffect(() => {
+    if (me.value?.user.is_superuser)
+      api<{ last_run: LastRun | null }>("/api/backup/")
+        .then((r) => setBackup(r.last_run))
+        .catch(() => {});
     api<Stats>("/api/statistics/")
       .then(setStats)
       .catch(() => {});
@@ -118,6 +129,13 @@ export default function Dashboard() {
           Customise
         </Link>
       </Head>
+      {/* nobody looks at that page by chance */}
+      {(backup?.status === "failed" || backup?.status === "partial") && (
+        <p class="err" role="alert">
+          The last backup {backup.status === "failed" ? "failed" : "is not complete"}
+          {backup.error && `: ${backup.error}`} <Link href="/backup">Go to backups</Link>
+        </p>
+      )}
       {shown.map((k) => (
         <Fragment key={k}>{parts[k]()}</Fragment>
       ))}
