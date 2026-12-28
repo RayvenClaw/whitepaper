@@ -489,6 +489,23 @@ mod tests {
     }
 
     #[test]
+    fn views_take_small_and_capital_umlauts_for_the_same() {
+        let d = TempDir::new();
+        let s = Store::open(&d.0).unwrap();
+        for (id, t) in [(1, "Österreich"), (2, "Osten")] {
+            put_doc(&s.db, &server_doc(id, t)).unwrap();
+        }
+        let v =
+            json!({"id": 7, "name": "Austria", "filter_rules": [{"rule_type": 0, "value": "öST"}]});
+        put_entity(&s.db, "saved_views", &v).unwrap();
+        let f = Filter {
+            view: Some(7),
+            ..Default::default()
+        };
+        assert_eq!(ids(&s, &f), [1]);
+    }
+
+    #[test]
     fn views_only_the_server_can_apply_show_what_it_found() {
         let d = TempDir::new();
         let s = Store::open(&d.0).unwrap();

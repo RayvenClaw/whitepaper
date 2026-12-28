@@ -109,6 +109,139 @@ pub fn key(name: &str) -> String {
     out
 }
 
+/// The pattern of a `LIKE`. SQLite's own takes only A to Z for a to z, and would not find "Österreich" for "öster".
+struct Like(Vec<Part>);
+
+enum Part {
+    Any,
+    One,
+    Char(char),
+}
+
+/// Letters beyond ASCII stay beyond it, which `Like::next` relies on: the sign for Kelvin is no k.
+fn small(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_lowercase();
+    }
+    let small = c.to_lowercase().next();
+    small.filter(|s| !s.is_ascii()).unwrap_or(c)
+}
+
+impl Like {
+    fn new(pattern: &str, escape: Option<char>) -> Self {
+        let mut chars = pattern.chars();
+        let mut parts = vec![];
+        while let Some(c) = chars.next() {
+            parts.push(match c {
+                c if Some(c) == escape => match chars.next() {
+                    Some(c) => Part::Char(small(c)),
+                    None => break,
+                },
+                '%' if matches!(parts.last(), Some(Part::Any)) => continue,
+                '%' => Part::Any,
+                '_' => Part::One,
+                c => Part::Char(small(c)),
+            });
+        }
+        Like(parts)
+    }
+
+    /// The next place in the text where the part `at` can fit. This is where long texts are gone through, so it looks at
+    /// bytes.
+    fn next<'a>(&self, at: usize, text: &'a str) -> Option<&'a str> {
+        let bytes = text.as_bytes();
+        let from = match self.0.get(at) {
+            Some(Part::Char(p)) if p.is_ascii() => {
+                let (a, b) = (*p as u8, p.to_ascii_uppercase() as u8);
+                bytes.iter().position(|c| *c == a || *c == b)?
+            }
+            Some(Part::Char(_)) => bytes.iter().position(|c| !c.is_ascii())?,
+            _ => 0,
+        };
+        Some(&text[from..])
+    }
+
+    fn fits(&self, text: &str) -> bool {
+        let mut text = text.chars();
+        let mut at = 0;
+        // after the last %: from where to go on if what follows does not fit here
+        let mut again: Option<(usize, std::str::Chars)> = None;
+        loop {
+            let part = self.0.get(at);
+            if let Some(Part::Any) = part {
+                at += 1;
+                if at == self.0.len() {
+                    return true;
+                }
+                let Some(rest) = self.next(at, text.as_str()) else {
+                    return false;
+                };
+                text = rest.chars();
+                again = Some((at, text.clone()));
+                continue;
+            }
+            let fits = match (part, text.next()) {
+                (None, None) => return true,
+                (Some(_), None) => return false,
+                (Some(Part::Char(p)), Some(c)) => small(c) == *p,
+                (Some(_), Some(_)) => true,
+                (None, Some(_)) => false,
+            };
+            if fits {
+                at += 1;
+                continue;
+            }
+            let Some((from, rest)) = &mut again else {
+                return false;
+            };
+            if rest.next().is_none() {
+                return false;
+            }
+            let Some(next) = self.next(*from, rest.as_str()) else {
+                return false;
+            };
+            *rest = next.chars();
+            (at, text) = (*from, rest.clone());
+        }
+    }
+}
+
+/// Has `LIKE` in this connection take the small and the capital form of every letter for the same.
+pub fn like_for_all_letters(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use rusqlite::{functions::FunctionFlags, types::ValueRef};
+    fn text(v: ValueRef<'_>) -> Option<std::borrow::Cow<'_, str>> {
+        Some(match v {
+            ValueRef::Null => return None,
+            ValueRef::Integer(n) => n.to_string().into(),
+            ValueRef::Real(n) => format!("{n:?}").into(),
+            ValueRef::Text(b) | ValueRef::Blob(b) => String::from_utf8_lossy(b),
+        })
+    }
+    // `text LIKE pattern ESCAPE escape` is `like(pattern, text, escape)`
+    for args in [2, 3] {
+        db.create_scalar_function(
+            "like",
+            args,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |c| {
+                let escape = match args {
+                    3 => text(c.get_raw(2)).and_then(|e| e.chars().next()),
+                    _ => None,
+                };
+                // kept for the next row
+                let like = c.get_or_create_aux(0, |p| {
+                    Ok::<_, rusqlite::Error>(text(p).map(|p| Like::new(&p, escape)))
+                })?;
+                Ok(match (like.as_ref(), text(c.get_raw(1))) {
+                    (Some(l), Some(t)) => Some(l.fits(&t)),
+                    _ => None,
+                })
+            },
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +257,53 @@ mod tests {
                 assert_eq!(key(a).cmp(&key(b)), compare(a, b), "{a:?} and {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn like_knows_all_letters() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let ask = |sql: &str| -> Option<bool> {
+            let sql = format!("SELECT {sql}");
+            db.query_row(&sql, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(ask("'Österreich' LIKE 'öster%'"), Some(false));
+        // whatever has only letters from A to Z is as it was
+        let plain = [
+            "'abcabd' LIKE '%ABD'",
+            "'abcabd' LIKE '%ab_'",
+            "'abc' LIKE 'ab'",
+            "'abc' LIKE 'abc_'",
+            "'abc' LIKE '%%c%'",
+            "'' LIKE '%'",
+            "'' LIKE ''",
+            "'' LIKE '_'",
+            "'a%c' LIKE '%\\%_' ESCAPE '\\'",
+            "'abc' LIKE 'a\\%c' ESCAPE '\\'",
+            "'a\\c' LIKE 'a\\\\c' ESCAPE '\\'",
+            "'aab' LIKE 'a%ab%b'",
+            "'mississippi' LIKE 'm%iss%ip%i'",
+            "12.5 LIKE '%2.5'",
+            "12.0 LIKE '12.0'",
+            "125 LIKE '12_'",
+            "NULL LIKE '%'",
+            "'a' LIKE NULL",
+        ];
+        let before = plain.map(ask);
+        like_for_all_letters(&db).unwrap();
+        for (sql, before) in plain.iter().zip(before) {
+            assert_eq!(ask(sql), before, "{sql}");
+        }
+        for yes in [
+            "'Österreich' LIKE 'öster%'",
+            "'Bericht Übergabe' LIKE '%ÜBERGABE'",
+            "'ЖУРНАЛ' LIKE '%урн%'",
+            "'ä' LIKE '_'",
+            "'ßä xÄÖ' LIKE '%äö'",
+        ] {
+            assert_eq!(ask(yes), Some(true), "{yes}");
+        }
+        // an accent still makes a difference
+        assert_eq!(ask("'Osterreich' LIKE 'Öster%'"), Some(false));
     }
 
     fn sorted(mut l: Vec<&str>) -> Vec<&str> {

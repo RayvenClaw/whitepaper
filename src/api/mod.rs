@@ -1765,6 +1765,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn filters_take_small_and_capital_umlauts_for_the_same() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        document(&st, 1, None, "text/plain", "Die Übergabe").await;
+        crate::sql::query("UPDATE documents SET title = 'Österreich 100%' WHERE id = 1")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        for (filter, count) in [
+            ("title__icontains=%C3%B6sterr", 1),
+            ("title__istartswith=%C3%B6sterr", 1),
+            ("title__iexact=%C3%B6STERREICH%20100%25", 1),
+            ("title__iexact=%C3%B6sterreich%20%25", 0),
+            ("title_content=%C3%BCBERGABE", 1),
+            ("content__icontains=ubergabe", 0),
+        ] {
+            let u = format!("/api/documents/?{filter}");
+            let (_, _, j) = call(&app, "GET", &u, Some(&t), None, None).await;
+            assert_eq!(j["count"], count, "{filter}");
+        }
+    }
+
+    #[tokio::test]
     async fn words_are_found_by_their_beginning_and_when_split() {
         let (app, st, _d) = app().await;
         let t = login(&app).await;

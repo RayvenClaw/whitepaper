@@ -44,6 +44,7 @@ fn open(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
     )?;
     c.create_collation(crate::names::COLLATION, crate::names::compare)?;
+    crate::names::like_for_all_letters(&c)?;
     let steady = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
     c.create_scalar_function("with_split_words", 1, steady, |a| {
         Ok(crate::search::with_split_words(a.get_raw(0).as_str()?).into_owned())

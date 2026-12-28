@@ -90,7 +90,9 @@ pub fn text_lookup(qb: &mut Qb, col: &str, field: &str, key: &str, val: &str) ->
         return false;
     };
     let (sql, bind) = match rest {
-        "" | "__iexact" => (format!("{col} = ? COLLATE NOCASE"), val.to_string()),
+        // NOCASE knows only the letters from A to Z, but can use an index
+        "" | "__iexact" if val.is_ascii() => (format!("{col} = ? COLLATE NOCASE"), val.to_string()),
+        "" | "__iexact" => (format!("{col} LIKE ? ESCAPE '\\'"), like_escape(val)),
         "__exact" => (format!("{col} = ?"), val.to_string()),
         "__icontains" | "__contains" => (
             format!("{col} LIKE ? ESCAPE '\\'"),
