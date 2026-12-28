@@ -972,17 +972,27 @@ fn ns_args(c: &mut Command, pbs: &PbsCfg) {
     }
 }
 
+/// Longest time for a backup: the first one of a large archive over a slow line takes hours. Without an end, a server that
+/// stops answering in the middle would keep all later backups from starting.
+const BACKUP_LIMIT: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+/// Longest time for questions and small changes.
+const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// Run a client command; on failure return its last meaningful output lines as the error.
-fn run(mut c: Command) -> Result<String> {
-    let out = c
-        .output()
+fn run(mut c: Command, limit: std::time::Duration) -> Result<String> {
+    let child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("running proxmox-backup-client (is it installed?)")?;
+    let (status, out, err) =
+        crate::program::finish(child, limit).context("proxmox-backup-client did not end")?;
     let text = format!(
         "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
     );
-    if !out.status.success() {
+    if !status.success() {
         // prefer the client's own error lines over the progress chatter before them
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         let errors: Vec<&str> = lines
@@ -1025,7 +1035,7 @@ pub fn pbs_snapshots(cfg: &Config, pbs: &PbsCfg) -> Result<Vec<Value>> {
         "json",
     ]);
     ns_args(&mut c, pbs);
-    let out = run(c).map_err(|e| anyhow!(friendly_pbs_error(&e)))?;
+    let out = run(c, ASK_LIMIT).map_err(|e| anyhow!(friendly_pbs_error(&e)))?;
     let json_start = out.find('[').unwrap_or(0);
     let v: Vec<Value> = serde_json::from_str(&out[json_start..])
         .context("unexpected answer from proxmox-backup-client")?;
@@ -1105,7 +1115,7 @@ pub fn pbs_backup(
     } else {
         c.args(["--crypt-mode", "none"]);
     }
-    let out = run(c).map_err(|e| anyhow!(friendly_pbs_error(&e)))?;
+    let out = run(c, BACKUP_LIMIT).map_err(|e| anyhow!(friendly_pbs_error(&e)))?;
     let snapshot = out
         .lines()
         .find_map(|l| l.strip_prefix("Starting backup: "))
@@ -1137,7 +1147,7 @@ pub fn pbs_prune(cfg: &Config, pbs: &PbsCfg) -> Result<String> {
         }
     }
     ns_args(&mut c, pbs);
-    run(c).map_err(|e| anyhow!("pruning failed (the PBS user needs the Datastore.Prune privilege, e.g. role DatastorePowerUser; alternatively use a prune job on the server): {e:#}"))
+    run(c, ASK_LIMIT).map_err(|e| anyhow!("pruning failed (the PBS user needs the Datastore.Prune privilege, e.g. role DatastorePowerUser; alternatively use a prune job on the server): {e:#}"))
 }
 
 pub fn pbs_restore(
@@ -1175,7 +1185,7 @@ pub fn pbs_restore(
                 }
                 None => {}
             }
-            run(c).map_err(|e| anyhow!("{}", friendly_pbs_error(&e)))?;
+            run(c, BACKUP_LIMIT).map_err(|e| anyhow!("{}", friendly_pbs_error(&e)))?;
         }
         // the db archive also holds manifest.json; keep only the database next to the data directory
         let db = data.join("whitepaper.db");
@@ -1238,7 +1248,7 @@ pub fn key_create(cfg: &Config) -> Result<String> {
     std::fs::create_dir_all(secret_dir(cfg))?;
     let mut c = Command::new("proxmox-backup-client");
     c.args(["key", "create", &p.display().to_string(), "--kdf", "none"]);
-    run(c)?;
+    run(c, ASK_LIMIT)?;
     #[cfg(unix)]
     std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     Ok(std::fs::read_to_string(&p)?)
