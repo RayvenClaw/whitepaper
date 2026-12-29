@@ -13,18 +13,25 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use rusqlite::types::Value;
 
+/// Connections for reading. There is one more for writing.
 const POOL_SIZE: usize = 8;
+/// How long a change waits for those before it.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 // ---- pool and connections --------------------------------------------------------------------------
 struct PoolInner {
     path: PathBuf,
     idle: Mutex<Vec<rusqlite::Connection>>,
     sem: Arc<Semaphore>,
+    /// SQLite lets one write at a time. Those who wait for their turn wait here and hold no connection: otherwise they would
+    /// have them all, and the one whose turn it is could not go on when it needs to look something up.
+    writer: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -67,11 +74,25 @@ impl Pool {
             path: path.to_path_buf(),
             idle: Mutex::new(vec![first]),
             sem: Arc::new(Semaphore::new(POOL_SIZE)),
+            writer: Arc::new(Semaphore::new(1)),
         })))
     }
 
     pub async fn acquire(&self) -> Result<Conn> {
         let permit = self.0.sem.clone().acquire_owned().await?;
+        self.with(permit).await
+    }
+
+    /// The connection for changes, once nobody else has it.
+    async fn writer(&self) -> Result<Conn> {
+        let turn = self.0.writer.clone().acquire_owned();
+        let permit = tokio::time::timeout(PATIENCE, turn)
+            .await
+            .map_err(|_| anyhow!("the database is busy with another change"))??;
+        self.with(permit).await
+    }
+
+    async fn with(&self, permit: OwnedSemaphorePermit) -> Result<Conn> {
         let idle = self.0.idle.lock().unwrap().pop();
         let c = match idle {
             Some(c) => c,
@@ -89,7 +110,7 @@ impl Pool {
 
     /// Starts a write transaction (`BEGIN IMMEDIATE`, so lock contention shows up at the start).
     pub async fn begin(&self) -> Result<Tx> {
-        let mut conn = self.acquire().await?;
+        let mut conn = self.writer().await?;
         conn.run(|c| c.execute_batch("BEGIN IMMEDIATE")).await?;
         Ok(Tx { conn, open: true })
     }
@@ -175,12 +196,23 @@ impl Drop for Tx {
 
 // ---- executors -------------------------------------------------------------------------------------
 pub trait Executor: Send {
+    /// For statements that change something.
+    fn change<R: Send + 'static>(
+        self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<R> + Send + 'static,
+    ) -> impl Future<Output = Result<R>> + Send;
     fn run<R: Send + 'static>(
         self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<R> + Send + 'static,
     ) -> impl Future<Output = Result<R>> + Send;
 }
 impl Executor for &Pool {
+    async fn change<R: Send + 'static>(
+        self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<R> + Send + 'static,
+    ) -> Result<R> {
+        self.writer().await?.run(f).await
+    }
     async fn run<R: Send + 'static>(
         self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<R> + Send + 'static,
@@ -189,6 +221,12 @@ impl Executor for &Pool {
     }
 }
 impl Executor for &mut Conn {
+    async fn change<R: Send + 'static>(
+        self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<R> + Send + 'static,
+    ) -> Result<R> {
+        Conn::run(self, f).await
+    }
     async fn run<R: Send + 'static>(
         self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<R> + Send + 'static,
@@ -437,7 +475,7 @@ impl Query {
     }
 
     pub async fn execute<E: Executor>(self, e: E) -> Result<ExecResult> {
-        e.run(move |c| {
+        e.change(move |c| {
             let mut st = c.prepare_cached(&self.sql)?;
             let rows = if st.column_count() == 0 {
                 st.execute(params_from_iter(self.args))? as u64
@@ -456,7 +494,11 @@ impl Query {
     }
 
     async fn fetch<E: Executor>(self, e: E, limit: usize) -> Result<Vec<Row>> {
-        e.run(move |c| {
+        // `UPDATE … RETURNING` answers with rows, too
+        let changes = !["SELECT", "WITH", "PRAGMA"]
+            .iter()
+            .any(|w| self.sql.trim_start().starts_with(w));
+        let read = move |c: &rusqlite::Connection| {
             let mut st = c.prepare_cached(&self.sql)?;
             let cols: Arc<[String]> = st.column_names().map(str::to_string).collect();
             let n = cols.len();
@@ -475,8 +517,12 @@ impl Query {
                 }
             }
             Ok(out)
-        })
-        .await
+        };
+        if changes {
+            e.change(read).await
+        } else {
+            e.run(read).await
+        }
     }
 
     pub async fn fetch_all<E: Executor>(self, e: E) -> Result<Vec<Row>> {

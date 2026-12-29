@@ -41,3 +41,17 @@ An `owner` that is neither `null` nor an existing user, and a `set_permissions` 
 #### Scenario: Unknown user
 - **WHEN** a document is shared with the user 999, who does not exist
 - **THEN** the answer is 400, instead of a success that shared it with nobody
+
+### Requirement: Whoever comes back stays signed in
+The cookie of a session SHALL be prolonged along with the session: opening the web UI SHALL set it anew for 14 days.
+
+#### Scenario: Every day for a month
+- **WHEN** somebody signs in and opens the web UI every day
+- **THEN** they are still signed in after a month
+
+### Requirement: Accounts as wanted
+An account SHALL be made as wanted or not at all. The web UI and the app SHALL send only what was changed about an account.
+
+#### Scenario: Group that is gone
+- **WHEN** a new account is to be in a group that was deleted meanwhile
+- **THEN** the answer is 400, and the username is still free

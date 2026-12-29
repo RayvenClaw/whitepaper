@@ -62,7 +62,7 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
     req.extensions_mut().insert(from);
     let asked = (req.method().clone(), req.uri().clone());
     let started = std::time::Instant::now();
-    let mut resp = next.run(req).await;
+    let mut resp = to_the_end(req, next).await;
     log_slow(&asked.0, &asked.1, started.elapsed());
     let h = resp.headers_mut();
     h.insert("x-api-version", HeaderValue::from(ver));
@@ -81,6 +81,27 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
         h.insert("x-whitepaper-version", v);
     }
     resp
+}
+
+/// Runs a request that changes something to its end, also when whoever asked is gone meanwhile (a closed tab, a phone that lost
+/// its connection). What waits for a request is dropped along with its connection, and a change would stop halfway: written, but
+/// not in the search index, or under its old file name.
+async fn to_the_end(req: Request, next: Next) -> Response {
+    use tracing::Instrument;
+    if req.method().is_safe() {
+        return next.run(req).await;
+    }
+    let work = async move { next.run(req).await }.in_current_span();
+    match tokio::spawn(work).await {
+        Ok(resp) => resp,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // the server is stopping
+        Err(_) => {
+            let mut r = Response::default();
+            *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            r
+        }
+    }
 }
 
 /// Requests that take longer are worth a look.
@@ -1178,6 +1199,9 @@ mod tests {
             "{set}"
         );
         let ck = cookie_of(&h);
+        // whoever comes back often stays signed in: opening the web UI prolongs the cookie as well
+        let (_, again, _) = raw(&app, "GET", "/api/ui_settings/", &[("cookie", &ck)], None).await;
+        assert_eq!(again[header::SET_COOKIE].to_str().unwrap(), set);
         // reads work with the cookie alone
         assert_eq!(
             raw(&app, "GET", "/api/tags/", &[("cookie", &ck)], None)
@@ -1643,6 +1667,34 @@ mod tests {
             String::from_utf8_lossy(&b)
                 .contains("File type application/octet-stream not supported")
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_account_is_there_as_wanted_or_not_at_all() {
+        let (app, _st, _d) = app().await;
+        let t = login(&app).await;
+        let new = |groups: Value| json!({"username": "eva", "password": "long-enough-1", "groups": groups});
+        let (s, _, j) = call(
+            &app,
+            "POST",
+            "/api/users/",
+            Some(&t),
+            Some(new(json!([77]))),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+        // the name is still free
+        let (s, _, j) = call(
+            &app,
+            "POST",
+            "/api/users/",
+            Some(&t),
+            Some(new(json!([]))),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{j}");
     }
 
     #[tokio::test]
@@ -3702,6 +3754,126 @@ mod tests {
         let kept = std::fs::read(st.cfg.originals_dir().join(&names[0])).unwrap();
         assert_eq!(kept, b"whole");
         assert!(!p.exists(), "only now is the upload gone");
+    }
+
+    #[tokio::test]
+    async fn a_document_that_was_taken_in_is_not_taken_in_again_after_a_crash() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let id = ingest(&st, "a.txt", b"whole").await;
+        // as if the server had been stopped before the task was marked as done
+        let source = st.cfg.data_dir.join("tmp/a.txt");
+        std::fs::write(&source, "whole").unwrap();
+        for sql in [
+            "UPDATE tasks SET status = 'STARTED', result = NULL, result_data = NULL, date_done = NULL",
+            "DELETE FROM documents_fts",
+        ] {
+            crate::sql::query(sql).execute(&st.pool).await.unwrap();
+        }
+        crate::ingest::recover(&st).await.unwrap();
+        work(&st).await;
+        let ids: Vec<i64> = crate::sql::scalar("SELECT id FROM documents")
+            .fetch_all(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, [id]);
+        assert!(!source.exists());
+        assert_eq!(found(&app, &t, "whole").await, 1);
+        let (_, _, j) = call(&app, "GET", "/api/tasks/", Some(&t), None, None).await;
+        assert_eq!(j["results"][0]["status"], "success", "{j}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_changes_at_once_all_take_place() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        for id in 1..=40 {
+            document(&st, id, None, "text/plain", "x").await;
+        }
+        let new = |kind: &str| format!("/api/{kind}/");
+        let name = Some(json!({"name": "Zebra"}));
+        let (_, _, c) = call(
+            &app,
+            "POST",
+            &new("correspondents"),
+            Some(&t),
+            name.clone(),
+            None,
+        )
+        .await;
+        let (_, _, tag) = call(&app, "POST", &new("tags"), Some(&t), name, None).await;
+        let body = json!({"correspondent": c["id"], "tags": [tag["id"]]});
+        let started = std::time::Instant::now();
+        let all = (1..=40).map(|id| {
+            let (app, t, body) = (app.clone(), t.clone(), body.clone());
+            tokio::spawn(async move {
+                let uri = format!("/api/documents/{id}/");
+                call(&app, "PATCH", &uri, Some(&t), Some(body), None)
+                    .await
+                    .0
+            })
+        });
+        for one in all.collect::<Vec<_>>() {
+            assert_eq!(one.await.unwrap(), StatusCode::OK);
+        }
+        assert!(started.elapsed().as_secs() < 10);
+    }
+
+    #[tokio::test]
+    async fn a_change_is_finished_when_nobody_waits_for_it_any_more() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        document(&st, 1, None, "text/plain", "x").await;
+        // the request comes as far as the database, which is busy, and then the connection is gone
+        let busy = st.pool.begin().await.unwrap();
+        let change = Some(json!({"title": "Quagga"}));
+        let request = call(&app, "PATCH", "/api/documents/1/", Some(&t), change, None);
+        let wait = std::time::Duration::from_millis(300);
+        assert!(tokio::time::timeout(wait, request).await.is_err());
+        busy.commit().await.unwrap();
+        for _ in 0..100 {
+            if found(&app, &t, "Quagga").await == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the change got lost");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pages_turned_twice_at_once_are_turned_twice() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let page = crate::pdfgen::PdfPage {
+            img: image::DynamicImage::new_luma8(10, 10),
+            dpi: 72.0,
+            jpeg: None,
+            words: vec![],
+            size_pt: Some((200.0, 100.0)),
+        };
+        let mut pdf = crate::pdfgen::Pdf::new();
+        pdf.add(&page).unwrap();
+        let id = ingest(&st, "a.pdf", &pdf.finish("a").unwrap()).await;
+        let body = json!({"documents": [id], "method": "rotate", "parameters": {"degrees": 90}});
+        let turn = || {
+            call(
+                &app,
+                "POST",
+                "/api/documents/bulk_edit/",
+                Some(&t),
+                Some(body.clone()),
+                None,
+            )
+        };
+        let (a, b) = tokio::join!(turn(), turn());
+        assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+        let file: String = crate::sql::scalar("SELECT filename FROM documents")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        let doc = lopdf::Document::load(st.cfg.originals_dir().join(file)).unwrap();
+        let page = *doc.get_pages().values().next().unwrap();
+        assert_eq!(crate::ingest::pdf_turns(&doc, page), 2);
     }
 
     #[tokio::test]

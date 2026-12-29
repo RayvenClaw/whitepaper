@@ -42,3 +42,8 @@
 - [x] 7.1 Pages read side by side; verify: unit tests, scans with 12 and 30 pages and a TIFF with 6 taken in before and after (same text, 48.5 s before and 12.1 s after on four cores, memory of the server 257 MB and 439 MB, 257 MB with one page at a time)
 - [x] 7.2 Failed backups are told; verify: test of the app's sync, browser test
 - [x] 7.3 A time limit for the Proxmox client; verify: unit test with a program that hangs
+- [x] 8.1 One change to the database at a time, and those that wait hold no connection; verify: API test, a running server with 40 changes at once (34 failed before, the slowest after 50 s; none now, 0.04 s)
+- [x] 8.2 Changes run to their end without the one who asked; verify: API test that hangs up halfway
+- [x] 8.3 A crash loses and doubles no document: files have both names until the database knows the new one, and a task knows its document with it; verify: unit test, API test
+- [x] 8.4 Changes to the pages of one document one after the other, and names that are never given twice; verify: API test with two turns at once, unit test with 10 000 files
+- [x] 8.5 The cookie is prolonged with the session, accounts are saved field by field and made completely or not at all; verify: API tests, test of the app's screens

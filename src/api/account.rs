@@ -52,6 +52,13 @@ fn cookie_header(key: &str, max_age: i64, headers: &HeaderMap) -> HeaderValue {
     .unwrap()
 }
 
+/// The cookie of the session a request came with, good for the full time from now on: the server prolongs a session that is in
+/// use, and the browser has to do the same or it forgets it.
+pub fn renewed_cookie(u: &AuthUser, headers: &HeaderMap) -> Option<HeaderValue> {
+    let key = auth::cookie_in(headers, "wp_session").filter(|_| u.via_session)?;
+    Some(cookie_header(&key, auth::SESSION_DAYS * 86400, headers))
+}
+
 /// Shared credential check for `/api/token/` and `/api/auth/login/`: password, throttling and second factor.
 pub async fn check_credentials(st: &AppState, from: &Client, b: &Value) -> ApiResult<i64> {
     let (Some(un), Some(pw)) = (b["username"].as_str(), b["password"].as_str()) else {

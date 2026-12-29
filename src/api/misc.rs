@@ -236,7 +236,11 @@ pub async fn statistics(State(st): State<AppState>, u: AuthUser) -> ApiResult<Js
     ))
 }
 
-pub async fn ui_settings(State(st): State<AppState>, u: AuthUser) -> ApiResult<Json<Value>> {
+pub async fn ui_settings(
+    State(st): State<AppState>,
+    u: AuthUser,
+    h: HeaderMap,
+) -> ApiResult<Response> {
     u.require("view_uisettings")?;
     let r = crate::sql::query("SELECT username, first_name, last_name FROM users WHERE id = ?")
         .bind(u.id)
@@ -293,9 +297,15 @@ pub async fn ui_settings(State(st): State<AppState>, u: AuthUser) -> ApiResult<J
             user[k] = v.into();
         }
     }
-    Ok(Json(
+    let mut resp = Json(
         json!({"user": user, "settings": settings, "permissions": perms, "about": {"version": st.cfg.version, "source": crate::version::SOURCE}}),
-    ))
+    )
+    .into_response();
+    // the web UI asks for this each time it is opened
+    if let Some(c) = super::account::renewed_cookie(&u, &h) {
+        resp.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    Ok(resp)
 }
 pub async fn ui_settings_post(
     State(st): State<AppState>,
@@ -728,7 +738,14 @@ pub async fn users_create(
     let id = auth::create_user(&st.pool, un, pw, false)
         .await
         .map_err(|_| ApiError::field("username", "A user with that username already exists."))?;
-    apply_user(&st, id, &b).await?;
+    if let Err(e) = apply_user(&st, id, &b).await {
+        // an account that lacks half of what was wanted would only be in the way of the next try
+        crate::sql::query("DELETE FROM users WHERE id = ?")
+            .bind(id)
+            .execute(&st.pool)
+            .await?;
+        return Err(e);
+    }
     Ok((StatusCode::CREATED, Json(user_by_id(&st, id).await?)))
 }
 pub async fn users_patch(

@@ -41,3 +41,17 @@ failure after that SHALL break the download off rather than let it look complete
 #### Scenario: Many large documents
 - **WHEN** documents of 6 GB together are downloaded
 - **THEN** the ZIP file is complete, and the server's memory does not grow with it
+
+### Requirement: Many changes at once
+Changes that arrive at the same moment SHALL wait for each other without holding connections to the database that others need.
+
+#### Scenario: A script that sends all at once
+- **WHEN** 40 requests change 40 documents at the same moment
+- **THEN** all succeed within a second
+
+### Requirement: Changes come to their end
+A request that changes something SHALL be completed also when the connection it came over is gone.
+
+#### Scenario: Closed tab
+- **WHEN** the browser closes while a document is being saved
+- **THEN** the document is saved and found by its new title

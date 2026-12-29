@@ -130,6 +130,7 @@ fn everything_the_web_page_manages() {
             {"id": 5, "username": "tom", "first_name": "", "last_name": "", "is_superuser": false, "is_staff": false, "is_active": true, "is_mfa_enabled": true, "groups": [2], "user_permissions": ["view_tag"]}])),
         );
         put("POST /api/users/", json!({"id": 6}));
+        put("PATCH /api/users/5/", json!({"id": 5}));
         put("PATCH /api/groups/2/", json!({"id": 2}));
         put(
             "GET /api/statistics/",
@@ -701,6 +702,16 @@ fn everything_the_web_page_manages() {
         "{perms:?}"
     );
     let users = |_: &Screen| panel().get_title() == "Users and groups" && !panel().get_loading();
+    s.until("back at the users", users);
+    // the name alone also stands beside the group
+    s.scroll_tap("User · two-factor");
+    s.write("Username", "thomas");
+    s.tap("Save");
+    // and nothing that somebody else may have changed meanwhile
+    assert_eq!(
+        asked(&s, &srv, "PATCH /api/users/5/"),
+        json!({"username": "thomas"})
+    );
     s.until("back at the users", users);
     s.scroll_tap("Family");
     s.write("Name", "Household");
