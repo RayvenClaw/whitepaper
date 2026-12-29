@@ -1,7 +1,9 @@
 //! Pure-Rust "auto" matching classifier: TF-IDF features + multinomial naive Bayes.
 //! No external ML runtime. The trained model is persisted in SQLite and retrained in the background.
+use crate::sender::{self, Names, Sender};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -16,10 +18,12 @@ struct Nb {
 pub struct Model {
     vocab: HashMap<String, u32>,
     idf: Vec<f32>,
-    corr: Option<Nb>,
     dtype: Option<Nb>,
     spath: Option<Nb>,
     tags: Vec<(i64, Nb)>,
+    /// Missing in what older versions stored, which is used until it is trained again.
+    #[serde(default)]
+    senders: Vec<Sender>,
     pub fingerprint: String,
 }
 
@@ -49,7 +53,10 @@ fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
 struct Sample {
     /// Words by their number in `Words`, and how often they occur.
     counts: Vec<(u32, f32)>,
-    corr: i64,
+    /// Its correspondent, whether that is found by itself or not.
+    from: Option<i64>,
+    /// The correspondents whose names are in the text.
+    named: Vec<i64>,
     dtype: i64,
     spath: i64,
     tags: Vec<i64>,
@@ -149,18 +156,27 @@ fn featurize(m: &Model, text: &str) -> Vec<(u32, f32)> {
         .collect()
 }
 
+async fn count_auto(pool: &crate::sql::Pool) -> Result<i64> {
+    crate::sql::scalar(format!("SELECT (SELECT count(*) FROM tags WHERE matching_algorithm = 6) + (SELECT count(*) FROM correspondents WHERE {AUTO_CORRESPONDENT}) + (SELECT count(*) FROM document_types WHERE matching_algorithm = 6) + (SELECT count(*) FROM storage_paths WHERE matching_algorithm = 6)"))
+        .fetch_one(pool)
+        .await
+}
+
 pub async fn fingerprint(pool: &crate::sql::Pool) -> Result<String> {
     let r = crate::sql::query(format!(
         "SELECT count(*) AS n, coalesce(max(d.modified),'') AS m FROM documents d WHERE {LEARNED}"
     ))
     .fetch_one(pool)
     .await?;
-    let auto: i64 = crate::sql::scalar("SELECT (SELECT count(*) FROM tags WHERE matching_algorithm = 6) + (SELECT count(*) FROM correspondents WHERE matching_algorithm = 6) + (SELECT count(*) FROM document_types WHERE matching_algorithm = 6) + (SELECT count(*) FROM storage_paths WHERE matching_algorithm = 6)").fetch_one(pool).await?;
+    let auto = count_auto(pool).await?;
+    // names are learned about, too
+    let names = serde_json::to_vec(&auto_correspondents(pool).await?)?;
     Ok(format!(
-        "{}:{}:{}",
+        "{}:{}:{}:{}",
         r.get::<i64, _>("n"),
         r.get::<String, _>("m"),
-        auto
+        auto,
+        crate::enc::hex(Sha256::digest(names))
     ))
 }
 
@@ -178,7 +194,7 @@ pub async fn load(pool: &crate::sql::Pool) -> Result<()> {
 
 /// Train when AUTO entities exist and the data changed since the last training.
 pub async fn maybe_train(pool: &crate::sql::Pool) -> Result<bool> {
-    let auto_exists: i64 = crate::sql::scalar("SELECT (SELECT count(*) FROM tags WHERE matching_algorithm = 6) + (SELECT count(*) FROM correspondents WHERE matching_algorithm = 6) + (SELECT count(*) FROM document_types WHERE matching_algorithm = 6) + (SELECT count(*) FROM storage_paths WHERE matching_algorithm = 6)").fetch_one(pool).await?;
+    let auto_exists = count_auto(pool).await?;
     if auto_exists == 0 {
         return Ok(false);
     }
@@ -199,6 +215,62 @@ pub async fn maybe_train(pool: &crate::sql::Pool) -> Result<bool> {
     Ok(true)
 }
 
+/// Correspondents that are found by themselves: those set to "Auto", and those nobody gave a rule. "None" is a decision.
+pub const AUTO_CORRESPONDENT: &str =
+    "(matching_algorithm = 6 OR matching_algorithm BETWEEN 1 AND 5 AND trim(\"match\") = '')";
+
+pub async fn auto_correspondents(pool: &crate::sql::Pool) -> Result<Vec<(i64, String)>> {
+    crate::sql::query_as(format!(
+        "SELECT id, name FROM correspondents WHERE {AUTO_CORRESPONDENT} ORDER BY id"
+    ))
+    .fetch_all(pool)
+    .await
+}
+
+/// What the letters of each correspondent have in common. Those without one say nothing: nobody may have got to them yet.
+fn learn_senders(names: &[(i64, String)], words: &Words, samples: &[Sample]) -> Vec<Sender> {
+    let mut spelled = vec![""; words.documents.len()];
+    for (w, n) in &words.numbers {
+        spelled[*n as usize] = w;
+    }
+    let mut by: HashMap<i64, Vec<&Sample>> = HashMap::new();
+    let mut named: HashMap<i64, (u32, u32)> = HashMap::new();
+    let mut all = vec![0u32; words.documents.len()];
+    let mut filed = 0;
+    for (s, from) in samples.iter().filter_map(|s| Some((s, s.from?))) {
+        filed += 1;
+        by.entry(from).or_default().push(s);
+        for (w, _) in &s.counts {
+            all[*w as usize] += 1;
+        }
+        for id in &s.named {
+            let n = named.entry(*id).or_default();
+            n.0 += 1;
+            n.1 += u32::from(*id == from);
+        }
+    }
+    names
+        .iter()
+        .map(|(id, _)| {
+            let own = by.get(id).map_or(&[][..], |l| l);
+            let mut with: HashMap<u32, u32> = HashMap::new();
+            for (w, _) in own.iter().flat_map(|s| &s.counts) {
+                *with.entry(*w).or_default() += 1;
+            }
+            let n = own.len() as u32;
+            let (named, right) = named.get(id).copied().unwrap_or_default();
+            let with = with
+                .iter()
+                .map(|(w, k)| (spelled[*w as usize], *k, all[*w as usize] - k));
+            Sender {
+                named,
+                right,
+                ..sender::learn(*id, n, filed - n, with)
+            }
+        })
+        .collect()
+}
+
 async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
     let auto_ids = |table: &'static str| {
         let pool = pool.clone();
@@ -210,12 +282,13 @@ async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
             .await
         }
     };
-    let (ac, at, as_, atag) = (
-        auto_ids("correspondents").await?,
+    let (at, as_, atag) = (
         auto_ids("document_types").await?,
         auto_ids("storage_paths").await?,
         auto_ids("tags").await?,
     );
+    let names = auto_correspondents(pool).await?;
+    let look = Arc::new(Names::new(names.iter().map(|(id, n)| (*id, n.as_str()))));
     let (mut words, mut samples) = (Words::default(), vec![]);
     let mut last = 0i64;
     loop {
@@ -238,13 +311,16 @@ async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
             tags.entry(d).or_default().push(t);
         }
         last = end;
-        let (ac, at, as_) = (ac.clone(), at.clone(), as_.clone());
+        let (at, as_, look) = (at.clone(), as_.clone(), look.clone());
         (words, samples) = tokio::task::spawn_blocking(move || {
             let lab = |v: Option<i64>, auto: &[i64]| v.filter(|x| auto.contains(x)).unwrap_or(-1);
             for r in rows {
+                let from: Option<i64> = r.get("correspondent_id");
                 samples.push(Sample {
                     counts: words.count(r.get("content")),
-                    corr: lab(r.get("correspondent_id"), &ac),
+                    // only those that say who they are from teach anything about names
+                    named: from.map_or(vec![], |_| look.found(r.get("content"))),
+                    from,
                     dtype: lab(r.get("document_type_id"), &at),
                     spath: lab(r.get("storage_path_id"), &as_),
                     tags: tags.remove(&r.get("id")).unwrap_or_default(),
@@ -256,6 +332,7 @@ async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
     }
     let model = tokio::task::spawn_blocking(move || {
         let mut samples: Vec<Sample> = samples;
+        let senders = learn_senders(&names, &words, &samples);
         let n = samples.len() as f32;
         let mut terms: Vec<(String, u32, u32)> = words
             .numbers
@@ -267,6 +344,7 @@ async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
         terms.truncate(4000);
         let mut m = Model {
             fingerprint: fp,
+            senders,
             ..Default::default()
         };
         // from the number of a word to its place in the model
@@ -293,9 +371,6 @@ async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
             let labels: Vec<i64> = samples.iter().map(sel).collect();
             train_nb(&feats, &labels, v)
         };
-        if !ac.is_empty() {
-            m.corr = build(&|s| s.corr);
-        }
         if !at.is_empty() {
             m.dtype = build(&|s| s.dtype);
         }
@@ -315,7 +390,6 @@ async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
 
 #[derive(Default, Debug)]
 pub struct Prediction {
-    pub correspondent: Option<i64>,
     pub document_type: Option<i64>,
     pub storage_path: Option<i64>,
     pub tags: Vec<i64>,
@@ -326,6 +400,32 @@ pub fn predict(text: &str) -> Prediction {
         Some(m) => predict_with(&m, text),
         None => Prediction::default(),
     }
+}
+
+/// Who the document is from. The correspondents are asked for each time: one that was made a moment ago is found by its
+/// name, and one that is gone is not found any more.
+pub async fn sender_of(pool: &crate::sql::Pool, text: &str) -> Result<Option<i64>> {
+    let names = auto_correspondents(pool).await?;
+    if names.is_empty() {
+        return Ok(None);
+    }
+    let m = slot().read().unwrap().clone();
+    let text = text.to_string();
+    Ok(tokio::task::spawn_blocking(move || {
+        sender_with(m.as_ref().map_or(&[], |m| &m.senders), &names, &text)
+    })
+    .await?)
+}
+
+fn sender_with(known: &[Sender], names: &[(i64, String)], text: &str) -> Option<i64> {
+    let end = text.char_indices().nth(READ).map_or(text.len(), |(i, _)| i);
+    let text = &text[..end];
+    let known: Vec<&Sender> = known
+        .iter()
+        .filter(|s| names.iter().any(|(id, _)| *id == s.id))
+        .collect();
+    let named = Names::new(names.iter().map(|(id, n)| (*id, n.as_str()))).found(text);
+    sender::guess(&known, &named, &tokenize(text).collect())
 }
 
 fn predict_with(m: &Model, text: &str) -> Prediction {
@@ -340,7 +440,6 @@ fn predict_with(m: &Model, text: &str) -> Prediction {
             .map(|(c, _)| c)
     };
     Prediction {
-        correspondent: pick(&m.corr),
         document_type: pick(&m.dtype),
         storage_path: pick(&m.spath),
         tags: m
@@ -364,6 +463,7 @@ mod tests {
             crate::sql::query(sql).execute(&pool).await.unwrap();
         };
         run("INSERT INTO correspondents (id, name, matching_algorithm) VALUES (1, 'Power', 6), (2, 'Bank', 6), (3, 'By hand', 1)").await;
+        run("UPDATE correspondents SET match = 'garden' WHERE id = 3").await;
         run("INSERT INTO tags (id, name, matching_algorithm, is_inbox_tag) VALUES (1, 'Invoice', 6, 0), (2, 'Inbox', 1, 1)").await;
         // more than are read at once
         let add = async |id: i64, content: &str, company: i64| {
@@ -395,15 +495,105 @@ mod tests {
 
         let m = train(&pool, before).await.unwrap();
         let p = predict_with(&m, "The meter shows many a kilowatt");
-        assert_eq!((p.correspondent, p.tags), (Some(1), vec![1]));
+        assert_eq!(p.tags, [1]);
         let p = predict_with(&m, "Your account: balance and interest");
-        assert_eq!((p.correspondent, p.tags), (Some(2), vec![]));
-        // given by a rule: the classifier leaves it alone
-        assert_eq!(predict_with(&m, "garden flowers").correspondent, None);
+        assert!(p.tags.is_empty());
         assert!(
             m.vocab.len() < 50,
             "words of a single document teach nothing"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Letters as they come: the same words everywhere, some for the subject, and few that only one sender has.
+    #[tokio::test]
+    async fn finds_who_sent_a_letter() {
+        let dir = std::env::temp_dir().join(format!("wp-sender-{}", uuid::Uuid::new_v4()));
+        let pool = crate::db::connect(&dir.join("w.db")).await.unwrap();
+        let mut seed = 7u64;
+        let mut dice = move |n: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let mut letter = |who: usize| {
+            let mut t = String::new();
+            if !who.is_multiple_of(3) {
+                t += &format!("Firma{who}x Handel GmbH\n");
+            }
+            t += &format!("Gasse{who} 1{who}00 Ort{} Tel 0800{who}77\n", who % 4);
+            t += "Max Muster Hauptstrasse 5 1010 Wien\n";
+            for _ in 0..120 {
+                let w = dice(300) * dice(300) / 300;
+                t += &format!("wort{w} ");
+            }
+            for _ in 0..25 {
+                t += &format!("thema{}w{} ", who % 5, dice(40));
+            }
+            t += &format!("\nBetrag {} Nummer {}\n", dice(90000), dice(9000000));
+            t += &format!(
+                "office@firma{who}y.example UID ATU{who}5550{who}\nBank Eins IBAN AT{who}7 88{who}1"
+            );
+            t
+        };
+        let sizes = [0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 8, 10, 15, 20, 30, 40, 60];
+        for (i, n) in sizes.iter().enumerate() {
+            // every third one goes by a name that is in none of its letters
+            let name = if i.is_multiple_of(3) {
+                format!("Kurz{i}")
+            } else {
+                format!("Firma{i}x Handel")
+            };
+            crate::sql::query(
+                "INSERT INTO correspondents (id, name, matching_algorithm) VALUES (?, ?, 6)",
+            )
+            .bind(i as i64 + 1)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+            for k in 0..n + 6 {
+                // some nobody has filed
+                let from = (k < *n).then_some(i as i64 + 1);
+                crate::sql::query("INSERT INTO documents (content, correspondent_id, mime_type, checksum, created, modified, added) VALUES (?, ?, 'text/plain', ?, '2025-01-01', '2025-01-01', '2025-01-01')")
+                    .bind(letter(i)).bind(from).bind(format!("{i}-{k}")).execute(&pool).await.unwrap();
+            }
+        }
+        let m = train(&pool, String::new()).await.unwrap();
+        let names = auto_correspondents(&pool).await.unwrap();
+        let mut found = |who: usize| {
+            let l = (0..20).map(|_| sender_with(&m.senders, &names, &letter(who)));
+            l.collect::<Vec<_>>()
+        };
+        for (i, n) in sizes.iter().enumerate() {
+            let id = i as i64 + 1;
+            let found = found(i);
+            if !i.is_multiple_of(3) || *n >= 2 {
+                assert_eq!(found, [Some(id); 20], "{i}, known from {n} letters");
+            } else {
+                assert!(!found.contains(&Some(id)), "nothing says who that is");
+            }
+        }
+        // the letters of strangers are about the same subjects, and are left alone
+        let taken = (30..50).flat_map(&mut found).flatten().count();
+        assert!(taken <= 40, "{taken} of 400 letters of strangers");
+
+        // the names go for new ones at once, and none is given that is gone or has a rule of its own
+        let run = async |sql: &str| {
+            crate::sql::query(sql).execute(&pool).await.unwrap();
+        };
+        let before = fingerprint(&pool).await.unwrap();
+        run("INSERT INTO correspondents (id, name) VALUES (90, 'Neu & Söhne OG')").await;
+        run("INSERT INTO correspondents (id, name, matching_algorithm) VALUES (91, 'Niemand Verlag', 0)").await;
+        run("INSERT INTO correspondents (id, name, match) VALUES (92, 'Regel Versand', 'Kundennummer')").await;
+        assert_ne!(fingerprint(&pool).await.unwrap(), before);
+        let names = auto_correspondents(&pool).await.unwrap();
+        let who = |t: &str| sender_with(&m.senders, &names, t);
+        assert_eq!(who("NEU & SÖHNE\nIhre Bestellung"), Some(90));
+        assert_eq!(who("Niemand Verlag"), None);
+        assert_eq!(who("Regel Versand"), None);
+        assert_eq!(sender_with(&m.senders, &[], &letter(17)), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

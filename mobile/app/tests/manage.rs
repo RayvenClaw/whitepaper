@@ -250,6 +250,25 @@ fn everything_the_web_page_manages() {
             .any(|t| t.name == "Insurance")
     });
     s.ctl.back();
+    // correspondents are found without a rule
+    s.tap("Correspondents");
+    s.tap("New correspondent");
+    s.wait("Found by its name in the text, and by what the documents that have it already have in common.");
+    page(&s, "m04b-correspondent");
+    s.write("Name", "Huber Bau");
+    srv.state().answers.insert(
+        "POST /api/correspondents/".into(),
+        json!({"id": 21, "name": "Huber Bau", "matching_algorithm": 6, "match": ""}),
+    );
+    s.tap("Save");
+    let b = asked(&s, &srv, "POST /api/correspondents/");
+    assert_eq!(
+        b,
+        json!({"name": "Huber Bau", "matching_algorithm": 6, "match": "", "is_insensitive": true})
+    );
+    s.wait("Huber Bau");
+    s.wait("found by itself");
+    s.ctl.back();
     // a selection with options
     s.tap("Custom fields");
     s.wait("Due");

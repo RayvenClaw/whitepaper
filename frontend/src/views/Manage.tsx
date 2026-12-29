@@ -54,6 +54,14 @@ const KINDS = [
 ] as const;
 const ALGO = ["None", "Any word", "All words", "Exact", "Regular expression", "Fuzzy", "Auto"];
 
+const NONE = 0;
+const AUTO = 6;
+/** How the server gives it to new documents. A rule without words is none, and a correspondent without a rule is found by itself. */
+const howOf = (kind: string, { match, matching_algorithm: how }: Pick<Entity, "match" | "matching_algorithm">) => {
+  if (how === NONE || how === AUTO || match.trim()) return how;
+  return kind === "correspondents" ? AUTO : NONE;
+};
+
 /** `list` comes sorted by name. */
 const inOrder = <T extends { document_count: number }>(list: T[], order: string): T[] => {
   if (order === "name") return list;
@@ -443,7 +451,7 @@ export default function Manage({ part }: { part?: string }) {
                 setEdit({
                   name: "",
                   match: "",
-                  matching_algorithm: 1,
+                  matching_algorithm: kind.key === "correspondents" ? AUTO : 1,
                   is_insensitive: true,
                   ...(kind.key === "tags" && { color: "#a6cee3" }),
                 })
@@ -484,10 +492,8 @@ export default function Manage({ part }: { part?: string }) {
                     </span>
                   </td>
                   <td data-label="Matching">
-                    {/* a rule that looks for words is none without them */}
-                    {e.match || e.matching_algorithm === 6
-                      ? `${ALGO[e.matching_algorithm]}${e.match && e.matching_algorithm !== 6 ? `: ${e.match}` : ""}`
-                      : "None"}
+                    {ALGO[howOf(kind.key, e)]}
+                    {![NONE, AUTO].includes(howOf(kind.key, e)) && `: ${e.match}`}
                   </td>
                   <td data-label="Documents">
                     <Link href={`/documents?${kind.filter}=${e.id}`}>{e.document_count}</Link>
@@ -497,7 +503,7 @@ export default function Manage({ part }: { part?: string }) {
                       <button
                         onClick={() => {
                           setWas(e);
-                          setEdit(e);
+                          setEdit(kind.key === "correspondents" ? { ...e, matching_algorithm: howOf(kind.key, e) } : e);
                         }}
                       >
                         Edit
@@ -568,8 +574,12 @@ export default function Manage({ part }: { part?: string }) {
                 ))}
               </select>
             </label>
-            {edit.matching_algorithm === 6 ? (
-              <p class="muted">Learns from the documents that have it already.</p>
+            {edit.matching_algorithm === AUTO ? (
+              <p class="muted">
+                {kind.key === "correspondents"
+                  ? "Found by its name in the text, and by what the documents that have it already have in common."
+                  : "Learns from the documents that have it already."}
+              </p>
             ) : (
               edit.matching_algorithm !== 0 && (
                 <>

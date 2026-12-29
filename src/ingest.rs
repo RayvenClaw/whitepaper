@@ -1389,7 +1389,7 @@ pub async fn assign(st: &AppState, text: &str) -> Result<Assigned> {
     Ok(Assigned {
         correspondent: single(
             match_ids(st, "correspondents", text).await?,
-            pred.correspondent,
+            classifier::sender_of(&st.pool, text).await?,
         ),
         document_type: single(
             match_ids(st, "document_types", text).await?,
@@ -1406,7 +1406,7 @@ pub async fn assign(st: &AppState, text: &str) -> Result<Assigned> {
 pub async fn suggest(st: &AppState, u: &crate::auth::AuthUser, text: &str) -> Result<Value> {
     let pred = classifier::predict(text);
     let mut c = match_ids(st, "correspondents", text).await?;
-    c.extend(pred.correspondent);
+    c.extend(classifier::sender_of(&st.pool, text).await?);
     let mut d = match_ids(st, "document_types", text).await?;
     d.extend(pred.document_type);
     let mut s = match_ids(st, "storage_paths", text).await?;

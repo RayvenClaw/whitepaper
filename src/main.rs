@@ -39,6 +39,7 @@ mod render;
 #[path = "../mobile/core/src/scene.rs"]
 mod scene;
 mod search;
+mod sender;
 mod serve;
 mod sheet;
 mod sql;
