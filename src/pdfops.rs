@@ -274,6 +274,8 @@ pub async fn run(
                 .filter(|d| d % 90 == 0)
                 .ok_or_else(|| ApiError::field("degrees", "degrees must be a multiple of 90"))?;
             for id in docs {
+                // nobody else changes the file between here and there, and it keeps its name
+                let _names = crate::files::names().await;
                 let f = files(st, *id).await?;
                 if !f.is_pdf {
                     return Err(ApiError::bad("rotate is only supported for PDF documents"));
@@ -316,6 +318,8 @@ pub async fn run(
                 return Err(ApiError::bad("pages required"));
             }
             for id in docs {
+                // nobody else changes the file between here and there, and it keeps its name
+                let _names = crate::files::names().await;
                 let f = files(st, *id).await?;
                 if !f.is_pdf {
                     return Err(ApiError::bad(
@@ -445,6 +449,8 @@ pub async fn run(
             if docs.len() > 1 {
                 return Err(ApiError::bad("Edit PDF method only supports one document"));
             }
+            // nobody else changes the file between here and there, and it keeps its name
+            let _names = crate::files::names().await;
             let f = files(st, id).await?;
             let src = source_pdf(&f)?;
             let ops = params["operations"]
@@ -527,6 +533,8 @@ pub async fn run(
                 .ok_or_else(|| ApiError::Fields(json!({"password": ["This field is required."]})))?
                 .to_string();
             for id in docs {
+                // nobody else changes the file between here and there, and it keeps its name
+                let _names = crate::files::names().await;
                 let f = files(st, *id).await?;
                 if !f.is_pdf {
                     return Err(ApiError::bad(

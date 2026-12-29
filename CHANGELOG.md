@@ -4,12 +4,19 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 
 ## Unreleased
 
+### Changed
+
+- Taking in a large file needs less memory: the server kept two copies of it, and now one.
+
 ### Fixed
 
 - Many changes at the same moment, from an app that sends them all at once or from several people, got in each other's way: most of them failed with an error after up to 50
   seconds. Now each waits for its turn, which takes milliseconds.
 - A change that was under way when the connection broke off (a closed tab, a phone without a network) could stop halfway: saved, but not found by a search, or with the file
   under its old name.
+- If the server was stopped by force at the wrong moment, a document could be taken in twice, or the file of a document that was just being renamed was not found any more.
+- Turning, editing or deleting pages while the same document was being renamed or read again could lose one of the two changes.
+- From the 10 000th document with the same storage path and title on, the file of another one was overwritten.
 
 ## 1.3.1 - 2026-12-28
 

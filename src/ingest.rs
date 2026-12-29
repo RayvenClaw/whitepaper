@@ -51,19 +51,6 @@ fn engine(st: &AppState) -> Option<Arc<Engine>> {
 }
 
 // ---- queue -------------------------------------------------------------------------------------------------
-/// A document is a duplicate of an existing one (surfaced as `result_data.duplicate_of` in the tasks API).
-#[derive(Debug)]
-pub struct Duplicate {
-    pub of: i64,
-    pub message: String,
-}
-impl std::fmt::Display for Duplicate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-impl std::error::Error for Duplicate {}
-
 pub async fn enqueue_file(
     st: &AppState,
     path: &Path,
@@ -163,6 +150,24 @@ pub async fn recover(st: &AppState) -> Result<()> {
     for id in half {
         tracing::warn!("document {id} was not taken in completely; it is taken in again");
         crate::files::purge_document(st, id).await?;
+    }
+    // others had taken in their document and only did not get to say so
+    let ready = crate::sql::query("SELECT id, related_document, payload FROM tasks WHERE status = 'STARTED' AND task_name = 'consume_file' AND related_document IN (SELECT id FROM documents)")
+        .fetch_all(&st.pool)
+        .await?;
+    for r in ready {
+        let doc: i64 = r.get("related_document");
+        let payload: Value = serde_json::from_str(r.get::<&str, _>("payload")).unwrap_or_default();
+        crate::search::reindex_document(&st.pool, doc).await?;
+        remove_source(st, &payload).await?;
+        crate::sql::query("UPDATE tasks SET status = 'SUCCESS', result = ?, date_done = ?, result_data = ? WHERE id = ?")
+            .bind(taken_in(doc))
+            .bind(crate::sql::now())
+            .bind(json!({"document_id": doc}).to_string())
+            .bind(r.get::<i64, _>("id"))
+            .execute(&st.pool)
+            .await?;
+        make_way(st, &payload["overrides"]["replaces"]).await?;
     }
     // interrupted tasks are retried, up to 3 attempts
     crate::sql::query(
@@ -387,10 +392,7 @@ pub async fn work_once(st: &AppState) -> Result<bool> {
         }
         Err(e) => {
             tracing::warn!("task {id} failed: {e:#}");
-            let data = match e.downcast_ref::<Duplicate>() {
-                Some(d) => json!({"duplicate_of": d.of, "reason": d.message}),
-                None => json!({"error_message": format!("{e:#}")}),
-            };
+            let data = json!({"error_message": format!("{e:#}")});
             ("FAILURE", format!("{e:#}"), None, Some(data))
         }
     };
@@ -439,6 +441,7 @@ async fn claim(st: &AppState) -> Result<Option<(i64, Value, String)>> {
     Ok(r.map(|r| {
         let mut p: Value = serde_json::from_str(r.get::<&str, _>("payload")).unwrap_or(Value::Null);
         p["owner"] = r.get::<Option<i64>, _>("owner_id").into();
+        p["task"] = r.get::<i64, _>("id").into();
         (
             r.get("id"),
             p,
@@ -1455,23 +1458,29 @@ async fn consume(st: &AppState, payload: &Value) -> Result<Done> {
     let mime = sniff_mime(&bytes, &name).ok_or_else(|| {
         anyhow!("{name}: Unsupported mime type for this file (no converter installed)")
     })?;
+    let bytes = axum::body::Bytes::from(bytes);
     let (st2, b2, n2) = (st.clone(), bytes.clone(), name.clone());
     let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, mime, &n2, &Chosen::default()))
         .await??;
-    let owner: Option<i64> = payload["owner"].as_i64();
     let notes = ex.notes.clone();
-    let id = store_document(
-        st,
-        &bytes,
-        &checksum,
-        mime,
-        &name,
-        ex,
-        &ov,
-        owner,
-        payload["source"].as_str(),
-    )
-    .await?;
+    let id = store_document(st, bytes, &checksum, mime, &name, ex, &ov, payload).await?;
+    remove_source(st, payload).await?;
+    Ok(Done {
+        id,
+        text: taken_in(id),
+        notes,
+    })
+}
+
+fn taken_in(id: i64) -> String {
+    format!("Success. New document id {id} created")
+}
+
+/// The file a document was made from is no longer needed, if it was an upload or lay in the watched folder.
+async fn remove_source(st: &AppState, payload: &Value) -> Result<()> {
+    let Some(source) = payload["source"].as_str().map(Path::new) else {
+        return Ok(());
+    };
     if payload["delete_source"].as_bool().unwrap_or(false)
         || st.cfg.consumption_dir.as_path() != Path::new("")
             && source.starts_with(&st.cfg.consumption_dir)
@@ -1481,27 +1490,24 @@ async fn consume(st: &AppState, payload: &Value) -> Result<Done> {
         crate::sql::query("PRAGMA wal_checkpoint(PASSIVE)")
             .fetch_optional(&st.pool)
             .await?;
-        let _ = tokio::fs::remove_file(&source).await;
+        let _ = tokio::fs::remove_file(source).await;
     }
-    Ok(Done {
-        id,
-        text: format!("Success. New document id {id} created"),
-        notes,
-    })
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn store_document(
     st: &AppState,
-    bytes: &[u8],
+    bytes: axum::body::Bytes,
     checksum: &str,
     mime: &str,
     name: &str,
-    ex: Extracted,
+    mut ex: Extracted,
     ov: &Value,
-    owner: Option<i64>,
-    source: Option<&str>,
+    payload: &Value,
 ) -> Result<i64> {
+    let owner = payload["owner"].as_i64();
+    let source = payload["source"].as_str();
     let mut a = assign(st, &ex.content).await?;
     let stem = Path::new(name)
         .file_stem()
@@ -1619,24 +1625,32 @@ async fn store_document(
         if let Some(p) = op.parent() {
             tokio::fs::create_dir_all(p).await?;
         }
-        crate::files::replace(op, bytes.to_vec()).await?;
-        if let (Some(p), Some(data)) = (&ap, &ex.archive) {
+        crate::files::replace(op, bytes).await?;
+        if let (Some(p), Some(data)) = (&ap, ex.archive.take()) {
             if let Some(d) = p.parent() {
                 tokio::fs::create_dir_all(d).await?;
             }
-            crate::files::replace(p.clone(), data.clone()).await?;
+            crate::files::replace(p.clone(), data).await?;
         }
         if let Some(t) = &ex.thumb {
             tokio::fs::create_dir_all(st.cfg.thumbs_dir()).await?;
             let tp = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
             crate::files::replace(tp, thumbs::file(t)?).await?;
         }
+        // From here on the document is there. The task learns it with it: after a crash it is not taken in once more.
+        let mut tx = st.pool.begin().await?;
         crate::sql::query("UPDATE documents SET filename = ?, archive_filename = ? WHERE id = ?")
             .bind(&orig_name)
             .bind(&arch_name)
             .bind(id)
-            .execute(&st.pool)
+            .execute(&mut *tx)
             .await?;
+        crate::sql::query("UPDATE tasks SET related_document = ? WHERE id = ?")
+            .bind(id)
+            .bind(payload["task"].as_i64())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         crate::search::reindex_document(&st.pool, id).await?;
         anyhow::Ok(())
     };
@@ -1668,8 +1682,10 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<Done> {
         .get::<Option<String>, _>("original_filename")
         .unwrap_or_default();
     let chosen = Chosen::of(&st.pool, id).await?;
+    let bytes = axum::body::Bytes::from(bytes);
     let (st2, b2, n2, m2) = (st.clone(), bytes.clone(), name.clone(), mime.clone());
-    let ex = tokio::task::spawn_blocking(move || extract(&st2, &b2, &m2, &n2, &chosen)).await??;
+    let mut ex =
+        tokio::task::spawn_blocking(move || extract(&st2, &b2, &m2, &n2, &chosen)).await??;
     crops::suggest(&st.pool, id, &ex.crops).await?;
     // Reading can take minutes: the document may have been renamed or deleted meanwhile.
     let names = crate::files::names().await;
@@ -1679,10 +1695,32 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<Done> {
             .fetch_optional(&st.pool)
             .await?
             .ok_or_else(|| anyhow!("document {id} was deleted meanwhile"))?;
+    // Or its pages were turned or taken out: what was read is of no use then.
+    let path: String = crate::sql::scalar("SELECT filename FROM documents WHERE id = ?")
+        .bind(id)
+        .fetch_one(&st.pool)
+        .await?;
+    if tokio::fs::read(st.cfg.originals_dir().join(path)).await? != bytes {
+        drop(names);
+        enqueue_again(
+            st,
+            id,
+            payload["owner"].as_i64(),
+            json!({"reprocess": id, "recrop": payload["recrop"]}),
+        )
+        .await?;
+        return Ok(Done {
+            id,
+            text: format!("Document {id} was changed meanwhile and is read again"),
+            notes: vec![],
+        });
+    }
     // The files come first and `modified` last: whoever sees the new time, like a phone that keeps
     // copies, must get the new files.
     let mut archive = old.clone();
-    if let Some(data) = &ex.archive {
+    let sum = |b: &[u8]| crate::enc::hex(Sha256::digest(b));
+    let archive_sum = ex.archive.as_deref().map(sum);
+    if let Some(data) = ex.archive.take() {
         let an = match old.clone() {
             Some(a) => a,
             None => {
@@ -1694,7 +1732,7 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<Done> {
         if let Some(d) = ap.parent() {
             tokio::fs::create_dir_all(d).await?;
         }
-        crate::files::replace(ap, data.clone()).await?;
+        crate::files::replace(ap, data).await?;
         archive = Some(an);
     } else if payload["recrop"] == true {
         // the last change was undone: the original is all there is again
@@ -1705,8 +1743,6 @@ async fn reprocess(st: &AppState, payload: &Value) -> Result<Done> {
         let file = st.cfg.thumbs_dir().join(format!("{id:07}.webp"));
         crate::files::replace(file, thumbs::file(t)?).await?;
     }
-    let sum = |b: &[u8]| crate::enc::hex(Sha256::digest(b));
-    let archive_sum = ex.archive.as_deref().map(sum);
     crate::sql::query("UPDATE documents SET content = ?, page_count = ?, ocr_confidence = ?, checksum = ?, archive_filename = ?, archive_checksum = CASE WHEN ? IS NULL THEN NULL ELSE coalesce(?, archive_checksum) END, modified = ? WHERE id = ?")
         .bind(&ex.content).bind((ex.pages > 0).then_some(ex.pages)).bind(ex.confidence).bind(sum(&bytes)).bind(&archive).bind(&archive).bind(archive_sum)
         .bind(crate::sql::now()).bind(id).execute(&st.pool).await?;

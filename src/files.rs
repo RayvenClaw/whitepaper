@@ -337,13 +337,32 @@ pub fn unique(dir: &Path, rel: &str, own: Option<&str>) -> String {
         Some(i) if !rel[i..].contains('/') => (&rel[..i], &rel[i..]),
         _ => (rel, ""),
     };
-    for n in 1..10000 {
-        let c = format!("{stem}_{n:02}{ext}");
-        if Some(c.as_str()) == own || !dir.join(&c).exists() {
-            return c;
-        }
+    // there is always a free one: whoever got a name that is taken would write over another document
+    (1u64..)
+        .map(|n| format!("{stem}_{n:02}{ext}"))
+        .find(|c| Some(c.as_str()) == own || !dir.join(c).exists())
+        .unwrap_or_else(|| rel.to_string())
+}
+
+/// Gives a file a second name, so that it is found under the old one until the database knows the new one, whatever happens in
+/// between. Not every file system can do this: there it is moved at once.
+fn also_as(from: &Path, to: &Path) -> Result<()> {
+    if let Some(p) = to.parent() {
+        std::fs::create_dir_all(p)?;
     }
-    rel.to_string()
+    match std::fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e.into()),
+        Err(_) => move_file(from, to),
+    }
+}
+/// Takes one of the two names away again, or moves the file back to `keep` if that is not one of them.
+fn only_as(keep: &Path, gone: &Path) {
+    if keep.exists() {
+        let _ = std::fs::remove_file(gone);
+    } else {
+        let _ = move_file(gone, keep);
+    }
 }
 
 fn move_file(from: &Path, to: &Path) -> Result<()> {
@@ -368,7 +387,7 @@ fn prune_empty_dirs(mut dir: PathBuf, root: &Path) {
     }
 }
 
-/// Re-apply the filename template after metadata changed. Moves are rolled back if the DB update fails.
+/// Re-apply the filename template after metadata changed. If the DB update fails the files keep their old names.
 pub async fn refresh_filename(st: &AppState, id: i64) -> Result<()> {
     let _names = names().await;
     let Some(r) =
@@ -403,14 +422,14 @@ pub async fn refresh_filename(st: &AppState, id: i64) -> Result<()> {
     let mut moved: Vec<(PathBuf, PathBuf)> = vec![];
     let result: Result<()> = (|| {
         if new != cur {
-            move_file(&odir.join(&cur), &odir.join(&new))?;
-            moved.push((odir.join(&new), odir.join(&cur)));
+            also_as(&odir.join(&cur), &odir.join(&new))?;
+            moved.push((odir.join(&cur), odir.join(&new)));
         }
         if let (Some(a), Some(n)) = (&cur_arch, &new_arch)
             && a != n
         {
-            move_file(&adir.join(a), &adir.join(n))?;
-            moved.push((adir.join(n), adir.join(a)));
+            also_as(&adir.join(a), &adir.join(n))?;
+            moved.push((adir.join(a), adir.join(n)));
         }
         Ok(())
     })();
@@ -427,10 +446,13 @@ pub async fn refresh_filename(st: &AppState, id: i64) -> Result<()> {
         Err(e) => Err(e),
     };
     if let Err(e) = db {
-        for (from, to) in moved.into_iter().rev() {
-            let _ = move_file(&from, &to);
+        for (old, new) in moved.iter().rev() {
+            only_as(old, new);
         }
         return Err(e);
+    }
+    for (old, new) in &moved {
+        only_as(new, old);
     }
     if let Some(p) = odir.join(&cur).parent() {
         prune_empty_dirs(p.to_path_buf(), &odir);
@@ -499,14 +521,14 @@ pub async fn initial_names(
 
 /// Put `data` in the place of the file `path` in one go: a reader gets the old or the new one, and a
 /// crash or a full disk leaves the old one as it was.
-pub async fn replace(path: PathBuf, data: Vec<u8>) -> Result<()> {
+pub async fn replace(path: PathBuf, data: impl AsRef<[u8]> + Send + 'static) -> Result<()> {
     tokio::task::spawn_blocking(move || {
         use std::io::Write;
         let mut tmp = path.clone().into_os_string();
         tmp.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
         let tmp = PathBuf::from(tmp);
         let done = std::fs::File::create(&tmp).and_then(|mut f| {
-            f.write_all(&data)?;
+            f.write_all(data.as_ref())?;
             f.sync_all()?;
             std::fs::rename(&tmp, &path)?;
             // the new name has to survive a power cut, too; not every file system can do this
@@ -628,6 +650,39 @@ mod tests {
         assert_eq!(name(None, " "), "2025-01-02.png");
         assert!(name(None, &"ä".repeat(200)).len() <= 204);
         assert_eq!(ending("0000001"), "");
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_never_given_again() {
+        let dir = std::env::temp_dir().join(format!("wp-names-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.pdf"), "").unwrap();
+        for n in 1..10_001 {
+            std::fs::write(dir.join(format!("a_{n:02}.pdf")), "").unwrap();
+        }
+        assert_eq!(unique(&dir, "a.pdf", None), "a_10001.pdf");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_has_both_names_until_one_is_chosen() {
+        let dir = std::env::temp_dir().join(format!("wp-names-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, other) = (dir.join("a"), dir.join("new/b"), dir.join("c"));
+        std::fs::write(&a, "one").unwrap();
+        std::fs::write(&other, "two").unwrap();
+        also_as(&a, &b).unwrap();
+        assert!(a.exists() && b.exists());
+        only_as(&b, &a);
+        assert!(!a.exists());
+        // where a file can have only one name it was moved, and moves back
+        only_as(&a, &b);
+        assert!(a.exists() || b.exists());
+        // what is there already stays as it is
+        let from = if a.exists() { &a } else { &b };
+        assert!(also_as(from, &other).is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"two");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

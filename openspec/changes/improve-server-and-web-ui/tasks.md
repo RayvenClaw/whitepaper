@@ -44,3 +44,5 @@
 - [x] 7.3 A time limit for the Proxmox client; verify: unit test with a program that hangs
 - [x] 8.1 One change to the database at a time, and those that wait hold no connection; verify: API test, a running server with 40 changes at once (34 failed before, the slowest after 50 s; none now, 0.04 s)
 - [x] 8.2 Changes run to their end without the one who asked; verify: API test that hangs up halfway
+- [x] 8.3 A crash loses and doubles no document: files have both names until the database knows the new one, and a task knows its document with it; verify: unit test, API test
+- [x] 8.4 Changes to the pages of one document one after the other, and names that are never given twice; verify: API test with two turns at once, unit test with 10 000 files

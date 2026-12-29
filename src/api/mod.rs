@@ -3725,6 +3725,33 @@ mod tests {
         assert!(!p.exists(), "only now is the upload gone");
     }
 
+    #[tokio::test]
+    async fn a_document_that_was_taken_in_is_not_taken_in_again_after_a_crash() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let id = ingest(&st, "a.txt", b"whole").await;
+        // as if the server had been stopped before the task was marked as done
+        let source = st.cfg.data_dir.join("tmp/a.txt");
+        std::fs::write(&source, "whole").unwrap();
+        for sql in [
+            "UPDATE tasks SET status = 'STARTED', result = NULL, result_data = NULL, date_done = NULL",
+            "DELETE FROM documents_fts",
+        ] {
+            crate::sql::query(sql).execute(&st.pool).await.unwrap();
+        }
+        crate::ingest::recover(&st).await.unwrap();
+        work(&st).await;
+        let ids: Vec<i64> = crate::sql::scalar("SELECT id FROM documents")
+            .fetch_all(&st.pool)
+            .await
+            .unwrap();
+        assert_eq!(ids, [id]);
+        assert!(!source.exists());
+        assert_eq!(found(&app, &t, "whole").await, 1);
+        let (_, _, j) = call(&app, "GET", "/api/tasks/", Some(&t), None, None).await;
+        assert_eq!(j["results"][0]["status"], "success", "{j}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn many_changes_at_once_all_take_place() {
         let (app, st, _d) = app().await;
@@ -3780,6 +3807,42 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("the change got lost");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pages_turned_twice_at_once_are_turned_twice() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let page = crate::pdfgen::PdfPage {
+            img: image::DynamicImage::new_luma8(10, 10),
+            dpi: 72.0,
+            jpeg: None,
+            words: vec![],
+            size_pt: Some((200.0, 100.0)),
+        };
+        let mut pdf = crate::pdfgen::Pdf::new();
+        pdf.add(&page).unwrap();
+        let id = ingest(&st, "a.pdf", &pdf.finish("a").unwrap()).await;
+        let body = json!({"documents": [id], "method": "rotate", "parameters": {"degrees": 90}});
+        let turn = || {
+            call(
+                &app,
+                "POST",
+                "/api/documents/bulk_edit/",
+                Some(&t),
+                Some(body.clone()),
+                None,
+            )
+        };
+        let (a, b) = tokio::join!(turn(), turn());
+        assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+        let file: String = crate::sql::scalar("SELECT filename FROM documents")
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        let doc = lopdf::Document::load(st.cfg.originals_dir().join(file)).unwrap();
+        let page = *doc.get_pages().values().next().unwrap();
+        assert_eq!(crate::ingest::pdf_turns(&doc, page), 2);
     }
 
     #[tokio::test]

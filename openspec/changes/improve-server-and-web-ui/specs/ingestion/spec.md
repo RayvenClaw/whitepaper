@@ -132,3 +132,22 @@ A page that takes Tesseract longer than 10 minutes SHALL be given up and named i
 #### Scenario: Stuck page
 - **WHEN** Tesseract does not come to an end with a page
 - **THEN** the document is taken in without the text of that page, and the documents after it get their turn
+
+### Requirement: A crash loses and doubles nothing
+However the server ends, after the next start every document that was sent SHALL be there once, and every document SHALL have its files. While a file gets another name it SHALL be there
+under both until the database knows the new one, where the file system can do that. A name that a file has SHALL NOT be given to another.
+
+#### Scenario: Stopped between the document and its task
+- **WHEN** the server is killed after a document was stored and before its task is marked as done
+- **THEN** the next start marks the task as done, and the document is there once and can be found
+
+#### Scenario: Ten thousand of one name
+- **WHEN** a document gets the same storage path and title as 10 000 others
+- **THEN** its file gets a name of its own
+
+### Requirement: One change to the pages at a time
+Changes to the pages of a document SHALL take place one after the other, and text that was read from pages which changed meanwhile SHALL NOT be kept.
+
+#### Scenario: Turned twice
+- **WHEN** two requests turn the same page by 90 degrees at the same moment
+- **THEN** it is turned by 180 degrees
