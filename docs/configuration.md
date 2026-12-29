@@ -87,6 +87,7 @@ In the container: `docker compose exec whitepaper whitepaper <command>`. `--help
 | `backup run`, `list`, `verify`, `key` | [backups](backups.md) |
 | `restore` | restores one into an empty directory, while the server is off |
 | `reindex` | builds the search index anew |
+| `evaluate` | measures how well documents are filed by themselves, with those of your archive; changes nothing |
 | `user create`, `passwd`, `reset-mfa` | accounts, also when nobody can sign in any more |
 | `phone list`, `approve <code>`, `remove <id\|all>` | [phones](phones.md) |
 | `--version` | version, licence and where the source code is |

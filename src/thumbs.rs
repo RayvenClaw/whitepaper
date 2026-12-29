@@ -2,13 +2,36 @@
 //! makes the file several times as large.
 use crate::state::AppState;
 use anyhow::{Context, Result};
-use image::{DynamicImage, RgbImage};
+use image::{DynamicImage, RgbImage, codecs::webp::WebPEncoder};
 use std::{path::PathBuf, time::Duration};
 
 const QUALITY: f32 = 80.0;
 
 pub fn file(img: &DynamicImage) -> Result<Vec<u8>> {
-    encode(&img.to_rgb8()).context("cannot write the thumbnail")
+    let img = img.to_rgb8();
+    if drawn(&img) {
+        let mut out = vec![];
+        img.write_with_encoder(WebPEncoder::new_lossless(&mut out))?;
+        return Ok(out);
+    }
+    encode(&img).context("cannot write the thumbnail")
+}
+
+/// Whether there are only a few colours, as in the page that is drawn for a text file. Such a picture is packed without loss
+/// in a fraction of the time, and is smaller, too.
+fn drawn(img: &RgbImage) -> bool {
+    let mut seen: Vec<image::Rgb<u8>> = vec![];
+    let mut last = None;
+    for p in img.pixels() {
+        if last != Some(p) && !seen.contains(p) {
+            if seen.len() == 4 {
+                return false;
+            }
+            seen.push(*p);
+        }
+        last = Some(p);
+    }
+    true
 }
 
 fn encode(img: &RgbImage) -> Option<Vec<u8>> {
@@ -67,6 +90,27 @@ pub async fn shrink(st: &AppState) -> Result<()> {
 mod tests {
     use super::*;
     use std::{io::Cursor, path::Path, sync::Arc};
+
+    #[test]
+    fn what_is_drawn_stays_as_it_is() {
+        let lines = |ink: u8| {
+            RgbImage::from_fn(500, 700, |x, y| {
+                let line = y % 18 < 7 && (40..440).contains(&x);
+                image::Rgb([if line { ink } else { 255 }; 3])
+            })
+        };
+        let img = lines(185);
+        let small = file(&img.clone().into()).unwrap();
+        assert_eq!(&small[12..16], b"VP8L");
+        assert!(small.len() < encode(&img).unwrap().len());
+        assert_eq!(image::load_from_memory(&small).unwrap().to_rgb8(), img);
+        // a scan is not
+        let mut scan = lines(30);
+        for (x, y, p) in scan.enumerate_pixels_mut() {
+            p.0[0] -= ((x * 7919 + y * 104_729) % 17) as u8;
+        }
+        assert_eq!(&file(&scan.into()).unwrap()[12..15], b"VP8");
+    }
 
     #[tokio::test]
     async fn old_thumbnails_become_smaller() {

@@ -122,6 +122,12 @@ impl Filing {
         })
     }
 
+    /// The same with something else learned.
+    pub fn with(mut self, model: Model) -> Self {
+        self.model = Arc::new(model);
+        self
+    }
+
     /// `from` is its correspondent, if that is known.
     fn fits(&self, text: &str, from: Option<i64>) -> Fits {
         let mut correspondents = self.correspondents.matching(text);

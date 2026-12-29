@@ -1,6 +1,6 @@
 //! What the archive teaches about labels: who a document is from (`sender.rs`), and its tags, type and storage path by its
 //! words and its sender (`learn.rs`). The model is kept in SQLite and trained again in the background.
-use crate::learn::{self, Features, Label};
+use crate::learn::{self, Features, Kind, Label};
 use crate::sender::{self, Names, Sender};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -14,8 +14,8 @@ pub struct Model {
     /// The words that say something about a label, and senders as `sender 12`.
     vocab: HashMap<String, u32>,
     idf: Vec<f32>,
-    types: Vec<Label>,
-    paths: Vec<Label>,
+    types: Kind,
+    paths: Kind,
     tags: Vec<Label>,
     pub senders: Vec<Sender>,
     pub fingerprint: String,
@@ -141,9 +141,9 @@ async fn labels(pool: &crate::sql::Pool) -> Result<Labels> {
 /// Changes when there is something else to learn: other documents, texts, labels or names. A new title or note is nothing.
 async fn fingerprint(pool: &crate::sql::Pool, l: &Labels) -> Result<String> {
     let mut h = Sha256::new();
-    // the 2 says how it is learned
+    // the 3 says how it is learned
     h.update(serde_json::to_vec(&(
-        2,
+        3,
         &l.correspondents,
         &l.types,
         &l.paths,
@@ -204,7 +204,7 @@ pub async fn maybe_train(pool: &crate::sql::Pool) -> Result<bool> {
     if model().fingerprint == fp {
         return Ok(false);
     }
-    let model = train(pool, l, fp).await?;
+    let model = train(pool, l, fp, i64::MAX).await?;
     let blob = serde_json::to_vec(&model)?;
     crate::sql::query("INSERT INTO classifier_model (id, trained, model) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET trained = excluded.trained, model = excluded.model")
         .bind(crate::sql::now()).bind(blob).execute(pool).await?;
@@ -256,18 +256,34 @@ fn learn_senders(names: &[(i64, String)], words: &Words, samples: &[Sample]) -> 
         .collect()
 }
 
-async fn train(pool: &crate::sql::Pool, l: Labels, fp: String) -> Result<Model> {
+/// The documents that are learned from, the oldest first.
+pub async fn checked(pool: &crate::sql::Pool) -> Result<Vec<i64>> {
+    crate::sql::scalar(format!(
+        "SELECT d.id FROM documents d WHERE {LEARNED} ORDER BY d.id"
+    ))
+    .fetch_all(pool)
+    .await
+}
+
+/// What would be known if a document and those after it were not there yet.
+pub async fn learn_before(pool: &crate::sql::Pool, id: i64) -> Result<Model> {
+    train(pool, labels(pool).await?, String::new(), id).await
+}
+
+/// Learns from the documents before `end`.
+async fn train(pool: &crate::sql::Pool, l: Labels, fp: String, end: i64) -> Result<Model> {
     let look = Arc::new(Names::new(
         l.correspondents.iter().map(|(id, n)| (*id, n.as_str())),
     ));
     let (mut words, mut samples) = (Words::default(), vec![]);
     let mut last = 0i64;
     loop {
-        let rows = crate::sql::query(format!("SELECT d.id, substr(d.content, 1, {READ}) AS content, d.correspondent_id, d.document_type_id, d.storage_path_id FROM documents d WHERE d.id > ? AND {LEARNED} ORDER BY d.id LIMIT {BATCH}"))
+        let rows = crate::sql::query(format!("SELECT d.id, substr(d.content, 1, {READ}) AS content, d.correspondent_id, d.document_type_id, d.storage_path_id FROM documents d WHERE d.id > ? AND d.id < ? AND {LEARNED} ORDER BY d.id LIMIT {BATCH}"))
             .bind(last)
+            .bind(end)
             .fetch_all(pool)
             .await?;
-        let Some(end) = rows.last().map(|r| r.get::<i64, _>("id")) else {
+        let Some(to) = rows.last().map(|r| r.get::<i64, _>("id")) else {
             break;
         };
         let mut tags: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -275,13 +291,13 @@ async fn train(pool: &crate::sql::Pool, l: Labels, fp: String) -> Result<Model> 
             "SELECT document_id, tag_id FROM document_tags WHERE document_id > ? AND document_id <= ?",
         )
         .bind(last)
-        .bind(end)
+        .bind(to)
         .fetch_all(pool)
         .await?
         {
             tags.entry(d).or_default().push(t);
         }
-        last = end;
+        last = to;
         let look = look.clone();
         (words, samples) = tokio::task::spawn_blocking(move || {
             for r in rows {
@@ -339,22 +355,26 @@ fn learn_all(l: &Labels, words: Words, mut samples: Vec<Sample>, fingerprint: St
         .collect();
     let all = idf.len() + from.len();
     // a document without a type may just not have got one yet; tags are many, and what is missing was left out
-    let one = |ids: &[i64], of: fn(&Sample) -> Option<i64>| -> Vec<Label> {
-        ids.iter()
-            .filter_map(|id| learn::learn(*id, &docs, all, |i| of(&samples[i]).map(|x| x == *id)))
-            .collect()
+    let one = |give: &[i64], of: fn(&Sample) -> Option<i64>| {
+        Kind::learn(&docs, all, give, |i| of(&samples[i]))
     };
     let mut types = one(&l.types, |s| s.dtype);
     let mut paths = one(&l.paths, |s| s.spath);
     let mut tags: Vec<Label> = (l.tags.iter())
-        .filter_map(|id| learn::learn(*id, &docs, all, |i| Some(samples[i].tags.contains(id))))
+        .filter_map(|id| {
+            learn::learn(*id, &docs, all, learn::TAG, |i| {
+                Some(samples[i].tags.contains(id))
+            })
+        })
         .collect();
     // only what is needed is kept, in the same order: it is looked up by that
-    let every = || (types.iter().chain(&paths).chain(&tags)).flat_map(Label::words);
-    let kept: Vec<u32> = every().collect::<BTreeSet<_>>().into_iter().collect();
-    for l in types.iter_mut().chain(&mut paths).chain(&mut tags) {
-        l.renumber(&kept);
-    }
+    let kept: BTreeSet<u32> = (types.words().chain(paths.words()))
+        .chain(tags.iter().flat_map(Label::words))
+        .collect();
+    let kept: Vec<u32> = kept.into_iter().collect();
+    types.renumber(&kept);
+    paths.renumber(&kept);
+    tags.iter_mut().for_each(|l| l.renumber(&kept));
     let words = (words.numbers.into_iter()).filter_map(|(w, n)| Some((w, place[n as usize]?)));
     let vocab = words
         .chain(from.iter().map(|(id, n)| (from_word(*id), *n)))
@@ -406,17 +426,10 @@ impl Model {
         if x.is_empty() {
             return Fitting::default();
         }
-        let best = |l: &[Label]| {
-            let mut l: Vec<(i64, f32)> = (l.iter())
-                .filter_map(|l| Some((l.id, l.fits(&x)?)))
-                .collect();
-            l.sort_by(|a, b| b.1.total_cmp(&a.1));
-            l.into_iter().map(|(id, _)| id).collect()
-        };
         Fitting {
-            types: best(&self.types),
-            paths: best(&self.paths),
-            tags: best(&self.tags),
+            types: self.types.fits(&x),
+            paths: self.paths.fits(&x),
+            tags: learn::fitting(&self.tags, &x),
         }
     }
 
@@ -476,7 +489,7 @@ mod tests {
         assert_ne!(print().await, before);
 
         let l = labels(&pool).await.unwrap();
-        let m = train(&pool, l, String::new()).await.unwrap();
+        let m = train(&pool, l, String::new(), i64::MAX).await.unwrap();
         let tags = |text: &str, from| m.fitting(text, from).tags;
         assert_eq!(tags("The meter shows many a kilowatt", None), [1]);
         assert!(tags("Your account: balance and interest", None).is_empty());
@@ -550,7 +563,7 @@ mod tests {
             fingerprint(&pool, &l).await.unwrap()
         };
         let l = labels(&pool).await.unwrap();
-        let m = train(&pool, l, String::new()).await.unwrap();
+        let m = train(&pool, l, String::new(), i64::MAX).await.unwrap();
         let sender = async || {
             let l = labels(&pool).await.unwrap().correspondents;
             let ids: Vec<i64> = l.iter().map(|(id, _)| *id).collect();
@@ -688,7 +701,7 @@ mod tests {
                 }
             }
             tx.commit().await.unwrap();
-            let m = train(&pool, labels(&pool).await.unwrap(), String::new())
+            let m = train(&pool, labels(&pool).await.unwrap(), String::new(), i64::MAX)
                 .await
                 .unwrap();
             let (mut ok, mut wrong, mut hit, mut extra, mut miss) = (0, 0, 0, 0, 0);
@@ -711,7 +724,7 @@ mod tests {
                 extra += usize::from(p.tags.contains(&6));
             }
             assert!(
-                ok >= 440 && wrong <= 15,
+                ok >= 460 && wrong <= 25,
                 "types: {ok} right, {wrong} wrong of 500"
             );
             assert!(
