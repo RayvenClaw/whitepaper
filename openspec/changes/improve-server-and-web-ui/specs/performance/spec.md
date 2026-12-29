@@ -48,3 +48,10 @@ Changes that arrive at the same moment SHALL wait for each other without holding
 #### Scenario: A script that sends all at once
 - **WHEN** 40 requests change 40 documents at the same moment
 - **THEN** all succeed within a second
+
+### Requirement: Changes come to their end
+A request that changes something SHALL be completed also when the connection it came over is gone.
+
+#### Scenario: Closed tab
+- **WHEN** the browser closes while a document is being saved
+- **THEN** the document is saved and found by its new title

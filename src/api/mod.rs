@@ -62,7 +62,7 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
     req.extensions_mut().insert(from);
     let asked = (req.method().clone(), req.uri().clone());
     let started = std::time::Instant::now();
-    let mut resp = next.run(req).await;
+    let mut resp = to_the_end(req, next).await;
     log_slow(&asked.0, &asked.1, started.elapsed());
     let h = resp.headers_mut();
     h.insert("x-api-version", HeaderValue::from(ver));
@@ -81,6 +81,27 @@ async fn version_layer(State(st): State<AppState>, mut req: Request, next: Next)
         h.insert("x-whitepaper-version", v);
     }
     resp
+}
+
+/// Runs a request that changes something to its end, also when whoever asked is gone meanwhile (a closed tab, a phone that lost
+/// its connection). What waits for a request is dropped along with its connection, and a change would stop halfway: written, but
+/// not in the search index, or under its old file name.
+async fn to_the_end(req: Request, next: Next) -> Response {
+    use tracing::Instrument;
+    if req.method().is_safe() {
+        return next.run(req).await;
+    }
+    let work = async move { next.run(req).await }.in_current_span();
+    match tokio::spawn(work).await {
+        Ok(resp) => resp,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        // the server is stopping
+        Err(_) => {
+            let mut r = Response::default();
+            *r.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+            r
+        }
+    }
 }
 
 /// Requests that take longer are worth a look.
@@ -3738,6 +3759,27 @@ mod tests {
             assert_eq!(one.await.unwrap(), StatusCode::OK);
         }
         assert!(started.elapsed().as_secs() < 10);
+    }
+
+    #[tokio::test]
+    async fn a_change_is_finished_when_nobody_waits_for_it_any_more() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        document(&st, 1, None, "text/plain", "x").await;
+        // the request comes as far as the database, which is busy, and then the connection is gone
+        let busy = st.pool.begin().await.unwrap();
+        let change = Some(json!({"title": "Quagga"}));
+        let request = call(&app, "PATCH", "/api/documents/1/", Some(&t), change, None);
+        let wait = std::time::Duration::from_millis(300);
+        assert!(tokio::time::timeout(wait, request).await.is_err());
+        busy.commit().await.unwrap();
+        for _ in 0..100 {
+            if found(&app, &t, "Quagga").await == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the change got lost");
     }
 
     #[tokio::test]

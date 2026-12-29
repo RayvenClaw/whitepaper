@@ -43,3 +43,4 @@
 - [x] 7.2 Failed backups are told; verify: test of the app's sync, browser test
 - [x] 7.3 A time limit for the Proxmox client; verify: unit test with a program that hangs
 - [x] 8.1 One change to the database at a time, and those that wait hold no connection; verify: API test, a running server with 40 changes at once (34 failed before, the slowest after 50 s; none now, 0.04 s)
+- [x] 8.2 Changes run to their end without the one who asked; verify: API test that hangs up halfway
