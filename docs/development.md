@@ -11,7 +11,7 @@ How to build, test and release whitepaper. What a change should look like is in 
 | `frontend/` | the web UI, in Preact and TypeScript; it is built into the server's binary |
 | `mobile/` | the Android app, a workspace of its own: `core/` (library, sync, scanner, backup; no screens), `app/` (screens in Slint, and what Android needs in Java) |
 | `docker/` | the toolchain images, the checks and the smoke test |
-| `scripts/` | end-to-end tests against a running server |
+| `scripts/` | end-to-end tests against a running server, and a benchmark of automatic filing |
 | `openspec/` | goals and conventions ([`project.md`](../openspec/project.md)), and one folder per change with why, how and what it has to do |
 | `wiki/` | the pages of the [wiki](https://github.com/RayvenClaw/whitepaper/wiki), see [below](#the-wiki) |
 | `compat-exceptions.md` | where the API differs from paperless-ngx on purpose |
@@ -73,6 +73,30 @@ WHITEPAPER_E2E_URL=http://… WHITEPAPER_E2E_PASSWORD=… cargo test -p whitepap
 ```
 
 The last comparison with a real paperless-ngx is in [compat-exceptions.md](../compat-exceptions.md#verified-against-a-real-paperless-ngx-360).
+
+## How well it files
+
+`scripts/bench_filing.py` measures automatic filing from outside, so that versions can be compared. It needs Python 3 and Linux, downloads real, public documents once (about 330 MB, checked
+against checksums; they never become part of the repository), and starts each program with an empty archive:
+
+```sh
+scripts/bench_filing.py before=path/to/old/whitepaper after=target/debug/whitepaper
+```
+
+| Documents filed before | What is measured | 1.3.1 | now |
+|---|---|---|---|
+| 407 scanned receipts | the shop, if it is known: right / wrong | 100 / 0 % | 99 / 1 % |
+| | a shop nobody has made yet: given a wrong one | 100 % | 10 % |
+| | the date: right | 59 % | 100 % |
+| 300 German news articles | which of nine sections: right / wrong | 69 / 30 % | 60 / 19 % |
+| 2000 German news articles | the same | 74 / 25 % | 70 / 13 % |
+| 1500 English messages, up to 15 of 90 subjects | tags: right of those given / found of all | 55 / 87 % | 87 / 81 % |
+| all | processor time for a new text document | 31 to 36 ms | 13 to 16 ms |
+
+News articles are harder to tell apart than letters. The numbers move by a point or two from run to run, as several documents are taken in at once. The documents are split by a checksum of
+their names: improve things with `--part dev`, and use `--part test` (the default) only for the result.
+
+`whitepaper evaluate` does the like with the documents of an archive.
 
 ## The wiki
 

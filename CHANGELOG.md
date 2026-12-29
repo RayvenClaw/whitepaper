@@ -11,11 +11,15 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 - The same goes for document types, from three documents on. Tags and storage paths without a rule are suggested on the page of a document.
 - A company nobody has made a correspondent of yet is suggested on the page of a document: one click makes it and chooses it.
 - *Fill in what is missing* for selected documents gives them the correspondent, type, storage path and tags that fit. What you chose stays.
+- `whitepaper evaluate` measures how well documents are filed by themselves, with your own ones: it learns from the older ones and files the newest as if they had just arrived.
 
 ### Changed
 
 - *Auto* is much better at tags, types and storage paths. It tries out for each label how sure it has to be, and gives none it cannot tell; it also looks at who a document is from.
-  In a test with 300 made-up documents it found 95 % of the types instead of 30 %.
+  Measured with [real public documents](docs/development.md#how-well-it-files) instead of made-up ones: of the tags it gives 87 % are right instead of 55 %, and it gives a wrong
+  type a third to a half less often, for which it leaves some open that it guessed before.
+- Many more ways to write a date are read: `23-06-2018`, `15/07/18`, `05-JAN-2017`, `15 JUN 18`, `12/31/2016`. On scanned receipts the date is now right on all instead of 59 %.
+- Text files take less than half the work to take in: their little preview is packed in another way.
 - It learns within a minute instead of five after something was filed, and not again when only a title or a note was changed. A large archive no longer keeps it busy all the time.
 - The date of a new document is the one called so, such as "Rechnungsdatum", and no longer a birthday or the date of an order that comes before it.
 - Taking in a large file needs less memory: the server kept two copies of it, and now one.

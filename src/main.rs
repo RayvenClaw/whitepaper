@@ -18,6 +18,7 @@ mod crops;
 mod db;
 mod enc;
 mod error;
+mod evaluate;
 mod files;
 mod filing;
 mod import;
@@ -136,6 +137,11 @@ enum Cmd {
     },
     /// Rebuild the full-text index
     Reindex,
+    /// Measure how well documents are filed by themselves, with your own ones
+    ///
+    /// Learns from the older documents, files the newest fifth as if they had just arrived, and compares that with how they
+    /// are filed. Changes nothing, and nothing leaves this machine.
+    Evaluate,
     /// List or remove phones that signed in with a key of their own (mutual TLS)
     Phone {
         #[command(subcommand)]
@@ -461,6 +467,7 @@ async fn main() -> Result<()> {
                 to.display()
             );
         }
+        Cmd::Evaluate => println!("{}", evaluate::run(&state_from_env().await?).await?),
         Cmd::Reindex => {
             let st = state_from_env().await?;
             println!(

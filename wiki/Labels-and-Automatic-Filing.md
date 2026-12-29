@@ -51,11 +51,12 @@ If the sender is not among your correspondents yet, the page of the document sug
 
 Labels set to **Auto** are found by the words of a document and by who it is from, as learned from the documents that have the label already. It runs on your own computer, and learns within a minute or a few after you filed something.
 
-* It needs examples: at least three documents with the label, and three without. Only [correspondents](#correspondents-found-by-themselves) are also found by their name.
+* It needs examples: at least three documents with a tag, two with a type or storage path, and some others. Only [correspondents](#correspondents-found-by-themselves) are also found by their name.
 * It tries out on your own documents how sure it has to be. A label it cannot tell is not given at all.
 * It learns only from documents that left the [inbox](Inbox-and-Deadlines), so that it does not learn its own mistakes.
 * **Rules count more than guesses.** If a rule names a type, the guess is not used.
 * **System** (for administrators) says whether it has learned something yet.
+* **How good is it with your documents?** `docker compose exec whitepaper whitepaper evaluate` learns from the older ones, files the newest as if they had just arrived, and says how many were right. It changes nothing.
 
 What happens with labels that have **no rule**:
 
