@@ -46,3 +46,4 @@
 - [x] 8.2 Changes run to their end without the one who asked; verify: API test that hangs up halfway
 - [x] 8.3 A crash loses and doubles no document: files have both names until the database knows the new one, and a task knows its document with it; verify: unit test, API test
 - [x] 8.4 Changes to the pages of one document one after the other, and names that are never given twice; verify: API test with two turns at once, unit test with 10 000 files
+- [x] 8.5 The cookie is prolonged with the session, accounts are saved field by field and made completely or not at all; verify: API tests, test of the app's screens

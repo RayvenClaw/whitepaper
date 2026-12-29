@@ -411,6 +411,14 @@ impl Ctl {
                         if !root {
                             m.remove("is_superuser");
                         }
+                        // what somebody else changed meanwhile stays
+                        if id.is_some() {
+                            m.retain(|k, v| match k.as_str() {
+                                "user_permissions" => words(&before[k]) != words(v),
+                                "groups" => ints(&before[k]) != ints(v),
+                                _ => before[k] != *v,
+                            });
+                        }
                     }
                     if o.text("username").trim().is_empty() {
                         return c.complain(o, "It needs a username.");

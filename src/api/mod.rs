@@ -1199,6 +1199,9 @@ mod tests {
             "{set}"
         );
         let ck = cookie_of(&h);
+        // whoever comes back often stays signed in: opening the web UI prolongs the cookie as well
+        let (_, again, _) = raw(&app, "GET", "/api/ui_settings/", &[("cookie", &ck)], None).await;
+        assert_eq!(again[header::SET_COOKIE].to_str().unwrap(), set);
         // reads work with the cookie alone
         assert_eq!(
             raw(&app, "GET", "/api/tags/", &[("cookie", &ck)], None)
@@ -1664,6 +1667,34 @@ mod tests {
             String::from_utf8_lossy(&b)
                 .contains("File type application/octet-stream not supported")
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_account_is_there_as_wanted_or_not_at_all() {
+        let (app, _st, _d) = app().await;
+        let t = login(&app).await;
+        let new = |groups: Value| json!({"username": "eva", "password": "long-enough-1", "groups": groups});
+        let (s, _, j) = call(
+            &app,
+            "POST",
+            "/api/users/",
+            Some(&t),
+            Some(new(json!([77]))),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
+        // the name is still free
+        let (s, _, j) = call(
+            &app,
+            "POST",
+            "/api/users/",
+            Some(&t),
+            Some(new(json!([]))),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{j}");
     }
 
     #[tokio::test]

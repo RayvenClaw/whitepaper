@@ -1,5 +1,6 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, type Group, type Page, type User } from "../api";
+import { changes } from "../changes";
 import { useOnce } from "../repeat";
 import { can, me } from "../session";
 import { attempt, errMsg, Head, Modal, toast } from "../ui";
@@ -126,7 +127,8 @@ export default function Admin() {
       const { preset: _, inherited_permissions: __, ...body } = edit;
       await api(edit.id ? `/api/users/${edit.id}/` : "/api/users/", {
         method: edit.id ? "PATCH" : "POST",
-        json: body,
+        // what somebody else changed meanwhile stays
+        json: before ? changes<Partial<User>>({ ...before, password: "" } as Partial<User>, body) : body,
       });
       setEdit(null);
       load();

@@ -412,7 +412,10 @@ pub async fn create_session(
 }
 
 fn cookie(parts: &Parts, name: &str) -> Option<String> {
-    let raw = parts.headers.get(header::COOKIE)?.to_str().ok()?;
+    cookie_in(&parts.headers, name)
+}
+pub fn cookie_in(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     raw.split(';')
         .filter_map(|c| c.trim().split_once('='))
         .find(|(k, _)| *k == name)
