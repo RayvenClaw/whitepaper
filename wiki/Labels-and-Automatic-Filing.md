@@ -31,16 +31,30 @@ Each tag, correspondent, type and storage path can be given to new documents by 
 * A pattern has at most 256 characters.
 * Rules apply to *new* documents. On older ones they show up as suggestions on the document's page.
 
+## Correspondents: found by themselves
+
+A new correspondent needs no rule. It is set to **Auto**, and a new document gets it if
+
+* its **name** is in the text. "City Power Ltd" is also found as "CITY POWER" or in `www.citypower.example`. Or
+* the document has what **its other documents have in common**, such as an address or a customer number. This works from two documents on, also if you call it "Landlord" and that is written nowhere.
+
+If nobody fits well enough, the document gets no correspondent. Make the correspondent once, and the next letter finds it.
+
+* A name next to an IBAN does not count: that is only the bank the money goes to.
+* A name that is in many letters of others, such as your own, stops counting once you have filed some of those.
+* Names of one or two letters are not looked for. Two documents from that sender help, or a rule.
+* If you do not want it for a correspondent, choose **None**. One with a rule is given by that rule only.
+
 ## Auto: learning from your archive
 
-Labels set to **Auto** are guessed from the text, by comparing it with documents that have the label already. It runs on your own computer, and learns anew in the background when something changed.
+Tags, types and storage paths set to **Auto** are guessed from the text, by comparing it with documents that have the label already. It runs on your own computer, and learns anew in the background when something changed.
 
-* It needs examples. Give the label to several documents by hand first.
+* It needs examples. Give the label to several documents by hand first. Only [correspondents](#correspondents-found-by-themselves) are also found by their name.
 * It learns only from documents that left the [inbox](Inbox-and-Deadlines), so that it does not learn its own mistakes.
 * **Rules count more than guesses.** If a rule names a correspondent, the guess is not used.
 * **System** (for administrators) says whether it has learned something yet.
 
-A correspondent whose name is on every letter is best caught with *Exact*. *Auto* is good for what cannot be told from one word, such as types.
+*Auto* is good for what cannot be told from one word, such as types.
 
 ## Custom fields
 

@@ -2023,12 +2023,16 @@ mod tests {
     #[tokio::test]
     async fn of_several_rules_that_match_the_first_by_name_counts() {
         let (_app, st, _d) = app().await;
-        crate::sql::query("INSERT INTO correspondents (id, name, \"match\", matching_algorithm, is_insensitive) VALUES (1, 'Power', 'power', 1, 1), (2, 'Bank', 'bank', 1, 1), (3, 'Zoo', 'zoo', 1, 1)")
+        crate::sql::query("INSERT INTO correspondents (id, name, \"match\", matching_algorithm, is_insensitive) VALUES (1, 'Power', 'power', 1, 1), (2, 'Bank', 'bank', 1, 1), (3, 'Zoo', 'zoo', 1, 1), (4, 'Huber Bau GmbH', '', 1, 1), (5, 'Maier Bau', '', 0, 1)")
             .execute(&st.pool).await.unwrap();
         for (text, who) in [
             ("the power of the bank", Some(2)),
             ("power and zoo", Some(1)),
             ("something else", None),
+            // without a rule by the name, unless that is not wanted
+            ("HUBER BAU, your bill", Some(4)),
+            ("Huber Bau has a bank", Some(2)),
+            ("Maier Bau, your bill", None),
         ] {
             let a = crate::ingest::assign(&st, text).await.unwrap();
             assert_eq!(a.correspondent, who, "{text}");

@@ -35,6 +35,7 @@ const ALGORITHMS: [&str; 7] = [
     "Fuzzy",
     "Auto",
 ];
+const AUTO: i64 = 6;
 /// Colours to choose from; any other can be typed.
 const TONES: [&str; 14] = [
     "#a6cee3", "#1f78b4", "#b2df8a", "#33a02c", "#fb9a99", "#e31a1c", "#fdbf6f", "#ff7f00",
@@ -79,6 +80,16 @@ pub(super) fn swatches(key: &str, tones: &[&str], names: &[&str], at: i32) -> Ce
 
 fn type_name(t: &str) -> &str {
     FIELD_TYPES.iter().find(|(k, _)| *k == t).map_or(t, |f| f.1)
+}
+
+/// How the server gives it to new documents. A correspondent without a rule is found by itself; other labels are not.
+fn how_of(kind: &str, v: &Value) -> i64 {
+    let how = v["matching_algorithm"].as_i64().unwrap_or(1);
+    match (how, s(v, "match").trim()) {
+        (0 | AUTO, _) => how,
+        (_, "") if kind == "correspondents" => AUTO,
+        _ => how,
+    }
 }
 
 impl Ctl {
@@ -182,7 +193,7 @@ impl Ctl {
                     .iter()
                     .filter(|(_, v)| o.wanted(s(v, "name")))
                     .map(|(id, v)| {
-                        let how = v["matching_algorithm"].as_i64().unwrap_or(0) as usize;
+                        let how = how_of(kind, v) as usize;
                         let rule = match (how, s(v, "match")) {
                             (6, _) => "found by itself".into(),
                             // a rule that looks for words is none without them
@@ -246,7 +257,7 @@ impl Ctl {
             .form(move |_| {
                 json!({"name": s(&e, "name"), "color": e["color"].as_str().unwrap_or(TONES[0]),
                     "is_inbox_tag": e["is_inbox_tag"] == true, "path": s(&e, "path"),
-                    "matching_algorithm": e["matching_algorithm"].as_i64().unwrap_or(1),
+                    "matching_algorithm": how_of(kind, &e),
                     "match": s(&e, "match"), "is_insensitive": e["is_insensitive"] != false})
             })
             .view(move |c, o| {
@@ -285,7 +296,11 @@ impl Ctl {
                 )];
                 match how {
                     0 => {}
-                    6 => m.push(note("Learns from the documents that have it already.")),
+                    6 => m.push(note(if kind == "correspondents" {
+                        "Found by its name in the text, and by what the documents that have it already have in common."
+                    } else {
+                        "Learns from the documents that have it already."
+                    })),
                     _ => {
                         m.push(exact(o, "match", "Text to look for in new documents", ""));
                         m.push(toggle(
