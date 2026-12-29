@@ -82,12 +82,13 @@ fn type_name(t: &str) -> &str {
     FIELD_TYPES.iter().find(|(k, _)| *k == t).map_or(t, |f| f.1)
 }
 
-/// How the server gives it to new documents. A correspondent without a rule is found by itself; other labels are not.
+/// How the server gives it to new documents. Correspondents and types without a rule are found by themselves; other labels
+/// are not.
 fn how_of(kind: &str, v: &Value) -> i64 {
     let how = v["matching_algorithm"].as_i64().unwrap_or(1);
     match (how, s(v, "match").trim()) {
         (0 | AUTO, _) => how,
-        (_, "") if kind == "correspondents" => AUTO,
+        (_, "") if kind == "correspondents" || kind == "document_types" => AUTO,
         _ => how,
     }
 }
@@ -299,7 +300,7 @@ impl Ctl {
                     6 => m.push(note(if kind == "correspondents" {
                         "Found by its name in the text, and by what the documents that have it already have in common."
                     } else {
-                        "Learns from the documents that have it already."
+                        "Learns from the documents that have it already, from three on."
                     })),
                     _ => {
                         m.push(exact(o, "match", "Text to look for in new documents", ""));

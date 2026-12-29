@@ -2034,9 +2034,82 @@ mod tests {
             ("Huber Bau has a bank", Some(2)),
             ("Maier Bau, your bill", None),
         ] {
-            let a = crate::ingest::assign(&st, text).await.unwrap();
+            let a = crate::filing::assign(&st, text, None).await.unwrap();
             assert_eq!(a.correspondent, who, "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn what_is_missing_is_filled_in_and_what_was_chosen_stays() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        let run = async |sql: &str| {
+            crate::sql::query(sql).execute(&st.pool).await.unwrap();
+        };
+        run("INSERT INTO correspondents (id, name) VALUES (1, 'Huber Bau GmbH'), (2, 'Somebody else')").await;
+        run("INSERT INTO document_types (id, name, \"match\") VALUES (1, 'Bill', 'invoice')").await;
+        run("INSERT INTO tags (id, name, \"match\", owner_id, is_inbox_tag) VALUES (1, 'Roof', 'roof', NULL, 0), (2, 'Hidden', 'roof', 1, 0), (3, 'Inbox', '', NULL, 1)").await;
+        for (id, text) in [
+            (1, "HUBER BAU\nInvoice for a roof"),
+            (2, "Huber Bau\nInvoice"),
+            (3, "Nothing known"),
+            (4, "Maier Dach GmbH\nLinz"),
+        ] {
+            document(&st, id, None, "text/plain", text).await;
+        }
+        run("UPDATE documents SET correspondent_id = 2 WHERE id = 2").await;
+        let (_, ann) = account(
+            &app,
+            &t,
+            "ann",
+            json!([
+                "view_document",
+                "change_document",
+                "view_tag",
+                "view_correspondent",
+                "view_documenttype"
+            ]),
+        )
+        .await;
+        let fill = async |who: &str| {
+            let b = json!({"documents": [1, 2, 3], "method": "fill_in", "parameters": {}});
+            let u = "/api/documents/bulk_edit/";
+            let (s, _, j) = call(&app, "POST", u, Some(who), Some(b), None).await;
+            assert_eq!(s, StatusCode::OK, "{j}");
+            j["affected_documents"].clone()
+        };
+        assert_eq!(fill(&ann).await, json!([1, 2]));
+        let get = async |u: &str, who: &str| call(&app, "GET", u, Some(who), None, None).await.2;
+        let d = get("/api/documents/1/", &t).await;
+        assert_eq!(
+            (&d["correspondent"], &d["document_type"], &d["tags"]),
+            (&json!(1), &json!(1), &json!([1])),
+            "neither a tag one does not see, nor the inbox"
+        );
+        let d = get("/api/documents/2/", &t).await;
+        assert_eq!(
+            (&d["correspondent"], &d["document_type"]),
+            (&json!(2), &json!(1))
+        );
+        assert_eq!(fill(&ann).await, json!([]), "nothing is left to do");
+
+        // somebody new
+        let u = "/api/documents/4/suggestions/";
+        assert_eq!(get(u, &t).await["new_correspondent"], "Maier Dach GmbH");
+        assert_eq!(get(u, &ann).await["new_correspondent"], Value::Null);
+        run("INSERT INTO correspondents (id, name) VALUES (5, 'maier dach gmbh')").await;
+        let j = get(u, &t).await;
+        assert_eq!(
+            (&j["new_correspondent"], &j["correspondents"]),
+            (&Value::Null, &json!([5]))
+        );
+        run("UPDATE correspondents SET matching_algorithm = 0 WHERE id = 5").await;
+        let j = get(u, &t).await;
+        assert_eq!(
+            (&j["new_correspondent"], &j["correspondents"]),
+            (&Value::Null, &json!([])),
+            "it is there, and not to be found by itself"
+        );
     }
 
     #[tokio::test]

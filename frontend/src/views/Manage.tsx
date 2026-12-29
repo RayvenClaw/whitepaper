@@ -56,10 +56,12 @@ const ALGO = ["None", "Any word", "All words", "Exact", "Regular expression", "F
 
 const NONE = 0;
 const AUTO = 6;
-/** How the server gives it to new documents. A rule without words is none, and a correspondent without a rule is found by itself. */
+/** These are found by themselves unless somebody says otherwise. A document has one of each, so a wrong one is easily seen. */
+const ITSELF = ["correspondents", "document_types"];
+/** How the server gives it to new documents. A rule without words is none. */
 const howOf = (kind: string, { match, matching_algorithm: how }: Pick<Entity, "match" | "matching_algorithm">) => {
   if (how === NONE || how === AUTO || match.trim()) return how;
-  return kind === "correspondents" ? AUTO : NONE;
+  return ITSELF.includes(kind) ? AUTO : NONE;
 };
 
 /** `list` comes sorted by name. */
@@ -451,7 +453,7 @@ export default function Manage({ part }: { part?: string }) {
                 setEdit({
                   name: "",
                   match: "",
-                  matching_algorithm: kind.key === "correspondents" ? AUTO : 1,
+                  matching_algorithm: ITSELF.includes(kind.key) ? AUTO : 1,
                   is_insensitive: true,
                   ...(kind.key === "tags" && { color: "#a6cee3" }),
                 })
@@ -503,7 +505,7 @@ export default function Manage({ part }: { part?: string }) {
                       <button
                         onClick={() => {
                           setWas(e);
-                          setEdit(kind.key === "correspondents" ? { ...e, matching_algorithm: howOf(kind.key, e) } : e);
+                          setEdit(ITSELF.includes(kind.key) ? { ...e, matching_algorithm: howOf(kind.key, e) } : e);
                         }}
                       >
                         Edit
@@ -578,7 +580,7 @@ export default function Manage({ part }: { part?: string }) {
               <p class="muted">
                 {kind.key === "correspondents"
                   ? "Found by its name in the text, and by what the documents that have it already have in common."
-                  : "Learns from the documents that have it already."}
+                  : "Learns from the documents that have it already, from three on."}
               </p>
             ) : (
               edit.matching_algorithm !== 0 && (

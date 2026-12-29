@@ -271,7 +271,9 @@ export default function DocDetail({ id }: { id: number }) {
     });
   const newEntity = async (kind: "tags" | "correspondents" | "document_types") => {
     const name = prompt("Name");
-    if (!name) return;
+    if (name) await createEntity(kind, name);
+  };
+  const createEntity = async (kind: "tags" | "correspondents" | "document_types", name: string) => {
     try {
       const e = await api<{ id: number }>(`/api/${kind}/`, { method: "POST", json: { name } });
       await loadEntities();
@@ -387,6 +389,7 @@ export default function DocDetail({ id }: { id: number }) {
               form={form}
               onTag={(t) => setForm((cur) => ({ ...cur, tags: [...(cur.tags ?? []), t] }))}
               onSet={set}
+              onNew={(name) => createEntity("correspondents", name)}
             />
           )}
           <form
@@ -636,6 +639,8 @@ interface Suggested {
   document_types: number[];
   storage_paths: number[];
   dates: string[];
+  /** A company in the text that is no correspondent yet. */
+  new_correspondent?: string | null;
 }
 /** What the matching rules and the classifier read from the text, as far as the form does not say it already. */
 function Suggestions({
@@ -643,11 +648,13 @@ function Suggestions({
   form,
   onTag,
   onSet,
+  onNew,
 }: {
   id: number;
   form: Partial<Doc>;
   onTag: (id: number) => void;
   onSet: <K extends keyof Doc>(k: K, v: Doc[K]) => void;
+  onNew: (correspondent: string) => void;
 }) {
   const [s, setS] = useState<Suggested>();
   useEffect(() => {
@@ -657,6 +664,7 @@ function Suggestions({
   }, []);
   if (!s) return null;
   const known = (list: { id: number }[], x: number) => list.some((e) => e.id === x);
+  const named = (n: string) => correspondents.value.some((e) => e.name.toLowerCase() === n.toLowerCase());
   const chips: [string, () => void][] = [
     ...s.tags
       .filter((t) => !form.tags?.includes(t) && known(tags.value, t))
@@ -667,6 +675,9 @@ function Suggestions({
         `Correspondent: ${nameOf(correspondents.value, x)}`,
         () => onSet("correspondent", x),
       ]),
+    ...(s.new_correspondent && !form.correspondent && !named(s.new_correspondent)
+      ? [s.new_correspondent].map((n): [string, () => void] => [`New correspondent: ${n}`, () => onNew(n)])
+      : []),
     ...s.document_types
       .filter((x) => x !== form.document_type && known(docTypes.value, x))
       .map((x): [string, () => void] => [`Type: ${nameOf(docTypes.value, x)}`, () => onSet("document_type", x)]),

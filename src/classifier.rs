@@ -1,35 +1,34 @@
-//! Pure-Rust "auto" matching classifier: TF-IDF features + multinomial naive Bayes.
-//! No external ML runtime. The trained model is persisted in SQLite and retrained in the background.
+//! What the archive teaches about labels: who a document is from (`sender.rs`), and its tags, type and storage path by its
+//! words and its sender (`learn.rs`). The model is kept in SQLite and trained again in the background.
+use crate::learn::{self, Features, Label};
 use crate::sender::{self, Names, Sender};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Serialize, Deserialize, Default, Clone)]
-struct Nb {
-    classes: Vec<i64>,
-    log_prior: Vec<f32>,
-    log_like: Vec<Vec<f32>>,
-}
-
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(default)]
 pub struct Model {
+    /// The words that say something about a label, and senders as `sender 12`.
     vocab: HashMap<String, u32>,
     idf: Vec<f32>,
-    dtype: Option<Nb>,
-    spath: Option<Nb>,
-    tags: Vec<(i64, Nb)>,
-    /// Missing in what older versions stored, which is used until it is trained again.
-    #[serde(default)]
-    senders: Vec<Sender>,
+    types: Vec<Label>,
+    paths: Vec<Label>,
+    tags: Vec<Label>,
+    pub senders: Vec<Sender>,
     pub fingerprint: String,
 }
 
-static MODEL: OnceLock<RwLock<Option<Arc<Model>>>> = OnceLock::new();
-fn slot() -> &'static RwLock<Option<Arc<Model>>> {
-    MODEL.get_or_init(|| RwLock::new(None))
+static MODEL: OnceLock<RwLock<Arc<Model>>> = OnceLock::new();
+fn slot() -> &'static RwLock<Arc<Model>> {
+    MODEL.get_or_init(Default::default)
+}
+
+/// What was learned last.
+pub fn model() -> Arc<Model> {
+    slot().read().unwrap().clone()
 }
 
 /// Characters of a document that are looked at.
@@ -57,8 +56,8 @@ struct Sample {
     from: Option<i64>,
     /// The correspondents whose names are in the text.
     named: Vec<i64>,
-    dtype: i64,
-    spath: i64,
+    dtype: Option<i64>,
+    spath: Option<i64>,
     tags: Vec<i64>,
 }
 
@@ -88,96 +87,98 @@ impl Words {
     }
 }
 
-/// `labels` has the class of each document in `feats`.
-fn train_nb(feats: &[Vec<(u32, f32)>], labels: &[i64], vocab: usize) -> Option<Nb> {
-    let mut classes = labels.to_vec();
-    classes.sort_unstable();
-    classes.dedup();
-    if classes.len() < 2 {
-        return None;
-    }
-    let mut sums = vec![vec![1.0f32; vocab]; classes.len()]; // Laplace smoothing
-    let mut counts = vec![0f32; classes.len()];
-    for (feat, label) in feats.iter().zip(labels) {
-        let ci = classes.binary_search(label).unwrap();
-        counts[ci] += 1.0;
-        for (i, v) in feat {
-            sums[ci][*i as usize] += *v;
-        }
-    }
-    let total: f32 = counts.iter().sum();
-    let log_like = sums
-        .into_iter()
-        .map(|s| {
-            let t: f32 = s.iter().sum();
-            s.into_iter().map(|x| (x / t).ln()).collect()
-        })
-        .collect();
-    Some(Nb {
-        log_prior: counts.iter().map(|c| (c / total).ln()).collect(),
-        log_like,
-        classes,
+/// How much it counts who a document is from, beside all its words together.
+const FROM: f32 = 0.5;
+
+fn from_word(sender: i64) -> String {
+    // a space is in no word
+    format!("sender {sender}")
+}
+
+/// How often a word occurs, how rare it is, and in how many different words. So a long document does not count more.
+fn weight(count: f32, idf: f32, different: usize) -> f32 {
+    (1.0 + count.ln()) * idf / (9.0 * different as f32).sqrt()
+}
+
+/// Labels something is learned about: those set to "Auto", and those nobody gave a rule. "None" is a decision, and what is
+/// in the inbox is no subject.
+const LEARNABLE: &str =
+    "(matching_algorithm = 6 OR matching_algorithm BETWEEN 1 AND 5 AND trim(\"match\") = '')";
+
+async fn learnable(pool: &crate::sql::Pool, table: &str) -> Result<Vec<(i64, String)>> {
+    let no_inbox = if table == "tags" {
+        "AND is_inbox_tag = 0"
+    } else {
+        ""
+    };
+    crate::sql::query_as(format!(
+        "SELECT id, name FROM {table} WHERE {LEARNABLE} {no_inbox} ORDER BY id"
+    ))
+    .fetch_all(pool)
+    .await
+}
+
+struct Labels {
+    correspondents: Vec<(i64, String)>,
+    types: Vec<i64>,
+    paths: Vec<i64>,
+    tags: Vec<i64>,
+}
+
+async fn labels(pool: &crate::sql::Pool) -> Result<Labels> {
+    let ids = async |table| -> Result<Vec<i64>> {
+        let l = learnable(pool, table).await?;
+        Ok(l.into_iter().map(|(id, _)| id).collect())
+    };
+    Ok(Labels {
+        correspondents: learnable(pool, "correspondents").await?,
+        types: ids("document_types").await?,
+        paths: ids("storage_paths").await?,
+        tags: ids("tags").await?,
     })
 }
 
-fn predict_nb(nb: &Nb, feat: &[(u32, f32)]) -> Option<(i64, f32)> {
-    let scores: Vec<f32> = nb
-        .classes
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
-            nb.log_prior[i]
-                + feat
-                    .iter()
-                    .map(|(j, v)| v * nb.log_like[i][*j as usize])
-                    .sum::<f32>()
-        })
-        .collect();
-    let max = scores.iter().cloned().fold(f32::MIN, f32::max);
-    let exps: Vec<f32> = scores.iter().map(|s| (s - max).exp()).collect();
-    let sum: f32 = exps.iter().sum();
-    let (bi, _) = scores
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())?;
-    Some((nb.classes[bi], exps[bi] / sum))
-}
-
-fn featurize(m: &Model, text: &str) -> Vec<(u32, f32)> {
-    let mut tf: HashMap<u32, f32> = HashMap::new();
-    let end = text.char_indices().nth(READ).map_or(text.len(), |(i, _)| i);
-    for w in tokenize(&text[..end]) {
-        if let Some(i) = m.vocab.get(&w) {
-            *tf.entry(*i).or_default() += 1.0;
+/// Changes when there is something else to learn: other documents, texts, labels or names. A new title or note is nothing.
+async fn fingerprint(pool: &crate::sql::Pool, l: &Labels) -> Result<String> {
+    let mut h = Sha256::new();
+    // the 2 says how it is learned
+    h.update(serde_json::to_vec(&(
+        2,
+        &l.correspondents,
+        &l.types,
+        &l.paths,
+        &l.tags,
+    ))?);
+    /// Its id, correspondent, type and storage path, and how long its text is.
+    type Filed = (i64, Option<i64>, Option<i64>, Option<i64>, i64);
+    let docs: Vec<Filed> = crate::sql::query_as(format!(
+        "SELECT d.id, d.correspondent_id, d.document_type_id, d.storage_path_id, octet_length(d.content) FROM documents d WHERE {LEARNED} ORDER BY d.id"
+    ))
+    .fetch_all(pool)
+    .await?;
+    for d in &docs {
+        for n in [
+            d.0,
+            d.1.unwrap_or(-1),
+            d.2.unwrap_or(-1),
+            d.3.unwrap_or(-1),
+            d.4,
+        ] {
+            h.update(n.to_le_bytes());
         }
     }
-    tf.into_iter()
-        .map(|(i, c)| (i, (1.0 + c.ln()) * m.idf[i as usize]))
-        .collect()
-}
-
-async fn count_auto(pool: &crate::sql::Pool) -> Result<i64> {
-    crate::sql::scalar(format!("SELECT (SELECT count(*) FROM tags WHERE matching_algorithm = 6) + (SELECT count(*) FROM correspondents WHERE {AUTO_CORRESPONDENT}) + (SELECT count(*) FROM document_types WHERE matching_algorithm = 6) + (SELECT count(*) FROM storage_paths WHERE matching_algorithm = 6)"))
-        .fetch_one(pool)
-        .await
-}
-
-pub async fn fingerprint(pool: &crate::sql::Pool) -> Result<String> {
-    let r = crate::sql::query(format!(
-        "SELECT count(*) AS n, coalesce(max(d.modified),'') AS m FROM documents d WHERE {LEARNED}"
-    ))
-    .fetch_one(pool)
+    let tags: Vec<(i64, i64)> = crate::sql::query_as(
+        "SELECT document_id, tag_id FROM document_tags ORDER BY document_id, tag_id",
+    )
+    .fetch_all(pool)
     .await?;
-    let auto = count_auto(pool).await?;
-    // names are learned about, too
-    let names = serde_json::to_vec(&auto_correspondents(pool).await?)?;
-    Ok(format!(
-        "{}:{}:{}:{}",
-        r.get::<i64, _>("n"),
-        r.get::<String, _>("m"),
-        auto,
-        crate::enc::hex(Sha256::digest(names))
-    ))
+    for (d, t) in tags {
+        if docs.binary_search_by_key(&d, |d| d.0).is_ok() {
+            h.update(d.to_le_bytes());
+            h.update(t.to_le_bytes());
+        }
+    }
+    Ok(crate::enc::hex(h.finalize()))
 }
 
 pub async fn load(pool: &crate::sql::Pool) -> Result<()> {
@@ -187,44 +188,28 @@ pub async fn load(pool: &crate::sql::Pool) -> Result<()> {
             .await?
         && let Ok(m) = serde_json::from_slice::<Model>(&blob)
     {
-        *slot().write().unwrap() = Some(Arc::new(m));
+        *slot().write().unwrap() = Arc::new(m);
     }
     Ok(())
 }
 
-/// Train when AUTO entities exist and the data changed since the last training.
+/// Train when there are labels to learn about and something changed since the last time.
 pub async fn maybe_train(pool: &crate::sql::Pool) -> Result<bool> {
-    let auto_exists = count_auto(pool).await?;
-    if auto_exists == 0 {
-        return Ok(false);
-    }
-    let fp = fingerprint(pool).await?;
-    if slot()
-        .read()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|m| m.fingerprint == fp)
+    let l = labels(pool).await?;
+    if l.correspondents.is_empty() && l.types.is_empty() && l.paths.is_empty() && l.tags.is_empty()
     {
         return Ok(false);
     }
-    let model = train(pool, fp).await?;
+    let fp = fingerprint(pool, &l).await?;
+    if model().fingerprint == fp {
+        return Ok(false);
+    }
+    let model = train(pool, l, fp).await?;
     let blob = serde_json::to_vec(&model)?;
     crate::sql::query("INSERT INTO classifier_model (id, trained, model) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET trained = excluded.trained, model = excluded.model")
         .bind(crate::sql::now()).bind(blob).execute(pool).await?;
-    *slot().write().unwrap() = Some(Arc::new(model));
+    *slot().write().unwrap() = Arc::new(model);
     Ok(true)
-}
-
-/// Correspondents that are found by themselves: those set to "Auto", and those nobody gave a rule. "None" is a decision.
-pub const AUTO_CORRESPONDENT: &str =
-    "(matching_algorithm = 6 OR matching_algorithm BETWEEN 1 AND 5 AND trim(\"match\") = '')";
-
-pub async fn auto_correspondents(pool: &crate::sql::Pool) -> Result<Vec<(i64, String)>> {
-    crate::sql::query_as(format!(
-        "SELECT id, name FROM correspondents WHERE {AUTO_CORRESPONDENT} ORDER BY id"
-    ))
-    .fetch_all(pool)
-    .await
 }
 
 /// What the letters of each correspondent have in common. Those without one say nothing: nobody may have got to them yet.
@@ -271,24 +256,10 @@ fn learn_senders(names: &[(i64, String)], words: &Words, samples: &[Sample]) -> 
         .collect()
 }
 
-async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
-    let auto_ids = |table: &'static str| {
-        let pool = pool.clone();
-        async move {
-            crate::sql::scalar::<i64>(&format!(
-                "SELECT id FROM {table} WHERE matching_algorithm = 6"
-            ))
-            .fetch_all(&pool)
-            .await
-        }
-    };
-    let (at, as_, atag) = (
-        auto_ids("document_types").await?,
-        auto_ids("storage_paths").await?,
-        auto_ids("tags").await?,
-    );
-    let names = auto_correspondents(pool).await?;
-    let look = Arc::new(Names::new(names.iter().map(|(id, n)| (*id, n.as_str()))));
+async fn train(pool: &crate::sql::Pool, l: Labels, fp: String) -> Result<Model> {
+    let look = Arc::new(Names::new(
+        l.correspondents.iter().map(|(id, n)| (*id, n.as_str())),
+    ));
     let (mut words, mut samples) = (Words::default(), vec![]);
     let mut last = 0i64;
     loop {
@@ -311,9 +282,8 @@ async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
             tags.entry(d).or_default().push(t);
         }
         last = end;
-        let (at, as_, look) = (at.clone(), as_.clone(), look.clone());
+        let look = look.clone();
         (words, samples) = tokio::task::spawn_blocking(move || {
-            let lab = |v: Option<i64>, auto: &[i64]| v.filter(|x| auto.contains(x)).unwrap_or(-1);
             for r in rows {
                 let from: Option<i64> = r.get("correspondent_id");
                 samples.push(Sample {
@@ -321,8 +291,8 @@ async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
                     // only those that say who they are from teach anything about names
                     named: from.map_or(vec![], |_| look.found(r.get("content"))),
                     from,
-                    dtype: lab(r.get("document_type_id"), &at),
-                    spath: lab(r.get("storage_path_id"), &as_),
+                    dtype: r.get("document_type_id"),
+                    spath: r.get("storage_path_id"),
                     tags: tags.remove(&r.get("id")).unwrap_or_default(),
                 });
             }
@@ -330,124 +300,133 @@ async fn train(pool: &crate::sql::Pool, fp: String) -> Result<Model> {
         })
         .await?;
     }
-    let model = tokio::task::spawn_blocking(move || {
-        let mut samples: Vec<Sample> = samples;
-        let senders = learn_senders(&names, &words, &samples);
-        let n = samples.len() as f32;
-        let mut terms: Vec<(String, u32, u32)> = words
-            .numbers
-            .into_iter()
-            .map(|(w, i)| (w, i, words.documents[i as usize]))
-            .filter(|(_, _, d)| *d >= 2 && (*d as f32) <= 0.9 * n.max(2.0))
-            .collect();
-        terms.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
-        terms.truncate(4000);
-        let mut m = Model {
-            fingerprint: fp,
-            senders,
-            ..Default::default()
-        };
-        // from the number of a word to its place in the model
-        let mut place = vec![None; words.documents.len()];
-        for (i, (w, number, d)) in terms.into_iter().enumerate() {
-            m.vocab.insert(w, i as u32);
-            m.idf.push(((n + 1.0) / (d as f32 + 1.0)).ln() + 1.0);
-            place[number as usize] = Some(i as u32);
-        }
-        let feats: Vec<Vec<(u32, f32)>> = samples
-            .iter_mut()
-            .map(|s| {
-                std::mem::take(&mut s.counts)
-                    .into_iter()
-                    .filter_map(|(w, c)| {
-                        let i = place[w as usize]?;
-                        Some((i, (1.0 + c.ln()) * m.idf[i as usize]))
-                    })
-                    .collect()
-            })
-            .collect();
-        let v = m.vocab.len();
-        let build = |sel: &dyn Fn(&Sample) -> i64| -> Option<Nb> {
-            let labels: Vec<i64> = samples.iter().map(sel).collect();
-            train_nb(&feats, &labels, v)
-        };
-        if !at.is_empty() {
-            m.dtype = build(&|s| s.dtype);
-        }
-        if !as_.is_empty() {
-            m.spath = build(&|s| s.spath);
-        }
-        for t in &atag {
-            if let Some(nb) = build(&|s| s.tags.contains(t) as i64) {
-                m.tags.push((*t, nb));
-            }
-        }
-        m
-    })
-    .await?;
-    Ok(model)
+    Ok(tokio::task::spawn_blocking(move || learn_all(&l, words, samples, fp)).await?)
 }
 
+fn learn_all(l: &Labels, words: Words, mut samples: Vec<Sample>, fingerprint: String) -> Model {
+    let senders = learn_senders(&l.correspondents, &words, &samples);
+    let n = samples.len() as f32;
+    // what is in one document only, or in nearly all, says nothing
+    let mut idf: Vec<f32> = vec![];
+    let place: Vec<Option<u32>> = (words.documents.iter())
+        .map(|d| {
+            let d = *d as f32;
+            (d >= 2.0 && d <= 0.9 * n.max(2.0)).then(|| {
+                idf.push(((n + 1.0) / (d + 1.0)).ln() + 1.0);
+                idf.len() as u32 - 1
+            })
+        })
+        .collect();
+    // the senders come after the words
+    let mut from: HashMap<i64, u32> = HashMap::new();
+    let docs: Vec<Features> = samples
+        .iter_mut()
+        .map(|s| {
+            let counts = std::mem::take(&mut s.counts);
+            let different = counts.len();
+            let mut x: Features = counts
+                .into_iter()
+                .filter_map(|(w, c)| {
+                    let w = place[w as usize]?;
+                    Some((w, weight(c, idf[w as usize], different)))
+                })
+                .collect();
+            let next = (idf.len() + from.len()) as u32;
+            x.extend(s.from.map(|id| (*from.entry(id).or_insert(next), FROM)));
+            x.sort_unstable_by_key(|(w, _)| *w);
+            x
+        })
+        .collect();
+    let all = idf.len() + from.len();
+    // a document without a type may just not have got one yet; tags are many, and what is missing was left out
+    let one = |ids: &[i64], of: fn(&Sample) -> Option<i64>| -> Vec<Label> {
+        ids.iter()
+            .filter_map(|id| learn::learn(*id, &docs, all, |i| of(&samples[i]).map(|x| x == *id)))
+            .collect()
+    };
+    let mut types = one(&l.types, |s| s.dtype);
+    let mut paths = one(&l.paths, |s| s.spath);
+    let mut tags: Vec<Label> = (l.tags.iter())
+        .filter_map(|id| learn::learn(*id, &docs, all, |i| Some(samples[i].tags.contains(id))))
+        .collect();
+    // only what is needed is kept, in the same order: it is looked up by that
+    let every = || (types.iter().chain(&paths).chain(&tags)).flat_map(Label::words);
+    let kept: Vec<u32> = every().collect::<BTreeSet<_>>().into_iter().collect();
+    for l in types.iter_mut().chain(&mut paths).chain(&mut tags) {
+        l.renumber(&kept);
+    }
+    let words = (words.numbers.into_iter()).filter_map(|(w, n)| Some((w, place[n as usize]?)));
+    let vocab = words
+        .chain(from.iter().map(|(id, n)| (from_word(*id), *n)))
+        .filter_map(|(w, n)| Some((w, kept.binary_search(&n).ok()? as u32)))
+        .collect();
+    Model {
+        vocab,
+        idf: (kept.iter())
+            .map(|w| idf.get(*w as usize).copied().unwrap_or_default())
+            .collect(),
+        types,
+        paths,
+        tags,
+        senders,
+        fingerprint,
+    }
+}
+
+/// The labels that fit a document, the best first. Some of them may be gone since.
 #[derive(Default, Debug)]
-pub struct Prediction {
-    pub document_type: Option<i64>,
-    pub storage_path: Option<i64>,
+pub struct Fitting {
+    pub types: Vec<i64>,
+    pub paths: Vec<i64>,
     pub tags: Vec<i64>,
 }
 
-pub fn predict(text: &str) -> Prediction {
-    match slot().read().unwrap().clone() {
-        Some(m) => predict_with(&m, text),
-        None => Prediction::default(),
-    }
+/// The part of a text that is looked at.
+fn beginning(text: &str) -> &str {
+    &text[..text.char_indices().nth(READ).map_or(text.len(), |(i, _)| i)]
 }
 
-/// Who the document is from. The correspondents are asked for each time: one that was made a moment ago is found by its
-/// name, and one that is gone is not found any more.
-pub async fn sender_of(pool: &crate::sql::Pool, text: &str) -> Result<Option<i64>> {
-    let names = auto_correspondents(pool).await?;
-    if names.is_empty() {
-        return Ok(None);
-    }
-    let m = slot().read().unwrap().clone();
-    let text = text.to_string();
-    Ok(tokio::task::spawn_blocking(move || {
-        sender_with(m.as_ref().map_or(&[], |m| &m.senders), &names, &text)
-    })
-    .await?)
-}
-
-fn sender_with(known: &[Sender], names: &[(i64, String)], text: &str) -> Option<i64> {
-    let end = text.char_indices().nth(READ).map_or(text.len(), |(i, _)| i);
-    let text = &text[..end];
-    let known: Vec<&Sender> = known
-        .iter()
-        .filter(|s| names.iter().any(|(id, _)| *id == s.id))
-        .collect();
-    let named = Names::new(names.iter().map(|(id, n)| (*id, n.as_str()))).found(text);
-    sender::guess(&known, &named, &tokenize(text).collect())
-}
-
-fn predict_with(m: &Model, text: &str) -> Prediction {
-    let feat = featurize(m, text);
-    if feat.is_empty() {
-        return Prediction::default();
-    }
-    let pick = |nb: &Option<Nb>| {
-        nb.as_ref()
-            .and_then(|nb| predict_nb(nb, &feat))
-            .filter(|(c, p)| *c >= 0 && *p > 0.6)
-            .map(|(c, _)| c)
-    };
-    Prediction {
-        document_type: pick(&m.dtype),
-        storage_path: pick(&m.spath),
-        tags: m
-            .tags
+impl Model {
+    /// What fits the text of a document from this sender.
+    pub fn fitting(&self, text: &str, sender: Option<i64>) -> Fitting {
+        let mut counts: HashMap<String, f32> = HashMap::new();
+        for w in tokenize(beginning(text)) {
+            *counts.entry(w).or_default() += 1.0;
+        }
+        let different = counts.len();
+        let mut x: Features = counts
             .iter()
-            .filter(|(_, nb)| predict_nb(nb, &feat).is_some_and(|(c, p)| c == 1 && p > 0.6))
-            .map(|(t, _)| *t)
-            .collect(),
+            .filter_map(|(w, c)| {
+                let i = *self.vocab.get(w)?;
+                Some((i, weight(*c, self.idf[i as usize], different)))
+            })
+            .collect();
+        x.extend(sender.and_then(|id| Some((*self.vocab.get(&from_word(id))?, FROM))));
+        // without a word that says something there is only how common a label is
+        if x.is_empty() {
+            return Fitting::default();
+        }
+        let best = |l: &[Label]| {
+            let mut l: Vec<(i64, f32)> = (l.iter())
+                .filter_map(|l| Some((l.id, l.fits(&x)?)))
+                .collect();
+            l.sort_by(|a, b| b.1.total_cmp(&a.1));
+            l.into_iter().map(|(id, _)| id).collect()
+        };
+        Fitting {
+            types: best(&self.types),
+            paths: best(&self.paths),
+            tags: best(&self.tags),
+        }
+    }
+
+    /// Who the document is from, of those with these names. One that was made a moment ago is found by its name.
+    pub fn sender(&self, ids: &[i64], names: &Names, text: &str) -> Option<i64> {
+        let text = beginning(text);
+        let known: Vec<&Sender> = (self.senders.iter())
+            .filter(|s| ids.contains(&s.id))
+            .collect();
+        sender::guess(&known, &names.found(text), &tokenize(text).collect())
     }
 }
 
@@ -481,23 +460,29 @@ mod tests {
             add(3 * i + 3, &format!("garden flowers number{i}c"), 3).await;
         }
         run("INSERT INTO document_tags (document_id, tag_id) SELECT id, 1 FROM documents WHERE correspondent_id = 1").await;
-        let before = fingerprint(&pool).await.unwrap();
+        let print = async || {
+            let l = labels(&pool).await.unwrap();
+            fingerprint(&pool, &l).await.unwrap()
+        };
+        let before = print().await;
         // guessed wrong, and nobody has looked at them yet
         for i in 1000..1400 {
             add(i, "kilowatt meter reading", 2).await;
         }
         run("INSERT INTO document_tags (document_id, tag_id) SELECT id, 2 FROM documents WHERE id >= 1000").await;
-        assert_eq!(
-            fingerprint(&pool).await.unwrap(),
-            before,
-            "nothing new to learn"
-        );
+        run("UPDATE documents SET title = 'New', modified = '2025-02-02'").await;
+        assert_eq!(print().await, before, "nothing new to learn");
+        run("UPDATE documents SET document_type_id = NULL, storage_path_id = NULL, correspondent_id = 3 WHERE id = 1").await;
+        assert_ne!(print().await, before);
 
-        let m = train(&pool, before).await.unwrap();
-        let p = predict_with(&m, "The meter shows many a kilowatt");
-        assert_eq!(p.tags, [1]);
-        let p = predict_with(&m, "Your account: balance and interest");
-        assert!(p.tags.is_empty());
+        let l = labels(&pool).await.unwrap();
+        let m = train(&pool, l, String::new()).await.unwrap();
+        let tags = |text: &str, from| m.fitting(text, from).tags;
+        assert_eq!(tags("The meter shows many a kilowatt", None), [1]);
+        assert!(tags("Your account: balance and interest", None).is_empty());
+        assert!(tags("Nothing known", None).is_empty());
+        // who it is from says something, too
+        assert_eq!(tags("Nothing known", Some(1)), [1]);
         assert!(
             m.vocab.len() < 50,
             "words of a single document teach nothing"
@@ -507,7 +492,7 @@ mod tests {
 
     /// Letters as they come: the same words everywhere, some for the subject, and few that only one sender has.
     #[tokio::test]
-    async fn finds_who_sent_a_letter() {
+    async fn findswho_sent_a_letter() {
         let dir = std::env::temp_dir().join(format!("wp-sender-{}", uuid::Uuid::new_v4()));
         let pool = crate::db::connect(&dir.join("w.db")).await.unwrap();
         let mut seed = 7u64;
@@ -560,10 +545,22 @@ mod tests {
                     .bind(letter(i)).bind(from).bind(format!("{i}-{k}")).execute(&pool).await.unwrap();
             }
         }
-        let m = train(&pool, String::new()).await.unwrap();
-        let names = auto_correspondents(&pool).await.unwrap();
-        let mut found = |who: usize| {
-            let l = (0..20).map(|_| sender_with(&m.senders, &names, &letter(who)));
+        let print = async || {
+            let l = labels(&pool).await.unwrap();
+            fingerprint(&pool, &l).await.unwrap()
+        };
+        let l = labels(&pool).await.unwrap();
+        let m = train(&pool, l, String::new()).await.unwrap();
+        let sender = async || {
+            let l = labels(&pool).await.unwrap().correspondents;
+            let ids: Vec<i64> = l.iter().map(|(id, _)| *id).collect();
+            let names = Names::new(l.iter().map(|(id, n)| (*id, n.as_str())));
+            let m = m.clone();
+            move |t: &str| m.sender(&ids, &names, t)
+        };
+        let who = sender().await;
+        let mut found = |i: usize| {
+            let l = (0..20).map(|_| who(&letter(i)));
             l.collect::<Vec<_>>()
         };
         for (i, n) in sizes.iter().enumerate() {
@@ -583,17 +580,145 @@ mod tests {
         let run = async |sql: &str| {
             crate::sql::query(sql).execute(&pool).await.unwrap();
         };
-        let before = fingerprint(&pool).await.unwrap();
+        let before = print().await;
         run("INSERT INTO correspondents (id, name) VALUES (90, 'Neu & Söhne OG')").await;
         run("INSERT INTO correspondents (id, name, matching_algorithm) VALUES (91, 'Niemand Verlag', 0)").await;
         run("INSERT INTO correspondents (id, name, match) VALUES (92, 'Regel Versand', 'Kundennummer')").await;
-        assert_ne!(fingerprint(&pool).await.unwrap(), before);
-        let names = auto_correspondents(&pool).await.unwrap();
-        let who = |t: &str| sender_with(&m.senders, &names, t);
+        assert_ne!(print().await, before);
+        let who = sender().await;
         assert_eq!(who("NEU & SÖHNE\nIhre Bestellung"), Some(90));
         assert_eq!(who("Niemand Verlag"), None);
         assert_eq!(who("Regel Versand"), None);
-        assert_eq!(sender_with(&m.senders, &[], &letter(17)), None);
+        run("DELETE FROM correspondents WHERE id = 18").await;
+        assert_eq!(sender().await(&letter(17)), None);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Made-up letters of 40 senders, five types and six subjects. A third has no type yet, and tag 6 was given by the dice.
+    #[tokio::test]
+    async fn tags_and_types_from_a_small_archive() {
+        for (docs, seed0) in [(300usize, 8u64), (300, 9)] {
+            let dir = std::env::temp_dir().join(format!("wp-m-{}", uuid::Uuid::new_v4()));
+            let pool = crate::db::connect(&dir.join("w.db")).await.unwrap();
+            let mut seed = seed0;
+            let mut dice = move |n: usize| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as usize % n
+            };
+            // a letter: who it is from, its type, and the tags it should have
+            let mut letter = || {
+                let who = dice(40) * dice(40) / 40;
+                let subject = who % 6;
+                // most senders send mostly one type
+                let kind = if dice(4) > 0 { who % 5 } else { dice(5) };
+                let mut t = format!("Firma{who}x Gasse{who} 1{who}00\n");
+                let words = 60 + dice(200);
+                for _ in 0..words {
+                    let w = dice(3000) * dice(3000) / 3000;
+                    t += &format!("wort{w} ");
+                }
+                for _ in 0..4 + dice(8) {
+                    t += &format!("typ{kind}w{} ", dice(15));
+                }
+                for _ in 0..2 {
+                    t += &format!("typ{}w{} ", dice(5), dice(15));
+                }
+                for _ in 0..4 + dice(10) {
+                    t += &format!("thema{subject}w{} ", dice(25));
+                }
+                let mut tags = vec![];
+                if subject < 4 {
+                    tags.push(subject as i64 + 1);
+                }
+                if kind == 1 && subject > 2 {
+                    tags.push(5);
+                }
+                // a tag given at random cannot be learned
+                if dice(12) == 0 {
+                    tags.push(6);
+                }
+                (t, who as i64 + 1, kind as i64 + 1, tags)
+            };
+            for i in 1..=40 {
+                crate::sql::query(
+                    "INSERT INTO correspondents (id, name, matching_algorithm) VALUES (?, ?, 6)",
+                )
+                .bind(i as i64)
+                .bind(format!("Firma{}x", i - 1))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            for i in 1..=6 {
+                crate::sql::query(
+                    "INSERT INTO tags (id, name, matching_algorithm) VALUES (?, ?, 6)",
+                )
+                .bind(i as i64)
+                .bind(format!("t{i}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+                crate::sql::query(
+                    "INSERT INTO document_types (id, name, matching_algorithm) VALUES (?, ?, 6)",
+                )
+                .bind(i as i64)
+                .bind(format!("d{i}"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let mut tx = pool.begin().await.unwrap();
+            for i in 1..=docs {
+                let (t, who, kind, tags) = letter();
+                // a part of the archive has no type
+                let kind = (i % 3 != 0).then_some(kind);
+                crate::sql::query("INSERT INTO documents (id, content, correspondent_id, document_type_id, mime_type, checksum, created, modified, added) VALUES (?, ?, ?, ?, 'text/plain', ?, '2025-01-01', '2025-01-01', '2025-01-01')")
+                    .bind(i as i64).bind(t).bind(who).bind(kind).bind(i.to_string()).execute(&mut *tx).await.unwrap();
+                for g in tags {
+                    crate::sql::query(
+                        "INSERT INTO document_tags (document_id, tag_id) VALUES (?, ?)",
+                    )
+                    .bind(i as i64)
+                    .bind(g)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                }
+            }
+            tx.commit().await.unwrap();
+            let m = train(&pool, labels(&pool).await.unwrap(), String::new())
+                .await
+                .unwrap();
+            let (mut ok, mut wrong, mut hit, mut extra, mut miss) = (0, 0, 0, 0, 0);
+            for _ in 0..500 {
+                let (t, who, kind, tags) = letter();
+                let p = m.fitting(&t, Some(who));
+                match p.types.first().copied() {
+                    Some(k) if k == kind => ok += 1,
+                    Some(_) => wrong += 1,
+                    None => {}
+                }
+                for g in 1..=5 {
+                    match (p.tags.contains(&g), tags.contains(&g)) {
+                        (true, true) => hit += 1,
+                        (true, false) => extra += 1,
+                        (false, true) => miss += 1,
+                        _ => {}
+                    }
+                }
+                extra += usize::from(p.tags.contains(&6));
+            }
+            assert!(
+                ok >= 440 && wrong <= 15,
+                "types: {ok} right, {wrong} wrong of 500"
+            );
+            assert!(
+                hit >= 9 * miss && extra <= 20,
+                "tags: {hit} right, {extra} wrong, {miss} missed"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }

@@ -87,7 +87,7 @@ fn everything_the_web_page_manages() {
         );
         put(
             "GET /api/documents/1/suggestions/",
-            json!({"tags": [2], "correspondents": [1], "document_types": [], "storage_paths": [3], "dates": ["2026-11-05"]}),
+            json!({"tags": [2], "correspondents": [1], "document_types": [], "storage_paths": [3], "dates": ["2026-11-05"], "new_correspondent": "Maier Dach GmbH"}),
         );
         put(
             "GET /api/documents/1/crops/",
@@ -340,6 +340,19 @@ fn everything_the_web_page_manages() {
     let b = asked(&s, &srv, "POST /api/documents/bulk_edit/");
     assert_eq!(b["parameters"]["add_tags"], json!([2]));
     s.until("taken", |s| !s.has("Take over Tag: Tax"));
+    // a sender nobody has made yet
+    srv.state().answers.insert(
+        "POST /api/correspondents/".into(),
+        json!({"id": 22, "name": "Maier Dach GmbH", "matching_algorithm": 1, "match": ""}),
+    );
+    s.tap("Take over New correspondent: Maier Dach GmbH");
+    let b = asked(&s, &srv, "POST /api/correspondents/");
+    assert_eq!(b, json!({"name": "Maier Dach GmbH"}));
+    s.until("chosen", |_| {
+        srv.last("PATCH /api/documents/1/")
+            .is_some_and(|b| b["correspondent"] == 22)
+    });
+    s.until("taken", |s| !s.has("Take over New correspondent"));
     s.tap("Previous document");
     s.wait("2 of 3");
     s.tap("Next document");
@@ -530,6 +543,21 @@ fn everything_the_web_page_manages() {
     s.tap("Actions");
     s.wait("Add tags");
     page(&s, "m20-bulk");
+    srv.state().answers.insert(
+        "POST /api/documents/bulk_edit/".into(),
+        json!({"result": "OK", "affected_documents": [2]}),
+    );
+    s.tap("Fill in what is missing");
+    let b = asked(&s, &srv, "POST /api/documents/bulk_edit/");
+    assert_eq!(b["method"], "fill_in");
+    s.wait("1 document got something new.");
+    srv.state().answers.remove("POST /api/documents/bulk_edit/");
+    s.tap("Select documents");
+    s.tap("Electricity bill");
+    s.tap("Passport");
+    s.wait("2 selected");
+    s.tap("Actions");
+    s.wait("Add tags");
     s.tap("Set or remove a custom field");
     s.wait("Set value");
     s.tap("Field");

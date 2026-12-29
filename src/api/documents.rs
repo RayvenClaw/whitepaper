@@ -1001,7 +1001,7 @@ pub async fn suggestions(
     u.require("view_document")?;
     let r = load_row(&st, &u, id, false).await?;
     let text: String = r.get("content");
-    let s = crate::ingest::suggest(&st, &u, &text).await?;
+    let s = crate::filing::suggest(&st, &u, &text, r.get("correspondent_id")).await?;
     Ok(Json(s))
 }
 

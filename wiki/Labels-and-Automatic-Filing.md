@@ -29,7 +29,7 @@ Each tag, correspondent, type and storage path can be given to new documents by 
 * Words are matched as whole words: `cat` does not fit "concatenate".
 * In *Any word* and *All words*, quotes keep words together: `"city power" electricity`.
 * A pattern has at most 256 characters.
-* Rules apply to *new* documents. On older ones they show up as suggestions on the document's page.
+* Rules apply to *new* documents. On older ones they show up as suggestions on the document's page, or [fill in many at once](#older-documents).
 
 ## Correspondents: found by themselves
 
@@ -45,16 +45,32 @@ If nobody fits well enough, the document gets no correspondent. Make the corresp
 * Names of one or two letters are not looked for. Two documents from that sender help, or a rule.
 * If you do not want it for a correspondent, choose **None**. One with a rule is given by that rule only.
 
+If the sender is not among your correspondents yet, the page of the document suggests the company it found in the text: **+ New correspondent**. One click makes it and chooses it.
+
 ## Auto: learning from your archive
 
-Tags, types and storage paths set to **Auto** are guessed from the text, by comparing it with documents that have the label already. It runs on your own computer, and learns anew in the background when something changed.
+Labels set to **Auto** are found by the words of a document and by who it is from, as learned from the documents that have the label already. It runs on your own computer, and learns within a minute or a few after you filed something.
 
-* It needs examples. Give the label to several documents by hand first. Only [correspondents](#correspondents-found-by-themselves) are also found by their name.
+* It needs examples: at least three documents with the label, and three without. Only [correspondents](#correspondents-found-by-themselves) are also found by their name.
+* It tries out on your own documents how sure it has to be. A label it cannot tell is not given at all.
 * It learns only from documents that left the [inbox](Inbox-and-Deadlines), so that it does not learn its own mistakes.
-* **Rules count more than guesses.** If a rule names a correspondent, the guess is not used.
+* **Rules count more than guesses.** If a rule names a type, the guess is not used.
 * **System** (for administrators) says whether it has learned something yet.
 
-*Auto* is good for what cannot be told from one word, such as types.
+What happens with labels that have **no rule**:
+
+| Kind | Without a rule |
+|---|---|
+| Correspondent, document type | works like *Auto* |
+| Tag, storage path | is suggested on the page of the document, and given only if you set it to *Auto* |
+
+Choose **None** for a label that is never to be given or suggested.
+
+## Older documents
+
+Rules and *Auto* are for new documents. To catch up on those you have, select them in the list and choose **Fill in what is missing** (in the app: *Select documents → Actions*). They get a correspondent, type and storage path where they have none, and the tags that fit. What you chose stays as it is.
+
+Look through the result: whitepaper learns from it, too.
 
 ## Custom fields
 
