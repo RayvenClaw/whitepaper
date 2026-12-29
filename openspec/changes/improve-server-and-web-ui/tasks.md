@@ -42,3 +42,4 @@
 - [x] 7.1 Pages read side by side; verify: unit tests, scans with 12 and 30 pages and a TIFF with 6 taken in before and after (same text, 48.5 s before and 12.1 s after on four cores, memory of the server 257 MB and 439 MB, 257 MB with one page at a time)
 - [x] 7.2 Failed backups are told; verify: test of the app's sync, browser test
 - [x] 7.3 A time limit for the Proxmox client; verify: unit test with a program that hangs
+- [x] 8.1 One change to the database at a time, and those that wait hold no connection; verify: API test, a running server with 40 changes at once (34 failed before, the slowest after 50 s; none now, 0.04 s)

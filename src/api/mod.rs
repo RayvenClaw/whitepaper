@@ -3704,6 +3704,42 @@ mod tests {
         assert!(!p.exists(), "only now is the upload gone");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_changes_at_once_all_take_place() {
+        let (app, st, _d) = app().await;
+        let t = login(&app).await;
+        for id in 1..=40 {
+            document(&st, id, None, "text/plain", "x").await;
+        }
+        let new = |kind: &str| format!("/api/{kind}/");
+        let name = Some(json!({"name": "Zebra"}));
+        let (_, _, c) = call(
+            &app,
+            "POST",
+            &new("correspondents"),
+            Some(&t),
+            name.clone(),
+            None,
+        )
+        .await;
+        let (_, _, tag) = call(&app, "POST", &new("tags"), Some(&t), name, None).await;
+        let body = json!({"correspondent": c["id"], "tags": [tag["id"]]});
+        let started = std::time::Instant::now();
+        let all = (1..=40).map(|id| {
+            let (app, t, body) = (app.clone(), t.clone(), body.clone());
+            tokio::spawn(async move {
+                let uri = format!("/api/documents/{id}/");
+                call(&app, "PATCH", &uri, Some(&t), Some(body), None)
+                    .await
+                    .0
+            })
+        });
+        for one in all.collect::<Vec<_>>() {
+            assert_eq!(one.await.unwrap(), StatusCode::OK);
+        }
+        assert!(started.elapsed().as_secs() < 10);
+    }
+
     #[tokio::test]
     async fn a_new_time_of_change_comes_with_the_new_file() {
         use crate::sheet::tests::{TILTED, photo};

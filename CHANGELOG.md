@@ -2,6 +2,13 @@
 
 What changed for those who use whitepaper, newest first. Versions are the release tags. The details are in the commit messages.
 
+## Unreleased
+
+### Fixed
+
+- Many changes at the same moment, from an app that sends them all at once or from several people, got in each other's way: most of them failed with an error after up to 50
+  seconds. Now each waits for its turn, which takes milliseconds.
+
 ## 1.3.1 - 2026-12-28
 
 - This is 1.3.0 with an APK. A library in the app was withdrawn by its authors on the day of the release, and its next version takes its place.
