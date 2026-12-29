@@ -2,7 +2,7 @@
 
 What changed for those who use whitepaper, newest first. Versions are the release tags. The details are in the commit messages.
 
-## Unreleased
+## 1.4.0 - 2026-12-29
 
 ### Added
 
