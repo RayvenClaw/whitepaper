@@ -253,8 +253,14 @@ export default function Documents({ path }: { path: string }) {
   const bulk = async (method: string, parameters: Record<string, unknown> = {}) => {
     const documents = [...sel];
     try {
-      await api("/api/documents/bulk_edit/", { method: "POST", json: { documents, method, parameters } });
-      if (method === "delete") trashed(count(documents.length), documents, load);
+      const { affected_documents } = await api<{ affected_documents: number[] }>("/api/documents/bulk_edit/", {
+        method: "POST",
+        json: { documents, method, parameters },
+      });
+      if (method === "fill_in") {
+        const n = affected_documents.length;
+        toast(n ? `${count(n)} got something new` : "Nothing found that is missing");
+      } else if (method === "delete") trashed(count(documents.length), documents, load);
       else toast(`${count(documents.length)} changed`);
       recount();
       load();
@@ -374,6 +380,12 @@ export default function Documents({ path }: { path: string }) {
           </b>
           {can("change_document") && (
             <>
+              <button
+                title="Correspondent, type, storage path and tags, where nothing was chosen yet"
+                onClick={() => bulk("fill_in")}
+              >
+                Fill in what is missing
+              </button>
               <Pick label="Add tag" list={tags.value} on={(tag) => bulk("add_tag", { tag })} />
               <Pick label="Remove tag" list={tags.value} on={(tag) => bulk("remove_tag", { tag })} />
               <Pick

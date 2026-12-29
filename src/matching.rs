@@ -1,7 +1,6 @@
 //! Automatic matching: none / any / all / literal / regex / fuzzy / auto.
 use regex::{Regex, RegexBuilder};
 
-pub const NONE: i64 = 0;
 pub const ANY: i64 = 1;
 pub const ALL: i64 = 2;
 pub const LITERAL: i64 = 3;
@@ -47,33 +46,46 @@ fn tokens(pattern: &str) -> Vec<String> {
     out
 }
 
-fn word_regex(word: &str, insensitive: bool) -> Option<Regex> {
-    let esc = regex::escape(word).replace(' ', r"\s+");
-    compile_regex(&format!(r"\b{esc}\b"), insensitive).ok()
+/// One of these, as a whole word.
+fn words_regex(words: &[String], insensitive: bool) -> Option<Regex> {
+    let any: Vec<String> = words
+        .iter()
+        .map(|w| regex::escape(w).replace(' ', r"\s+"))
+        .collect();
+    compile_regex(&format!(r"\b(?:{})\b", any.join("|")), insensitive).ok()
 }
 
 /// `partial_ratio`-style fuzzy test: best window similarity >= 90%.
-fn fuzzy(pattern: &str, text: &str, insensitive: bool) -> bool {
-    let (p, t) = if insensitive {
-        (pattern.to_lowercase(), text.to_lowercase())
+fn fuzzy(p: &[char], text: &str, insensitive: bool) -> bool {
+    let t: Vec<char> = if insensitive {
+        text.to_lowercase().chars().collect()
     } else {
-        (pattern.to_string(), text.to_string())
+        text.chars().collect()
     };
-    let p: Vec<char> = p.chars().collect();
-    let t: Vec<char> = t.chars().collect();
     // the work grows with the square of the pattern's length
     if p.is_empty() || p.len() > 2 * MAX_PATTERN {
         return false;
     }
     if t.len() <= p.len() {
-        return similarity(&p, &t) >= 0.9;
+        return similarity(p, &t) >= 0.9;
     }
-    let mut i = 0;
-    while i + p.len() <= t.len() {
-        if similarity(&p, &t[i..i + p.len()]) >= 0.9 {
+    // where a piece of any length ends that is as much alike; only there it is worth a closer look
+    let allowed = p.len() / 10;
+    let mut row: Vec<usize> = (0..=p.len()).collect();
+    for (end, c) in t.iter().enumerate() {
+        let mut before = row[0];
+        for j in 1..=p.len() {
+            let here = (before + usize::from(p[j - 1] != *c))
+                .min(row[j] + 1)
+                .min(row[j - 1] + 1);
+            before = std::mem::replace(&mut row[j], here);
+        }
+        if row[p.len()] <= allowed
+            && end + 1 >= p.len()
+            && similarity(p, &t[end + 1 - p.len()..=end]) >= 0.9
+        {
             return true;
         }
-        i += 1;
     }
     false
 }
@@ -95,31 +107,88 @@ fn similarity(a: &[char], b: &[char]) -> f64 {
     1.0 - prev[m] as f64 / n.max(m) as f64
 }
 
-/// Returns whether `text` matches the rule. `AUTO` and `NONE` never match here.
-pub fn matches(algorithm: i64, pattern: &str, insensitive: bool, text: &str) -> bool {
-    if pattern.trim().is_empty() && algorithm != NONE && algorithm != AUTO {
-        return false;
-    }
-    match algorithm {
-        ANY => tokens(pattern)
-            .iter()
-            .any(|w| word_regex(w, insensitive).is_some_and(|r| r.is_match(text))),
-        ALL => {
-            let t = tokens(pattern);
-            !t.is_empty()
-                && t.iter()
-                    .all(|w| word_regex(w, insensitive).is_some_and(|r| r.is_match(text)))
+/// A rule that is ready to be used, as often as needed.
+pub enum Rule {
+    /// All of these have to be there.
+    Words(Vec<Regex>),
+    Fuzzy(Vec<char>, bool),
+}
+
+impl Rule {
+    /// `None` if there is nothing to look for, as with `NONE` and `AUTO`.
+    pub fn new(algorithm: i64, pattern: &str, insensitive: bool) -> Option<Self> {
+        if pattern.trim().is_empty() {
+            return None;
         }
-        LITERAL => word_regex(pattern.trim(), insensitive).is_some_and(|r| r.is_match(text)),
-        REGEX => compile_regex(pattern, insensitive).is_ok_and(|r| r.is_match(text)),
-        FUZZY => fuzzy(pattern, text, insensitive),
-        _ => false,
+        let one = |w: &[String]| words_regex(w, insensitive);
+        let all = match algorithm {
+            ANY => vec![one(&some_words(pattern)?)?],
+            ALL => (some_words(pattern)?.chunks(1))
+                .map(one)
+                .collect::<Option<_>>()?,
+            LITERAL => vec![one(&[pattern.trim().to_string()])?],
+            REGEX => vec![compile_regex(pattern, insensitive).ok()?],
+            FUZZY if insensitive => {
+                return Some(Self::Fuzzy(pattern.to_lowercase().chars().collect(), true));
+            }
+            FUZZY => return Some(Self::Fuzzy(pattern.chars().collect(), false)),
+            _ => return None,
+        };
+        Some(Self::Words(all))
     }
+
+    pub fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Words(all) => all.iter().all(|r| r.is_match(text)),
+            Self::Fuzzy(p, insensitive) => {
+                let end = text.char_indices().nth(8000).map_or(text.len(), |(i, _)| i);
+                fuzzy(p, &text[..end], *insensitive)
+            }
+        }
+    }
+}
+
+fn some_words(pattern: &str) -> Option<Vec<String>> {
+    Some(tokens(pattern)).filter(|t| !t.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn matches(algorithm: i64, pattern: &str, insensitive: bool, text: &str) -> bool {
+        Rule::new(algorithm, pattern, insensitive).is_some_and(|r| r.matches(text))
+    }
+
+    #[test]
+    fn a_closer_look_misses_nothing() {
+        let p: Vec<char> = "abcabcddabcabcabcdab".chars().collect();
+        let mut seed = 1u32;
+        let mut n = 0;
+        for _ in 0..3000 {
+            let mut t: Vec<char> = "ddcdcacabcabcddabcabcabcdabbdbabd".chars().collect();
+            for _ in 0..4 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let (at, c) = (
+                    (seed >> 16) as usize % t.len(),
+                    ['a', 'b', 'c', 'd'][(seed >> 8) as usize % 4],
+                );
+                match seed >> 30 {
+                    0 => t[at] = c,
+                    1 => t.insert(at, c),
+                    _ => drop(t.remove(at)),
+                }
+            }
+            let slow = t.windows(p.len()).any(|w| similarity(&p, w) >= 0.9);
+            n += usize::from(slow);
+            assert_eq!(
+                fuzzy(&p, &t.iter().collect::<String>(), false),
+                slow,
+                "{t:?}"
+            );
+        }
+        assert!((300..2700).contains(&n), "{n}");
+    }
+
     #[test]
     fn algos() {
         assert!(matches(ANY, "foo bar", true, "A Bar here"));
@@ -140,6 +209,9 @@ mod tests {
             "completely unrelated text"
         ));
         assert!(!matches(ANY, "cat", true, "concatenate"));
+        assert!(matches(ANY, "cat \"big dog\"", true, "a big  dog"));
+        assert!(!matches(ANY, "\"\"", true, "text"));
+        assert!(!matches(0, "text", true, "text") && !matches(AUTO, "text", true, "text"));
         assert!(compile_regex("(", true).is_err());
     }
 }

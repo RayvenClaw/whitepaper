@@ -426,6 +426,14 @@ pub async fn execute(
             }
             return Ok(json!({"result": "OK", "affected_documents": changed}));
         }
+        // not in paperless-ngx: what the rules and the archive say about them, where nothing was chosen yet
+        "fill_in" => {
+            drop(tx);
+            let changed = crate::filing::fill_in(&st, &u, &docs).await?;
+            crate::search::reindex(&st.pool, &changed).await?;
+            crate::files::refresh_filenames(&st, changed.clone()).await?;
+            return done(&changed);
+        }
         "rotate" | "delete_pages" | "merge" | "split" | "edit_pdf" | "remove_password" => {
             drop(tx);
             return crate::pdfops::run(&st, &u, method, &docs, &params).await;

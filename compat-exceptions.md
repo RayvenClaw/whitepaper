@@ -26,7 +26,9 @@ expected to behave like upstream (target: paperless-ngx 3.6.0, API v10, verified
 | Sorting by a name or title | Accents make no difference ("Österreich" stands among the O) and numbers count by their value ("Invoice 2" before "Invoice 10"); upstream sorts by the lower-case text | Lists are read by people; the page a document is on is up to the server |
 | `status` and `task_id` of tasks | Can be given more than once: any of them | The web UI lists failed and revoked tasks together, and follows many uploads with one request |
 | `created` for API versions < 9 | `YYYY-MM-DDT00:00:00Z` | Documents carry a date, not a time |
-| Correspondents with an empty `match` | Found by themselves, as with `matching_algorithm` 6, unless it is 0. The API answers what was stored | Upstream such a rule never matches; most clients make correspondents that way |
+| Correspondents and document types with an empty `match` | Found by themselves, as with `matching_algorithm` 6, unless it is 0. Tags and storage paths like that are suggested. The API answers what was stored | Upstream such a rule never matches; most clients make labels that way |
+| `GET /api/documents/{id}/suggestions/` | Has one more key, `new_correspondent`: a company in the text that is no correspondent yet, or `null` | Made with one click |
+| `bulk_edit` | Has one more `method`, `fill_in`: what the rules and the archive say about the documents, where nothing was chosen yet. `affected_documents` are those that got something | Upstream that needs the command `document_retagger` |
 | Document versions (`update_version`, `merge_as_versions`, `versions/{id}`, `?version=`) | Every document has exactly one (root) version; the endpoints answer 400 | File versioning is out of v1 scope |
 | `run_zone_ocr`, OCR templates, share link bundles, `email` | Routes exist; actions answer 400 / objects are stored only | Dropped features |
 | `X-Version` / `pngx_version` | Reports `3.6.0` (override with `PAPERLESS_COMPAT_VERSION`); real version in `X-Whitepaper-Version` | Clients gate features on the paperless-ngx version |

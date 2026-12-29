@@ -457,6 +457,18 @@ impl Ctl {
                 }
             }
         }
+        let new = s(&v, "new_correspondent");
+        let known = |e: &Entity| e.name.to_lowercase() == new.to_lowercase();
+        if !new.is_empty()
+            && d.doc.correspondent.is_none()
+            && !self.kind("correspondents").iter().any(known)
+        {
+            out.push((
+                format!("New correspondent: {new}"),
+                "new_correspondent",
+                new.into(),
+            ));
+        }
         for day in v["dates"].as_array().into_iter().flatten() {
             let day = day.as_str().unwrap_or("");
             if util::valid_date(day) && day != d.doc.created {
@@ -480,6 +492,27 @@ impl Ctl {
         else {
             return;
         };
+        if field == "new_correspondent" {
+            let (e, name) = (self.engine.clone(), v.as_str().unwrap_or("").to_string());
+            // the button is to be gone at once: a second tap would make it twice
+            if let Some(v) = &mut *self.suggested.borrow_mut() {
+                v["new_correspondent"] = Value::Null;
+            }
+            self.show_suggestions();
+            std::thread::spawn(wrap(
+                move || e.create("correspondents", &name).map(|who| (who, name)),
+                move |c, r| match r {
+                    Ok((who, name)) => {
+                        let new = plain_entity(who, &name);
+                        Arc::make_mut(&mut *c.names.borrow_mut()).add("correspondents", new);
+                        let set = Map::from_iter([("correspondent".to_string(), who.into())]);
+                        c.with_store(move |s| s.edit_fields(id, set), |c, r| c.after_edit(r));
+                    }
+                    Err(e) => c.toast(&e.to_string()),
+                },
+            ));
+            return;
+        }
         self.with_store(
             move |s| {
                 if field == "tag" {
@@ -1084,6 +1117,12 @@ impl Ctl {
                     let mut out = vec![];
                     if c.can("change_document") {
                         let mut l = vec![
+                            c.nav(
+                                "fill",
+                                i.get_sync(),
+                                "Fill in what is missing",
+                                "Correspondent, type, storage path and tags, where nothing was chosen yet",
+                            ),
                             c.nav("add-tags", i.get_label(), "Add tags", ""),
                             c.nav("remove-tags", i.get_label(), "Remove tags", ""),
                             c.nav("correspondents", i.get_person(), "Set correspondent", ""),
@@ -1091,7 +1130,7 @@ impl Ctl {
                             c.nav("storage_paths", i.get_folder(), "Set storage path", ""),
                             c.nav("field", i.get_edit(), "Set or remove a custom field", ""),
                         ];
-                        l.push(note("These work without a connection, too."));
+                        l.push(note("All but the first work without a connection, too."));
                         out.push(block("Labels", l));
                         let mut l = vec![];
                         if n > 1 && c.can("add_document") {
@@ -1112,6 +1151,17 @@ impl Ctl {
                 .act(move |c, o, k, _| {
                     let ids = ids.clone();
                     match k {
+                        "fill" => {
+                            let b = json!({"documents": ids, "method": "fill_in", "parameters": {}});
+                            c.work(o, move |c| c.call("POST", "/api/documents/bulk_edit/", Some(&b)), |c, v| {
+                                let n = rows(&v["affected_documents"]).len();
+                                c.done_with_ticked(&if n == 0 {
+                                    "Nothing found that is missing.".to_string()
+                                } else {
+                                    format!("{} got something new.", count(n, "document"))
+                                });
+                            });
+                        }
                         "add-tags" | "remove-tags" => {
                             let add = k == "add-tags";
                             c.choose_from(if add { "Add tags" } else { "Remove tags" }, c.kind("tags"), vec![], true, move |c, tags| {

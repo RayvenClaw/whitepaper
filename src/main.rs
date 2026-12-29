@@ -19,6 +19,7 @@ mod db;
 mod enc;
 mod error;
 mod files;
+mod filing;
 mod import;
 mod ingest;
 mod looks;
@@ -36,6 +37,7 @@ mod phone;
 mod program;
 mod render;
 // where in a photo the sheet is, for the app's camera too
+mod learn;
 #[path = "../mobile/core/src/scene.rs"]
 mod scene;
 mod search;

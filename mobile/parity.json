@@ -139,6 +139,7 @@
       "reprocess": ["\"/api/documents/reprocess/\""],
       "delete": ["c.move_to_trash(ids)"],
       "set_permissions": ["\"method\": \"set_permissions\""],
+      "fill_in": ["\"method\": \"fill_in\""],
       "clean_up": ["\"method\": \"clean_up\""],
       "delete_pages": ["\"method\": \"delete_pages\""],
       "split": ["\"method\": \"split\""]

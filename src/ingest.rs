@@ -1,10 +1,8 @@
 //! Ingestion: persistent task queue, extraction/OCR pipeline, matching, consume-directory watcher.
 use crate::{
-    api::util::{IN_IDS, id_list},
     classifier,
     clean::{self, Look},
     crops::{self, Chosen},
-    matching,
     ocr::{self, Engine},
     pdfgen::{self, PdfPage},
     sheet::{self, Corners},
@@ -334,16 +332,26 @@ async fn maintenance(st: AppState) {
     once(&st, "pdf_texts_read", read_texts_again(&st)).await;
     let split = crate::search::index_split_words(&st.pool);
     once(&st, "split_words_indexed", split).await;
+    tokio::spawn(learning(st.clone()));
     loop {
-        if let Err(e) = classifier::maybe_train(&st.pool).await {
-            tracing::warn!("classifier training failed: {e:#}");
-        }
         if let Err(e) = crate::files::purge_expired_trash(&st).await {
             tracing::warn!("cannot empty the trash: {e:#}");
         }
         // lets SQLite learn how the data is spread, where that has changed much; mostly there is nothing to do
         let _ = crate::sql::query("PRAGMA optimize").execute(&st.pool).await;
         tokio::time::sleep(Duration::from_secs(300)).await;
+    }
+}
+
+/// Learns soon after something was filed. A large archive takes longer to learn from, and is given more time in between: at
+/// most a fiftieth of it goes into learning.
+async fn learning(st: AppState) {
+    loop {
+        let start = std::time::Instant::now();
+        if let Err(e) = classifier::maybe_train(&st.pool).await {
+            tracing::warn!("learning from the archive failed: {e:#}");
+        }
+        tokio::time::sleep((start.elapsed() * 50).max(Duration::from_secs(60))).await;
     }
 }
 
@@ -1272,6 +1280,11 @@ fn goes_on(mut beside: impl Iterator<Item = char>) -> bool {
 /// The dates in a text, in the order they stand there. Those with only two digits for the year count if there are no others:
 /// they are easily taken for something else.
 pub fn find_dates(text: &str) -> Vec<chrono::NaiveDate> {
+    dates_at(text).into_iter().map(|(_, d)| d).collect()
+}
+
+/// The same with where they stand.
+fn dates_at(text: &str) -> Vec<(usize, chrono::NaiveDate)> {
     use chrono::{Datelike, NaiveDate};
     use regex::{Captures, Regex};
     static RES: OnceLock<[Regex; 5]> = OnceLock::new();
@@ -1323,120 +1336,69 @@ pub fn find_dates(text: &str) -> Vec<chrono::NaiveDate> {
         });
     }
     found.sort_by_key(|(at, _)| *at);
-    found.into_iter().map(|(_, d)| d).collect()
+    found
 }
 
-/// The date of a document from its text: the first one there that is not still to come, as those are when something is due.
+/// What is written in front of a date says what it is.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Said {
+    /// Somebody was born then.
+    Born,
+    /// Something else happens then, such as a payment or a delivery.
+    Other,
+    Nothing,
+    /// The date of the document.
+    Date,
+}
+
+fn said(before: &str) -> Said {
+    static RES: OnceLock<[regex::Regex; 3]> = OnceLock::new();
+    let [born, other, date] = RES.get_or_init(|| {
+        [
+            r"\b(geb|geboren|geburtsdatum|geburtstag|born|birth|birthday|dob)\b",
+            r"\b(bis|until|till|due|fällig|fälligkeit|fälligkeitsdatum|zahlbar|zahlungsziel|gültig|valid|expires|expiry|ab|seit|since|zeitraum|period|lieferdatum|liefertermin|leistungsdatum|lieferung|delivery|delivered|termin|appointment|beginn|start|ende|end|kündigung|bestelldatum|bestellt|ordered|order|eintritt|vertrag vom|bescheid vom|schreiben vom|ihr schreiben|letter of)\b",
+            r"\b(datum|date|dated|rechnungsdatum|belegdatum|ausstellungsdatum|briefdatum|druckdatum|ausgestellt|issued|invoice date|date of issue|kontoauszug vom|rechnung vom|am|den)\b",
+        ]
+        .map(|r| regex::Regex::new(&format!("(?i){r}")).unwrap())
+    });
+    // the last word counts: "Datum" may be the head of the column beside it
+    let last = |r: &regex::Regex| r.find_iter(before).last().map(|m| m.end());
+    let (o, d) = (last(other), last(date));
+    if born.is_match(before) {
+        Said::Born
+    } else if o.is_some() && o >= d {
+        Said::Other
+    } else if d.is_some() {
+        Said::Date
+    } else {
+        Said::Nothing
+    }
+}
+
+/// The date of a document from its text: the first that is called so, or else the first one there. Not one that is still to
+/// come, as those are when something is due, and not a birthday.
 fn date_of(text: &str) -> Option<chrono::NaiveDate> {
     // the server's clock says UTC, and in the east tomorrow has begun
     let tomorrow = chrono::Utc::now().date_naive() + chrono::Duration::days(1);
-    find_dates(text).into_iter().find(|d| *d <= tomorrow)
-}
-
-// ---- matching ------------------------------------------------------------------------------------------------------------------
-/// Whose rules match the text, by name.
-async fn match_ids(st: &AppState, table: &str, text: &str) -> Result<Vec<i64>> {
-    let rows = crate::sql::query(format!("SELECT id, \"match\", matching_algorithm, is_insensitive FROM {table} WHERE matching_algorithm BETWEEN 1 AND 5 ORDER BY name")).fetch_all(&st.pool).await?;
-    // of long documents the rules see the beginning
-    let end = text
-        .char_indices()
-        .nth(200_000)
-        .map_or(text.len(), |(i, _)| i);
-    let text = text[..end].to_string();
-    // that can take a while with many rules, and is not to hold up others
-    Ok(tokio::task::spawn_blocking(move || {
-        let start = text.char_indices().nth(8000).map_or(text.len(), |(i, _)| i);
-        rows.iter()
-            .filter(|r| {
-                let alg: i64 = r.get("matching_algorithm");
-                matching::matches(
-                    alg,
-                    r.get::<&str, _>("match"),
-                    r.get::<i64, _>("is_insensitive") != 0,
-                    if alg == matching::FUZZY {
-                        &text[..start]
-                    } else {
-                        &text
-                    },
-                )
-            })
-            .map(|r| r.get("id"))
-            .collect()
-    })
-    .await?)
-}
-
-pub struct Assigned {
-    pub correspondent: Option<i64>,
-    pub document_type: Option<i64>,
-    pub storage_path: Option<i64>,
-    pub tags: Vec<i64>,
-}
-
-pub async fn assign(st: &AppState, text: &str) -> Result<Assigned> {
-    let pred = classifier::predict(text);
-    // a rule was written by somebody and counts for more than a guess; of several the first one, as with paperless-ngx
-    let single = |rules: Vec<i64>, guess: Option<i64>| rules.first().copied().or(guess);
-    let mut tags = match_ids(st, "tags", text).await?;
-    tags.extend(pred.tags);
-    tags.extend(
-        crate::sql::scalar::<i64>("SELECT id FROM tags WHERE is_inbox_tag = 1")
-            .fetch_all(&st.pool)
-            .await?,
-    );
-    tags.sort_unstable();
-    tags.dedup();
-    Ok(Assigned {
-        correspondent: single(
-            match_ids(st, "correspondents", text).await?,
-            classifier::sender_of(&st.pool, text).await?,
-        ),
-        document_type: single(
-            match_ids(st, "document_types", text).await?,
-            pred.document_type,
-        ),
-        storage_path: single(
-            match_ids(st, "storage_paths", text).await?,
-            pred.storage_path,
-        ),
-        tags,
-    })
-}
-
-pub async fn suggest(st: &AppState, u: &crate::auth::AuthUser, text: &str) -> Result<Value> {
-    let pred = classifier::predict(text);
-    let mut c = match_ids(st, "correspondents", text).await?;
-    c.extend(classifier::sender_of(&st.pool, text).await?);
-    let mut d = match_ids(st, "document_types", text).await?;
-    d.extend(pred.document_type);
-    let mut s = match_ids(st, "storage_paths", text).await?;
-    s.extend(pred.storage_path);
-    let mut t = match_ids(st, "tags", text).await?;
-    t.extend(pred.tags);
-    for (v, table, kind) in [
-        (&mut c, "correspondents", "correspondent"),
-        (&mut d, "document_types", "documenttype"),
-        (&mut s, "storage_paths", "storagepath"),
-        (&mut t, "tags", "tag"),
-    ] {
-        // sorted, each once, and only those the user knows of
-        *v = crate::sql::scalar(format!(
-            "SELECT l.id FROM {table} l WHERE l.id {IN_IDS} AND {} ORDER BY l.id",
-            u.visible(kind, "l")
-        ))
-        .bind(id_list(v))
-        .fetch_all(&st.pool)
-        .await?;
+    let mut best: Option<(Said, chrono::NaiveDate)> = None;
+    let mut end = 0;
+    for (at, d) in dates_at(text) {
+        // what is said on the same line, or on the one above if the date has its own, and not about the date before
+        let mut lines = text[end..at].rsplit('\n');
+        let same = lines.next().unwrap_or("").trim();
+        let before = if same.is_empty() {
+            lines.next().unwrap_or("")
+        } else {
+            same
+        };
+        let from = before.char_indices().rev().nth(39).map_or(0, |(i, _)| i);
+        let what = said(&before[from..]);
+        end = at + text[at..].find(char::is_whitespace).unwrap_or(0);
+        if d <= tomorrow && what != Said::Born && best.is_none_or(|(b, _)| what > b) {
+            best = Some((what, d));
+        }
     }
-    let mut dates: Vec<String> = find_dates(text)
-        .into_iter()
-        .map(|d| d.to_string())
-        .collect();
-    dates.dedup();
-    dates.truncate(5);
-    Ok(
-        json!({"correspondents": c, "tags": t, "document_types": d, "storage_paths": s, "dates": dates}),
-    )
+    best.map(|(_, d)| d)
 }
 
 // ---- consume --------------------------------------------------------------------------------------------------------------------
@@ -1508,7 +1470,8 @@ async fn store_document(
 ) -> Result<i64> {
     let owner = payload["owner"].as_i64();
     let source = payload["source"].as_str();
-    let mut a = assign(st, &ex.content).await?;
+    let known = ov["correspondent"].as_i64();
+    let mut a = crate::filing::assign(st, &ex.content, known).await?;
     let stem = Path::new(name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1935,6 +1898,37 @@ mod tests {
         assert_eq!(date_of(&format!("zahlbar bis {}", day(14))), None);
         // it is still offered, for a field that says when something is due
         assert_eq!(find_dates(&text).len(), 2);
+        for (text, date) in [
+            (
+                "Kunde geb. 24.12.1985\nWien, am 3. März 2024",
+                Some("2024-03-03"),
+            ),
+            ("Patient, born 1985-12-24", None),
+            (
+                "Bestellt 01.02.2024\nRechnungsdatum: 05.02.2024",
+                Some("2024-02-05"),
+            ),
+            (
+                "Zeitraum 01.01.2024 - 31.01.2024\nDatum\n02.02.2024",
+                Some("2024-02-02"),
+            ),
+            (
+                "Ihr Schreiben vom 01.02.2024\nLinz, 09.02.2024",
+                Some("2024-02-09"),
+            ),
+            (
+                "Datum 01.02.2024 zahlbar bis 15.02.2024",
+                Some("2024-02-01"),
+            ),
+            ("fällig 15.02.2024", Some("2024-02-15")),
+            ("Zahl 7\n03.02.2024\n04.02.2024", Some("2024-02-03")),
+        ] {
+            assert_eq!(
+                date_of(text).map(|d| d.to_string()).as_deref(),
+                date,
+                "{text}"
+            );
+        }
     }
     #[test]
     fn texts_are_read_in_the_encoding_they_have() {

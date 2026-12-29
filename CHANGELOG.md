@@ -8,9 +8,16 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 
 - The correspondent of a new document is found by itself: by its name in the text, also right after you made it, or by what its other documents have in common, such as an address or a
   customer number. That needs no rule; *None* switches it off, and rules still go first. Documents that are here already show it as a suggestion.
+- The same goes for document types, from three documents on. Tags and storage paths without a rule are suggested on the page of a document.
+- A company nobody has made a correspondent of yet is suggested on the page of a document: one click makes it and chooses it.
+- *Fill in what is missing* for selected documents gives them the correspondent, type, storage path and tags that fit. What you chose stays.
 
 ### Changed
 
+- *Auto* is much better at tags, types and storage paths. It tries out for each label how sure it has to be, and gives none it cannot tell; it also looks at who a document is from.
+  In a test with 300 made-up documents it found 95 % of the types instead of 30 %.
+- It learns within a minute instead of five after something was filed, and not again when only a title or a note was changed. A large archive no longer keeps it busy all the time.
+- The date of a new document is the one called so, such as "Rechnungsdatum", and no longer a birthday or the date of an order that comes before it.
 - Taking in a large file needs less memory: the server kept two copies of it, and now one.
 
 ### Fixed
