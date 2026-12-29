@@ -703,7 +703,8 @@ fn everything_the_web_page_manages() {
     );
     let users = |_: &Screen| panel().get_title() == "Users and groups" && !panel().get_loading();
     s.until("back at the users", users);
-    s.scroll_tap("tom");
+    // the name alone also stands beside the group
+    s.scroll_tap("User · two-factor");
     s.write("Username", "thomas");
     s.tap("Save");
     // and nothing that somebody else may have changed meanwhile
