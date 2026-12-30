@@ -2,7 +2,7 @@
 
 What changed for those who use whitepaper, newest first. Versions are the release tags. The details are in the commit messages.
 
-## 1.4.1 - 2026-12-30
+## Unreleased
 
 ### Added
 
@@ -18,6 +18,11 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 ### Fixed
 
 - A birthday in a letter from a doctor, an insurer or an office was often taken for the date of the document. More ways to write one are recognised now, and what your other documents say about a date counts, too.
+
+## 1.4.1 - 2026-12-30
+
+### Fixed
+
 - A text with two dates and no space between them, such as "01.02.2024-29.02.2024" on a bill, stopped 1.4.0 from taking in that document and all that came after it, until the server had been restarted three times.
   Such documents are read now, and whatever goes wrong with one document no longer holds up the others.
 
