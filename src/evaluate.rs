@@ -1,6 +1,6 @@
 //! Measures how well documents are filed by themselves, with those of this archive: `whitepaper evaluate`. It learns from the
 //! older ones, files the newer ones as if they had just arrived, and compares that with how they are filed. Changes nothing.
-use crate::{classifier, filing::Filing, ingest, state::AppState};
+use crate::{classifier, dates, filing::Filing, state::AppState};
 use anyhow::Result;
 use std::{
     collections::{HashMap, HashSet},
@@ -166,7 +166,7 @@ pub async fn run(st: &AppState) -> Result<Report> {
         let text: &str = d.get("content");
         let at = Instant::now();
         let got = filing.assign(text, None);
-        let day = ingest::date_of(text);
+        let day = dates::of_document(&st.pool, text).await?;
         r.filing += at.elapsed();
         (r.correspondent).count(
             got.correspondent,

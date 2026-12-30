@@ -15,6 +15,7 @@ mod config;
 #[path = "../mobile/core/src/creases.rs"]
 mod creases;
 mod crops;
+mod dates;
 mod db;
 mod enc;
 mod error;

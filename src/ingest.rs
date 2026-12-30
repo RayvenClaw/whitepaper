@@ -19,7 +19,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -1257,176 +1257,6 @@ pub fn extract(
     }
 }
 
-// ---- date detection ----------------------------------------------------------------------------------------------------
-/// The month a name stands for, in English and German; Austrian ones ("Jänner", "Feber"), too. The beginning is enough.
-fn month_of(name: &str) -> Option<u32> {
-    let start: String = name
-        .chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| if c == 'ä' { 'a' } else { c })
-        .take(3)
-        .collect();
-    Some(match start.as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" | "mai" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" | "okt" => 10,
-        "nov" => 11,
-        "dec" | "dez" => 12,
-        _ => return None,
-    })
-}
-
-/// Whether a number is part of a longer one, such as a version or an address in a network.
-/// `between` is what stands between its parts.
-fn goes_on(mut beside: impl Iterator<Item = char>, between: Option<char>) -> bool {
-    let c = beside.next();
-    (c == Some('.') || c == between && matches!(c, Some('-' | '/')))
-        && beside.next().is_some_and(|c| c.is_ascii_digit())
-}
-
-/// The dates in a text, in the order they stand there. Those with only two digits for the year count if there are no others:
-/// they are easily taken for something else.
-pub fn find_dates(text: &str) -> Vec<chrono::NaiveDate> {
-    dates_at(text).into_iter().map(|(_, d)| d).collect()
-}
-
-/// The same with where they stand.
-fn dates_at(text: &str) -> Vec<(usize, chrono::NaiveDate)> {
-    use chrono::{Datelike, NaiveDate};
-    use regex::{Captures, Regex};
-    static RES: OnceLock<[Regex; 6]> = OnceLock::new();
-    let [iso, numbers, day_first, month_first, short, short_name] = RES.get_or_init(|| {
-        [
-            r"\b(\d{4})([-/])(\d{2})([-/])(\d{2})\b",
-            r"\b(\d{1,2})([-./])(\d{1,2})([-./])(\d{4})\b",
-            r"(?i)\b(\d{1,2})(?:\.?\s+|[-/])(j[aä]n|feb|m[aä]r|apr|may|mai|jun|jul|aug|sep|o[ck]t|nov|de[cz])[a-zä]*(?:\.?,?\s+|[-/])(\d{4})\b",
-            r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b",
-            r"\b(\d{2})([-./])(\d{2})([-./])(\d{2})\b",
-            r"(?i)\b(\d{1,2})(?:\s+|[-/])(j[aä]n|feb|m[aä]r|apr|may|mai|jun|jul|aug|sep|o[ck]t|nov|de[cz])[a-zä]*(?:\s+|[-/])(\d{2})\b",
-        ]
-        .map(|r| Regex::new(r).unwrap())
-    });
-    let latest = chrono::Utc::now().date_naive() + chrono::Duration::days(366);
-    // where they stand, and what they say
-    let look =
-        |re: &Regex, read: &dyn Fn(&Captures) -> Option<NaiveDate>| -> Vec<(usize, NaiveDate)> {
-            re.captures_iter(text)
-                .filter_map(|c| {
-                    let at = c.get(0)?;
-                    let between = at.as_str().chars().find(|c| !c.is_ascii_digit());
-                    if goes_on(text[..at.start()].chars().rev(), between)
-                        || goes_on(text[at.end()..].chars(), between)
-                    {
-                        return None;
-                    }
-                    let d = read(&c).filter(|d| d.year() >= 1970 && *d <= latest)?;
-                    Some((at.start(), d))
-                })
-                .collect()
-        };
-    let n = |c: &Captures, i: usize| c[i].parse::<u32>().unwrap_or(0);
-    let day = |y: u32, m: u32, d: u32| NaiveDate::from_ymd_opt(y as i32, m, d);
-    // the same between all parts; the day comes first, unless that cannot be
-    let parts = |c: &Captures, y: u32| {
-        let (a, b) = (n(c, 1), n(c, 3));
-        let turned = b > 12 && a <= 12 && &c[2] != ".";
-        let (d, m) = if turned { (b, a) } else { (a, b) };
-        (c[2] == c[4]).then(|| day(y, m, d))?
-    };
-    let century = |y: u32| {
-        let late = (2000 + y) as i32 > latest.year();
-        if late { 1900 + y } else { 2000 + y }
-    };
-    let mut found = look(iso, &|c| {
-        (c[2] == c[4]).then(|| day(n(c, 1), n(c, 3), n(c, 5)))?
-    });
-    found.extend(look(numbers, &|c| parts(c, n(c, 5))));
-    found.extend(look(day_first, &|c| {
-        day(n(c, 3), month_of(&c[2])?, n(c, 1))
-    }));
-    found.extend(look(month_first, &|c| {
-        day(n(c, 3), month_of(&c[1])?, n(c, 2))
-    }));
-    if found.is_empty() {
-        found = look(short, &|c| parts(c, century(n(c, 5))));
-        found.extend(look(short_name, &|c| {
-            day(century(n(c, 3)), month_of(&c[2])?, n(c, 1))
-        }));
-    }
-    found.sort_by_key(|(at, _)| *at);
-    found
-}
-
-/// What is written in front of a date says what it is.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-enum Said {
-    /// Somebody was born then.
-    Born,
-    /// Something else happens then, such as a payment or a delivery.
-    Other,
-    Nothing,
-    /// The date of the document.
-    Date,
-}
-
-fn said(before: &str) -> Said {
-    static RES: OnceLock<[regex::Regex; 3]> = OnceLock::new();
-    let [born, other, date] = RES.get_or_init(|| {
-        [
-            r"\b(geb|geboren|geburtsdatum|geburtstag|born|birth|birthday|dob)\b",
-            r"\b(bis|until|till|due|fällig|fälligkeit|fälligkeitsdatum|zahlbar|zahlungsziel|gültig|valid|expires|expiry|ab|seit|since|zeitraum|period|lieferdatum|liefertermin|leistungsdatum|lieferung|delivery|delivered|termin|appointment|beginn|start|ende|end|kündigung|bestelldatum|bestellt|ordered|order|eintritt|vertrag vom|bescheid vom|schreiben vom|ihr schreiben|letter of)\b",
-            r"\b(datum|date|dated|rechnungsdatum|belegdatum|ausstellungsdatum|briefdatum|druckdatum|ausgestellt|issued|invoice date|date of issue|kontoauszug vom|rechnung vom|am|den)\b",
-        ]
-        .map(|r| regex::Regex::new(&format!("(?i){r}")).unwrap())
-    });
-    // the last word counts: "Datum" may be the head of the column beside it
-    let last = |r: &regex::Regex| r.find_iter(before).last().map(|m| m.end());
-    let (o, d) = (last(other), last(date));
-    if born.is_match(before) {
-        Said::Born
-    } else if o.is_some() && o >= d {
-        Said::Other
-    } else if d.is_some() {
-        Said::Date
-    } else {
-        Said::Nothing
-    }
-}
-
-/// The date of a document from its text: the first that is called so, or else the first one there. Not one that is still to
-/// come, as those are when something is due, and not a birthday.
-pub fn date_of(text: &str) -> Option<chrono::NaiveDate> {
-    // the server's clock says UTC, and in the east tomorrow has begun
-    let tomorrow = chrono::Utc::now().date_naive() + chrono::Duration::days(1);
-    let mut best: Option<(Said, chrono::NaiveDate)> = None;
-    let mut end = 0;
-    for (at, d) in dates_at(text) {
-        // what is said on the same line, or on the one above if the date has its own, and not about the date before
-        // two of them may stand together: "01.02.2024-29.02.2024"
-        let mut lines = text.get(end..at).unwrap_or("").rsplit('\n');
-        let same = lines.next().unwrap_or("").trim();
-        let before = if same.is_empty() {
-            lines.next().unwrap_or("")
-        } else {
-            same
-        };
-        let from = before.char_indices().rev().nth(39).map_or(0, |(i, _)| i);
-        let what = said(&before[from..]);
-        end = at + text[at..].find(char::is_whitespace).unwrap_or(0);
-        if d <= tomorrow && what != Said::Born && best.is_none_or(|(b, _)| what > b) {
-            best = Some((what, d));
-        }
-    }
-    best.map(|(_, d)| d)
-}
-
 // ---- consume --------------------------------------------------------------------------------------------------------------------
 async fn consume(st: &AppState, payload: &Value) -> Result<Done> {
     let source = PathBuf::from(
@@ -1513,9 +1343,13 @@ async fn store_document(
     let created = ov["created"]
         .as_str()
         .map(|s| s.chars().take(10).collect::<String>())
-        .filter(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok())
-        .or_else(|| date_of(&ex.content).map(|d| d.to_string()))
-        .unwrap_or_else(|| chrono::Utc::now().date_naive().to_string());
+        .filter(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok());
+    let created = match created {
+        Some(d) => d,
+        None => (crate::dates::of_document(&st.pool, &ex.content).await?)
+            .unwrap_or_else(|| chrono::Utc::now().date_naive())
+            .to_string(),
+    };
     for (k, slot) in [
         ("correspondent", &mut a.correspondent),
         ("document_type", &mut a.document_type),
@@ -1889,91 +1723,6 @@ mod tests {
         assert!(is_empty(&DynamicImage::new_luma8(3, 3)));
     }
 
-    #[test]
-    fn dates() {
-        let d =
-            find_dates("Invoice date 15.03.2024, due 2024-04-01 and March 20, 2024; 31 Dez 2023");
-        let s: Vec<String> = d.iter().map(|x| x.to_string()).collect();
-        assert!(
-            s.contains(&"2024-03-15".into())
-                && s.contains(&"2024-04-01".into())
-                && s.contains(&"2024-03-20".into())
-                && s.contains(&"2023-12-31".into()),
-            "{s:?}"
-        );
-        assert!(find_dates("on 99.99.2024 and 01.01.1900").is_empty());
-        let dates =
-            |t: &str| -> Vec<String> { find_dates(t).iter().map(|d| d.to_string()).collect() };
-        assert_eq!(dates("Wien, am 3. März 2024"), ["2024-03-03"]);
-        assert_eq!(
-            dates("5. Jänner 2025, 28. Feber 2025, 1. Mai 2025, 31. JÄNNER 2024"),
-            ["2025-01-05", "2025-02-28", "2025-05-01", "2024-01-31"]
-        );
-        // two digits for the year: only where there is nothing better, and not as a part of another number
-        assert_eq!(dates("Datum 07.03.25, Seite 1"), ["2025-03-07"]);
-        assert_eq!(dates("geboren 24.12.85"), ["1985-12-24"]);
-        assert_eq!(dates("07.03.25 und 09.03.2025"), ["2025-03-09"]);
-        // as on receipts
-        assert_eq!(dates("DATE 23-06-2018 12:01"), ["2018-06-23"]);
-        assert_eq!(dates("15-07-18 / 03/04/18"), ["2018-07-15", "2018-04-03"]);
-        assert_eq!(
-            dates("05-JAN-2017, 14/JUN/2017"),
-            ["2017-01-05", "2017-06-14"]
-        );
-        assert_eq!(dates("15 JUN 18"), ["2018-06-15"]);
-        assert_eq!(
-            dates("2016/05/01, 12/31/2016"),
-            ["2016-05-01", "2016-12-31"]
-        );
-        assert!(dates("Tel 03-12-11-10, 1/2-2018, 11-22-33-44, 34-56-78").is_empty());
-        assert_eq!(dates("01.02.2024-05.02.2024").len(), 2);
-        assert!(dates("Router 10.11.12.13, Version 2.10.11.12, Tel. 01.02.03.04.05").is_empty());
-    }
-    #[test]
-    fn a_document_is_not_from_the_future() {
-        let day =
-            |n: i64| (chrono::Utc::now().date_naive() + chrono::Duration::days(n)).to_string();
-        let text = format!("zahlbar bis {}, Rechnung vom {}", day(14), day(-2));
-        assert_eq!(date_of(&text).map(|d| d.to_string()), Some(day(-2)));
-        assert_eq!(date_of(&format!("zahlbar bis {}", day(14))), None);
-        // it is still offered, for a field that says when something is due
-        assert_eq!(find_dates(&text).len(), 2);
-        for (text, date) in [
-            (
-                "Kunde geb. 24.12.1985\nWien, am 3. März 2024",
-                Some("2024-03-03"),
-            ),
-            ("Patient, born 1985-12-24", None),
-            (
-                "Bestellt 01.02.2024\nRechnungsdatum: 05.02.2024",
-                Some("2024-02-05"),
-            ),
-            (
-                "Zeitraum 01.01.2024 - 31.01.2024\nDatum\n02.02.2024",
-                Some("2024-02-02"),
-            ),
-            (
-                "Ihr Schreiben vom 01.02.2024\nLinz, 09.02.2024",
-                Some("2024-02-09"),
-            ),
-            (
-                "Datum 01.02.2024 zahlbar bis 15.02.2024",
-                Some("2024-02-01"),
-            ),
-            (
-                "Zeitraum 01.02.2024-29.02.2024 Rechnung vom 05.03.2024",
-                Some("2024-03-05"),
-            ),
-            ("fällig 15.02.2024", Some("2024-02-15")),
-            ("Zahl 7\n03.02.2024\n04.02.2024", Some("2024-02-03")),
-        ] {
-            assert_eq!(
-                date_of(text).map(|d| d.to_string()).as_deref(),
-                date,
-                "{text}"
-            );
-        }
-    }
     #[test]
     fn texts_are_read_in_the_encoding_they_have() {
         assert_eq!(read_text("Grüße, 5 €".as_bytes()), "Grüße, 5 €");

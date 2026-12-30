@@ -381,7 +381,7 @@ export default function Documents({ path }: { path: string }) {
           {can("change_document") && (
             <>
               <button
-                title="Correspondent, type, storage path and tags, where nothing was chosen yet"
+                title="Correspondent, type, storage path and tags, where nothing was chosen yet. Corrects a date that is a birthday"
                 onClick={() => bulk("fill_in")}
               >
                 Fill in what is missing

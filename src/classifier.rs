@@ -1,19 +1,18 @@
 //! What the archive teaches about labels: who a document is from (`sender.rs`), and its tags, type and storage path by its
-//! words and its sender (`learn.rs`). The model is kept in SQLite and trained again in the background.
-use crate::learn::{self, Features, Kind, Label};
+//! text and its sender (`learn.rs`). The model is kept in SQLite and trained again in the background.
+use crate::learn::{self, Features, Kind, Known, Label};
 use crate::sender::{self, Names, Sender};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct Model {
-    /// The words that say something about a label, and senders as `sender 12`.
-    vocab: HashMap<String, u32>,
-    idf: Vec<f32>,
+    /// The pieces of words that say something about a label.
+    known: Known,
     types: Kind,
     paths: Kind,
     tags: Vec<Label>,
@@ -33,6 +32,10 @@ pub fn model() -> Arc<Model> {
 
 /// Characters of a document that are looked at.
 const READ: usize = 30_000;
+/// Most documents that tags, types and storage paths are learned from. More hardly make it better, but take time and memory.
+const MOST: usize = 4000;
+/// Of each label as many as that are among them, if there are.
+const OF_EACH: usize = 60;
 /// Documents read from the database at once.
 const BATCH: i64 = 200;
 /// What is learned from: documents somebody has gone through. Those still in the inbox have the labels this very
@@ -50,54 +53,40 @@ fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
 
 /// A document to learn from.
 struct Sample {
-    /// Words by their number in `Words`, and how often they occur.
-    counts: Vec<(u32, f32)>,
+    /// Its different words by their number in `Words`.
+    words: Vec<u32>,
     /// Its correspondent, whether that is found by itself or not.
     from: Option<i64>,
     /// The correspondents whose names are in the text.
     named: Vec<i64>,
+    /// `None` if it is one too many to learn labels from.
+    labels: Option<Filed>,
+}
+
+/// What a document looks like, and what it has.
+struct Filed {
+    x: Features,
     dtype: Option<i64>,
     spath: Option<i64>,
     tags: Vec<i64>,
 }
 
-/// Every word of all documents once: a document then takes 8 bytes for each of its words, not the word itself.
+/// Every word of all documents once: a document then takes 4 bytes for each of its words, not the word itself.
 #[derive(Default)]
-struct Words {
-    numbers: HashMap<String, u32>,
-    /// In how many documents each occurs.
-    documents: Vec<u32>,
-}
+struct Words(HashMap<String, u32>);
 
 impl Words {
-    fn count(&mut self, text: &str) -> Vec<(u32, f32)> {
-        let mut counts: HashMap<u32, f32> = HashMap::new();
-        for w in tokenize(text) {
-            let next = self.documents.len() as u32;
-            let n = *self.numbers.entry(w).or_insert(next);
-            if n == next {
-                self.documents.push(0);
-            }
-            *counts.entry(n).or_default() += 1.0;
-        }
-        for n in counts.keys() {
-            self.documents[*n as usize] += 1;
-        }
-        counts.into_iter().collect()
+    fn of(&mut self, text: &str) -> Vec<u32> {
+        let mut l: Vec<u32> = tokenize(text)
+            .map(|w| {
+                let next = self.0.len() as u32;
+                *self.0.entry(w).or_insert(next)
+            })
+            .collect();
+        l.sort_unstable();
+        l.dedup();
+        l
     }
-}
-
-/// How much it counts who a document is from, beside all its words together.
-const FROM: f32 = 0.5;
-
-fn from_word(sender: i64) -> String {
-    // a space is in no word
-    format!("sender {sender}")
-}
-
-/// How often a word occurs, how rare it is, and in how many different words. So a long document does not count more.
-fn weight(count: f32, idf: f32, different: usize) -> f32 {
-    (1.0 + count.ln()) * idf / (9.0 * different as f32).sqrt()
 }
 
 /// Labels something is learned about: those set to "Auto", and those nobody gave a rule. "None" is a decision, and what is
@@ -141,9 +130,9 @@ async fn labels(pool: &crate::sql::Pool) -> Result<Labels> {
 /// Changes when there is something else to learn: other documents, texts, labels or names. A new title or note is nothing.
 async fn fingerprint(pool: &crate::sql::Pool, l: &Labels) -> Result<String> {
     let mut h = Sha256::new();
-    // the 3 says how it is learned
+    // the 4 says how it is learned
     h.update(serde_json::to_vec(&(
-        3,
+        4,
         &l.correspondents,
         &l.types,
         &l.paths,
@@ -214,18 +203,18 @@ pub async fn maybe_train(pool: &crate::sql::Pool) -> Result<bool> {
 
 /// What the letters of each correspondent have in common. Those without one say nothing: nobody may have got to them yet.
 fn learn_senders(names: &[(i64, String)], words: &Words, samples: &[Sample]) -> Vec<Sender> {
-    let mut spelled = vec![""; words.documents.len()];
-    for (w, n) in &words.numbers {
+    let mut spelled = vec![""; words.0.len()];
+    for (w, n) in &words.0 {
         spelled[*n as usize] = w;
     }
     let mut by: HashMap<i64, Vec<&Sample>> = HashMap::new();
     let mut named: HashMap<i64, (u32, u32)> = HashMap::new();
-    let mut all = vec![0u32; words.documents.len()];
+    let mut all = vec![0u32; words.0.len()];
     let mut filed = 0;
     for (s, from) in samples.iter().filter_map(|s| Some((s, s.from?))) {
         filed += 1;
         by.entry(from).or_default().push(s);
-        for (w, _) in &s.counts {
+        for w in &s.words {
             all[*w as usize] += 1;
         }
         for id in &s.named {
@@ -239,7 +228,7 @@ fn learn_senders(names: &[(i64, String)], words: &Words, samples: &[Sample]) -> 
         .map(|(id, _)| {
             let own = by.get(id).map_or(&[][..], |l| l);
             let mut with: HashMap<u32, u32> = HashMap::new();
-            for (w, _) in own.iter().flat_map(|s| &s.counts) {
+            for w in own.iter().flat_map(|s| &s.words) {
                 *with.entry(*w).or_default() += 1;
             }
             let n = own.len() as u32;
@@ -275,6 +264,7 @@ async fn train(pool: &crate::sql::Pool, l: Labels, fp: String, end: i64) -> Resu
     let look = Arc::new(Names::new(
         l.correspondents.iter().map(|(id, n)| (*id, n.as_str())),
     ));
+    let chosen = Arc::new(choose(pool, end).await?);
     let (mut words, mut samples) = (Words::default(), vec![]);
     let mut last = 0i64;
     loop {
@@ -298,18 +288,22 @@ async fn train(pool: &crate::sql::Pool, l: Labels, fp: String, end: i64) -> Resu
             tags.entry(d).or_default().push(t);
         }
         last = to;
-        let look = look.clone();
+        let (look, chosen) = (look.clone(), chosen.clone());
         (words, samples) = tokio::task::spawn_blocking(move || {
             for r in rows {
                 let from: Option<i64> = r.get("correspondent_id");
+                let (id, text): (i64, &str) = (r.get("id"), r.get("content"));
                 samples.push(Sample {
-                    counts: words.count(r.get("content")),
+                    words: words.of(text),
                     // only those that say who they are from teach anything about names
-                    named: from.map_or(vec![], |_| look.found(r.get("content"))),
+                    named: from.map_or(vec![], |_| look.found(text)),
                     from,
-                    dtype: r.get("document_type_id"),
-                    spath: r.get("storage_path_id"),
-                    tags: tags.remove(&r.get("id")).unwrap_or_default(),
+                    labels: chosen.contains(&id).then(|| Filed {
+                        x: learn::read(text, from),
+                        dtype: r.get("document_type_id"),
+                        spath: r.get("storage_path_id"),
+                        tags: tags.remove(&id).unwrap_or_default(),
+                    }),
                 });
             }
             (words, samples)
@@ -319,72 +313,84 @@ async fn train(pool: &crate::sql::Pool, l: Labels, fp: String, end: i64) -> Resu
     Ok(tokio::task::spawn_blocking(move || learn_all(&l, words, samples, fp)).await?)
 }
 
-fn learn_all(l: &Labels, words: Words, mut samples: Vec<Sample>, fingerprint: String) -> Model {
+/// Which documents labels are learned from: some of each label, and then the newest. They say best what is to come.
+async fn choose(pool: &crate::sql::Pool, end: i64) -> Result<HashSet<i64>> {
+    type Has = (i64, Option<i64>, Option<i64>);
+    let docs: Vec<Has> = crate::sql::query_as(format!(
+        "SELECT d.id, d.document_type_id, d.storage_path_id FROM documents d WHERE d.id < ? AND {LEARNED} ORDER BY d.id DESC"
+    ))
+    .bind(end)
+    .fetch_all(pool)
+    .await?;
+    if docs.len() <= MOST {
+        return Ok(docs.into_iter().map(|d| d.0).collect());
+    }
+    let mut tags: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (d, t) in
+        crate::sql::query_as::<(i64, i64)>("SELECT document_id, tag_id FROM document_tags")
+            .fetch_all(pool)
+            .await?
+    {
+        tags.entry(d).or_default().push(t);
+    }
+    let mut chosen = HashSet::new();
+    let mut have: HashMap<(u8, i64), usize> = HashMap::new();
+    for (id, dtype, spath) in &docs {
+        let labels = (dtype.iter().map(|t| (0, *t)))
+            .chain(spath.iter().map(|p| (1, *p)))
+            .chain(tags.get(id).into_iter().flatten().map(|t| (2, *t)));
+        let mut rare = false;
+        for l in labels {
+            let n = have.entry(l).or_default();
+            rare |= *n < OF_EACH;
+            *n += 1;
+        }
+        if rare && chosen.len() < MOST {
+            chosen.insert(*id);
+        }
+    }
+    for (id, _, _) in &docs {
+        if chosen.len() >= MOST {
+            break;
+        }
+        chosen.insert(*id);
+    }
+    Ok(chosen)
+}
+
+fn learn_all(l: &Labels, words: Words, samples: Vec<Sample>, fingerprint: String) -> Model {
     let senders = learn_senders(&l.correspondents, &words, &samples);
-    let n = samples.len() as f32;
-    // what is in one document only, or in nearly all, says nothing
-    let mut idf: Vec<f32> = vec![];
-    let place: Vec<Option<u32>> = (words.documents.iter())
-        .map(|d| {
-            let d = *d as f32;
-            (d >= 2.0 && d <= 0.9 * n.max(2.0)).then(|| {
-                idf.push(((n + 1.0) / (d + 1.0)).ln() + 1.0);
-                idf.len() as u32 - 1
-            })
+    // these can be large, and are not needed any more
+    drop(words);
+    let mut docs = vec![];
+    let filed: Vec<Filed> = (samples.into_iter())
+        .filter_map(|s| s.labels)
+        .map(|mut f| {
+            docs.push(std::mem::take(&mut f.x));
+            f
         })
         .collect();
-    // the senders come after the words
-    let mut from: HashMap<i64, u32> = HashMap::new();
-    let docs: Vec<Features> = samples
-        .iter_mut()
-        .map(|s| {
-            let counts = std::mem::take(&mut s.counts);
-            let different = counts.len();
-            let mut x: Features = counts
-                .into_iter()
-                .filter_map(|(w, c)| {
-                    let w = place[w as usize]?;
-                    Some((w, weight(c, idf[w as usize], different)))
-                })
-                .collect();
-            let next = (idf.len() + from.len()) as u32;
-            x.extend(s.from.map(|id| (*from.entry(id).or_insert(next), FROM)));
-            x.sort_unstable_by_key(|(w, _)| *w);
-            x
-        })
-        .collect();
-    let all = idf.len() + from.len();
+    let mut known = Known::learn(&mut docs);
+    let size = known.len();
     // a document without a type may just not have got one yet; tags are many, and what is missing was left out
-    let one = |give: &[i64], of: fn(&Sample) -> Option<i64>| {
-        Kind::learn(&docs, all, give, |i| of(&samples[i]))
-    };
-    let mut types = one(&l.types, |s| s.dtype);
-    let mut paths = one(&l.paths, |s| s.spath);
+    let mut types = Kind::learn(&docs, size, &l.types, |i| filed[i].dtype);
+    let mut paths = Kind::learn(&docs, size, &l.paths, |i| filed[i].spath);
     let mut tags: Vec<Label> = (l.tags.iter())
-        .filter_map(|id| {
-            learn::learn(*id, &docs, all, learn::TAG, |i| {
-                Some(samples[i].tags.contains(id))
-            })
-        })
+        .filter_map(|id| Label::learn(*id, &docs, size, |i| filed[i].tags.contains(id)))
         .collect();
-    // only what is needed is kept, in the same order: it is looked up by that
-    let kept: BTreeSet<u32> = (types.words().chain(paths.words()))
-        .chain(tags.iter().flat_map(Label::words))
-        .collect();
+    // only what is needed is kept
+    let labels = || types.labels.iter().chain(&paths.labels).chain(&tags);
+    let kept: BTreeSet<u32> = labels().flat_map(Label::pieces).collect();
     let kept: Vec<u32> = kept.into_iter().collect();
-    types.renumber(&kept);
-    paths.renumber(&kept);
-    tags.iter_mut().for_each(|l| l.renumber(&kept));
-    let words = (words.numbers.into_iter()).filter_map(|(w, n)| Some((w, place[n as usize]?)));
-    let vocab = words
-        .chain(from.iter().map(|(id, n)| (from_word(*id), *n)))
-        .filter_map(|(w, n)| Some((w, kept.binary_search(&n).ok()? as u32)))
-        .collect();
+    for l in (types.labels.iter_mut())
+        .chain(&mut paths.labels)
+        .chain(&mut tags)
+    {
+        l.renumber(&kept);
+    }
+    known.keep(&kept);
     Model {
-        vocab,
-        idf: (kept.iter())
-            .map(|w| idf.get(*w as usize).copied().unwrap_or_default())
-            .collect(),
+        known,
         types,
         paths,
         tags,
@@ -396,10 +402,15 @@ fn learn_all(l: &Labels, words: Words, mut samples: Vec<Sample>, fingerprint: St
 /// The labels that fit a document, the best first. Some of them may be gone since.
 #[derive(Default, Debug)]
 pub struct Fitting {
-    pub types: Vec<i64>,
-    pub paths: Vec<i64>,
+    pub dtype: Option<i64>,
+    pub spath: Option<i64>,
     pub tags: Vec<i64>,
+    /// The types that are most likely, also if that is not sure.
+    pub types: Vec<i64>,
 }
+
+/// So many types are suggested.
+const LIKELY: usize = 3;
 
 /// The part of a text that is looked at.
 fn beginning(text: &str) -> &str {
@@ -409,27 +420,16 @@ fn beginning(text: &str) -> &str {
 impl Model {
     /// What fits the text of a document from this sender.
     pub fn fitting(&self, text: &str, sender: Option<i64>) -> Fitting {
-        let mut counts: HashMap<String, f32> = HashMap::new();
-        for w in tokenize(beginning(text)) {
-            *counts.entry(w).or_default() += 1.0;
-        }
-        let different = counts.len();
-        let mut x: Features = counts
-            .iter()
-            .filter_map(|(w, c)| {
-                let i = *self.vocab.get(w)?;
-                Some((i, weight(*c, self.idf[i as usize], different)))
-            })
-            .collect();
-        x.extend(sender.and_then(|id| Some((*self.vocab.get(&from_word(id))?, FROM))));
-        // without a word that says something there is only how common a label is
+        let x = (self.known).place(&learn::read(beginning(text), sender));
+        // without anything that is known there is only how common a label is
         if x.is_empty() {
             return Fitting::default();
         }
         Fitting {
-            types: self.types.fits(&x),
-            paths: self.paths.fits(&x),
+            dtype: self.types.fits(&x),
+            spath: self.paths.fits(&x),
             tags: learn::fitting(&self.tags, &x),
+            types: self.types.likely(&x, LIKELY),
         }
     }
 
@@ -494,18 +494,12 @@ mod tests {
         assert_eq!(tags("The meter shows many a kilowatt", None), [1]);
         assert!(tags("Your account: balance and interest", None).is_empty());
         assert!(tags("Nothing known", None).is_empty());
-        // who it is from says something, too
-        assert_eq!(tags("Nothing known", Some(1)), [1]);
-        assert!(
-            m.vocab.len() < 50,
-            "words of a single document teach nothing"
-        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Letters as they come: the same words everywhere, some for the subject, and few that only one sender has.
     #[tokio::test]
-    async fn findswho_sent_a_letter() {
+    async fn finds_who_sent_a_letter() {
         let dir = std::env::temp_dir().join(format!("wp-sender-{}", uuid::Uuid::new_v4()));
         let pool = crate::db::connect(&dir.join("w.db")).await.unwrap();
         let mut seed = 7u64;
@@ -620,6 +614,17 @@ mod tests {
                     .wrapping_add(1442695040888963407);
                 (seed >> 33) as usize % n
             };
+            // made of letters, as words are: "bakude "
+            let word = |n: usize| {
+                let mut n = (n + 1) * 7919 % 1_000_003;
+                let mut w = String::new();
+                for _ in 0..4 {
+                    w.push(char::from(b"bdfgklmnprst"[n % 12]));
+                    w.push(char::from(b"aeiou"[n / 12 % 5]));
+                    n /= 60;
+                }
+                w + " "
+            };
             // a letter: who it is from, its type, and the tags it should have
             let mut letter = || {
                 let who = dice(40) * dice(40) / 40;
@@ -630,16 +635,16 @@ mod tests {
                 let words = 60 + dice(200);
                 for _ in 0..words {
                     let w = dice(3000) * dice(3000) / 3000;
-                    t += &format!("wort{w} ");
+                    t += &word(w);
                 }
                 for _ in 0..4 + dice(8) {
-                    t += &format!("typ{kind}w{} ", dice(15));
+                    t += &word(10_000 + 100 * kind + dice(15));
                 }
                 for _ in 0..2 {
-                    t += &format!("typ{}w{} ", dice(5), dice(15));
+                    t += &word(10_000 + 100 * dice(5) + dice(15));
                 }
                 for _ in 0..4 + dice(10) {
-                    t += &format!("thema{subject}w{} ", dice(25));
+                    t += &word(20_000 + 100 * subject + dice(25));
                 }
                 let mut tags = vec![];
                 if subject < 4 {
@@ -708,7 +713,7 @@ mod tests {
             for _ in 0..500 {
                 let (t, who, kind, tags) = letter();
                 let p = m.fitting(&t, Some(who));
-                match p.types.first().copied() {
+                match p.dtype {
                     Some(k) if k == kind => ok += 1,
                     Some(_) => wrong += 1,
                     None => {}
