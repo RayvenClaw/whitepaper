@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
 """How well and at what cost does whitepaper file documents by itself? Measured from outside, so any version can be compared.
 
-    scripts/bench_filing.py NAME=PATH/TO/whitepaper [NAME=PATH …] [--part dev|test] [--only receipts,news,newswire] [--json FILE]
+    scripts/bench_filing.py NAME=PATH/TO/whitepaper [NAME=PATH …] [--part dev|test] [--only receipts,scans,news,newswire] [--json FILE]
 
 Each program gets an empty archive of its own, takes in documents that are filed already, learns, and then has to file
 others it has never seen. The documents are real and public; they are downloaded once, at a fixed state, checked, and never
 become part of this repository:
 
   receipts  626 scanned receipts with what a text recognition read in them, their shop and date (ICDAR 2019 SROIE,
-            github.com/zzzDavid/ICDAR-2019-SROIE). Most shops are there once or twice, as with letters at home.
-  news      German newspaper articles in nine sections (10kGNAD, github.com/tblock/10kGNAD), 300 and 2000 of them filed
+            github.com/zzzDavid/ICDAR-2019-SROIE). Most shops are there once or twice, as with letters at home. Once more with
+            shops that go by names which are in no text, like "Landlord": then only their other receipts can tell
+  scans     3482 scanned letters, memos, forms, reports and the like in ten types, from the files of tobacco companies, with
+            all the errors text recognition makes (QS-OCR-Small, github.com/Quicksign/ocrized-text-dataset, made from
+            Tobacco3482), 100, 500 and 2000 of them filed
+  news      German newspaper articles in nine sections (10kGNAD, github.com/tblock/10kGNAD), 100, 300 and
+            2000 of them filed
   newswire  English messages with 0 to 15 of 90 subjects (Reuters-21578, for research only), 1500 of them filed
 
 Documents fall into their parts by a checksum of their name. Improve things with `--part dev`, and look at `test` only for
 the result: what was tuned until it fitted proves nothing. Needs Python 3 and Linux, nothing else.
 """
 import argparse, collections, csv, hashlib, io, json, os, re, shutil, socket, subprocess, sys, tempfile, time
-import urllib.error, urllib.request, zipfile
+import tarfile, urllib.error, urllib.request, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 CACHE = os.path.expanduser(os.environ.get("BENCH_CACHE", "~/.cache/whitepaper-bench"))
 SOURCES = {
     "sroie.zip": ("https://codeload.github.com/zzzDavid/ICDAR-2019-SROIE/zip/27be4271b251c256f695acbade9a801bffe85994", "9391e92d36a29fd639c8f56933b956640a43371e835f2581bb424aa9cdc8ce9a"),
+    "scans.tar.gz": ("https://github.com/Quicksign/ocrized-text-dataset/releases/download/v1.0/QS-OCR-small.tar.gz", "9fb802036a2d95159a2fcb7c7bcd35ccbcc6d590f1cf39e7229a4fa9ee608b76"),
     "articles.csv": ("https://raw.githubusercontent.com/tblock/10kGNAD/da845fe4a16f02a8de10903ffbc636d1c8d21862/articles.csv", "6db4629272e2064f7ce8cc099052cb7fb3a7bfc7e77971791cd951cef496f141"),
     "reuters.zip": ("https://raw.githubusercontent.com/nltk/nltk_data/550b6625bcef1f2abff2ff770a5a0d272c9c6b2a/packages/corpora/reuters.zip", "3390b9631a1e90abdb2c0d072dd98031aaa1e68b13e6b9c33973ff7cc5535a5c"),
 }
@@ -107,6 +113,27 @@ def receipts():
     return docs
 
 
+def nameless():
+    """The same with names that are in no text."""
+    docs = receipts()
+    for d in docs:
+        if d["correspondent"]:
+            d["correspondent"] = "Shop " + hashlib.sha256(d["correspondent"].encode()).hexdigest()[:8]
+        d["date"] = None
+    return docs
+
+
+def scans():
+    docs = []
+    with tarfile.open(source("scans.tar.gz")) as t:
+        for f in t:
+            if f.isfile() and f.name.endswith(".txt"):
+                kind, name = f.name.split("/")[-2:]
+                docs.append({"name": name[:-4], "text": t.extractfile(f).read().decode("utf-8", "replace"), "type": kind})
+    # some are only a line of what the recognition took for text
+    return [d for d in docs if len(d["text"].strip()) > 30]
+
+
 def news():
     with open(source("articles.csv"), encoding="utf-8", newline="") as f:
         return [
@@ -127,6 +154,11 @@ def newswire():
 
 RUNS = {
     "receipts": (receipts, None, None),
+    "receipts, names not in the text": (nameless, None, None),
+    "scans, 100 filed": (scans, 100, 700),
+    "scans, 500 filed": (scans, 500, 700),
+    "scans, 2000 filed": (scans, 2000, 700),
+    "news, 100 filed": (news, 100, 500),
     "news, 300 filed": (news, 300, 500),
     "news, 2000 filed": (news, 2000, 500),
     "newswire, 1500 filed": (newswire, 1500, 500),
@@ -267,6 +299,8 @@ def run(program, docs, filed, new, part):
                         n[f"{field}_known"] += 1
                         n[f"{field}_right"] += g[key] == want
                         n[f"{field}_wrong"] += g[key] not in (None, want)
+                        if field == "type" and g[key] is None:
+                            n["type_offered"] += want in s.call("GET", f"/api/documents/{g['id']}/suggestions/")["document_types"]
             if "tags" in d:
                 want = {ids["tags", t] for t in d["tags"] if ("tags", t) in ids}
                 have = set(g["tags"])
@@ -285,7 +319,8 @@ def say(name, r):
     l = []
     for f in ("correspondent", "type"):
         if k := r.get(f"{f}_known"):
-            l.append(f"{f}: {r[f'{f}_right'] / k:.1%} right, {r[f'{f}_wrong'] / k:.1%} wrong of {k}")
+            offered = f", {r['type_offered'] / k:.1%} suggested on the page" if f == "type" else ""
+            l.append(f"{f}: {r[f'{f}_right'] / k:.1%} right, {r[f'{f}_wrong'] / k:.1%} wrong{offered}, of {k}")
         if k := r.get(f"{f}_new"):
             l.append(f"{f} nobody has made yet: {r[f'{f}_new_wrong'] / k:.1%} wrong of {k}")
     if "tags_right" in r:

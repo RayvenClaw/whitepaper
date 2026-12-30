@@ -2052,12 +2052,13 @@ mod tests {
         for (id, text) in [
             (1, "HUBER BAU\nInvoice for a roof"),
             (2, "Huber Bau\nInvoice"),
-            (3, "Nothing known"),
+            (3, "Patient geb. 24.12.1985\n05.02.2024"),
             (4, "Maier Dach GmbH\nLinz"),
         ] {
             document(&st, id, None, "text/plain", text).await;
         }
         run("UPDATE documents SET correspondent_id = 2 WHERE id = 2").await;
+        run("UPDATE documents SET created = '1985-12-24' WHERE id = 3").await;
         let (_, ann) = account(
             &app,
             &t,
@@ -2078,7 +2079,7 @@ mod tests {
             assert_eq!(s, StatusCode::OK, "{j}");
             j["affected_documents"].clone()
         };
-        assert_eq!(fill(&ann).await, json!([1, 2]));
+        assert_eq!(fill(&ann).await, json!([1, 2, 3]));
         let get = async |u: &str, who: &str| call(&app, "GET", u, Some(who), None, None).await.2;
         let d = get("/api/documents/1/", &t).await;
         assert_eq!(
@@ -2086,6 +2087,8 @@ mod tests {
             (&json!(1), &json!(1), &json!([1])),
             "neither a tag one does not see, nor the inbox"
         );
+        let d = get("/api/documents/3/", &t).await;
+        assert_eq!(d["created"], "2024-02-05", "that was a birthday");
         let d = get("/api/documents/2/", &t).await;
         assert_eq!(
             (&d["correspondent"], &d["document_type"]),

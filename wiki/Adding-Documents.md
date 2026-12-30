@@ -35,7 +35,7 @@ A file that could not be read stays there and is not tried again until it change
 
 1. Pages that have no text are recognised by Tesseract, on your own computer. In a PDF with text and scans only the scans are read. Rotated pages are turned.
 2. Pictures and scans become a searchable PDF. **The original file is kept beside it**, and both can be downloaded.
-3. The date is taken from the text (German and English dates). If there is none, it is the day the document was added.
+3. The date is taken from the text (German and English dates). If there is none, it is the day the document was added. A birthday is not taken for it: not if the text says that it is one, and not if it says nothing but you have other documents that do, or at least three newer ones with the same date. To correct older documents, use [Fill in what is missing](Labels-and-Automatic-Filing#older-documents).
 4. [Labels](Labels-and-Automatic-Filing) are set, and the inbox tag.
 5. If a photo shows more than the paper, or the page is crooked, [a cut is proposed](Working-on-Pages#cut-to-fit).
 

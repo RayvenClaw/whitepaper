@@ -83,15 +83,23 @@ against checksums; they never become part of the repository), and starts each pr
 scripts/bench_filing.py before=path/to/old/whitepaper after=target/debug/whitepaper
 ```
 
-| Documents filed before | What is measured | 1.3.1 | now |
+| Documents filed before | What is measured | 1.4.0 | now |
 |---|---|---|---|
-| 407 scanned receipts | the shop, if it is known: right / wrong | 100 / 0 % | 99 / 1 % |
-| | a shop nobody has made yet: given a wrong one | 100 % | 10 % |
-| | the date: right | 59 % | 100 % |
-| 300 German news articles | which of nine sections: right / wrong | 69 / 30 % | 60 / 19 % |
-| 2000 German news articles | the same | 74 / 25 % | 70 / 13 % |
-| 1500 English messages, up to 15 of 90 subjects | tags: right of those given / found of all | 55 / 87 % | 87 / 81 % |
-| all | processor time for a new text document | 31 to 36 ms | 13 to 16 ms |
+| 407 scanned receipts | the shop, if it is known: right / wrong | 99 / 1 % | 99 / 1 % |
+| | a shop nobody has made yet: given a wrong one | 10 % | 10 % |
+| | the date: right | 100 % | 100 % |
+| the same, without the names of the shops | the shop, if it is known: right / wrong | 84 / 0 % | 84 / 0 % |
+| 100 scanned papers | which of ten types: right / wrong / suggested | 48 / 12 / 0 % | 58 / 9 / 22 % |
+| 500 scanned papers | the same | 61 / 12 / 0 % | 70 / 10 / 18 % |
+| 2000 scanned papers | the same | 65 / 10 / 0 % * | 75 / 7 / 15 % |
+| 100 German news articles | which of nine sections: right / wrong / suggested | 15 / 1 / 0 % | 49 / 9 / 29 % |
+| 300 German news articles | the same | 60 / 18 / 0 % | 61 / 10 / 25 % |
+| 2000 German news articles | the same | 70 / 13 / 0 % | 77 / 9 / 12 % |
+| 1500 English messages, up to 15 of 90 subjects | tags: right of those given / found of all | 89 / 80 % | 92 / 86 % |
+| 2000 news articles | processor time to learn | 0.3 s | 2.2 s |
+| all | processor time for a new text document | 9 to 11 ms | 11 to 25 ms |
+
+"Suggested" are documents that were left without a type, but whose page offers the right one among three. The rest is left open. \* 1.4.0 stopped at one of these papers; this is 1.4.0 with that fixed.
 
 News articles are harder to tell apart than letters. The numbers move by a point or two from run to run, as several documents are taken in at once. The documents are split by a checksum of
 their names: improve things with `--part dev`, and use `--part test` (the default) only for the result.

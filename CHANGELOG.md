@@ -4,9 +4,21 @@ What changed for those who use whitepaper, newest first. Versions are the releas
 
 ## 1.4.1 - 2026-12-30
 
+### Added
+
+- If it is not sure of the type of a document, its page suggests up to three, the most likely first.
+
+### Changed
+
+- *Auto* finds more types, tags and storage paths, as it also looks at pieces of words: they are the same in "Rechnung" and "Stromrechnung", and most are left where a scan was misread.
+  Measured with [real public documents](docs/development.md#how-well-it-files) against 1.4.0: of 500 filed scans the next ones get the right type in 70 instead of 61 %, and a wrong one in
+  10 instead of 12 %. With only 100 news articles filed it is 49 instead of 15 %, but there also more wrong ones, 9 instead of 1 %. Learning takes longer: about 2 seconds with 2000 documents.
+- *Fill in what is missing* also corrects the date of a document if it is a birthday.
+
 ### Fixed
 
-- A text with two dates and no space between them, such as "01.02.2024-29.02.2024" on a bill, stopped 1.4.0 from taking in that document and all that came after it, until the server was restarted.
+- A birthday in a letter from a doctor, an insurer or an office was often taken for the date of the document. More ways to write one are recognised now, and what your other documents say about a date counts, too.
+- A text with two dates and no space between them, such as "01.02.2024-29.02.2024" on a bill, stopped 1.4.0 from taking in that document and all that came after it, until the server had been restarted three times.
   Such documents are read now, and whatever goes wrong with one document no longer holds up the others.
 
 ## 1.4.0 - 2026-12-29

@@ -1121,7 +1121,7 @@ impl Ctl {
                                 "fill",
                                 i.get_sync(),
                                 "Fill in what is missing",
-                                "Correspondent, type, storage path and tags, where nothing was chosen yet",
+                                "Correspondent, type, storage path and tags, where nothing was chosen yet. Corrects a date that is a birthday",
                             ),
                             c.nav("add-tags", i.get_label(), "Add tags", ""),
                             c.nav("remove-tags", i.get_label(), "Remove tags", ""),

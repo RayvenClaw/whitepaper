@@ -1,8 +1,8 @@
 //! Which labels a document gets by itself: by the rules people wrote, and by what the archive teaches (`classifier.rs`).
 use crate::{
     api::util::{IN_IDS, id_list},
-    classifier::{self, Fitting, Model},
-    ingest::find_dates,
+    classifier::{self, Model},
+    dates,
     matching::{self, Rule},
     sender::{self, Names},
     state::AppState,
@@ -76,6 +76,8 @@ struct Fits {
     types: Vec<i64>,
     paths: Vec<i64>,
     tags: Vec<i64>,
+    /// If no type is sure, the most likely ones for somebody to choose from, the best first.
+    likely_types: Vec<i64>,
 }
 
 impl Filing {
@@ -135,21 +137,27 @@ impl Filing {
         if correspondents.is_empty() {
             correspondents.extend(self.model.sender(&self.senders, &self.names, text));
         }
-        let Fitting { types, paths, tags } =
-            (self.model).fitting(text, from.or(correspondents.first().copied()));
+        let found = (self.model).fitting(text, from.or(correspondents.first().copied()));
+        let may = |kind: &Kind, id: &i64| kind.auto.contains(id) || kind.open.contains(id);
         let with = |kind: &Kind, learned: Vec<i64>| {
             let mut all = kind.matching(text);
-            all.extend(
-                learned
-                    .iter()
-                    .filter(|id| kind.auto.contains(id) || kind.open.contains(id)),
-            );
+            all.extend(learned.iter().filter(|id| may(kind, id)));
             all
         };
+        let types = with(&self.types, found.dtype.into_iter().collect());
+        let paths = with(&self.paths, found.spath.into_iter().collect());
+        let likely_types = match types.is_empty() {
+            true => (found.types.into_iter())
+                .filter(|id| may(&self.types, id))
+                .collect(),
+            // a rule was written by somebody, and leaves nothing to guess
+            false => types.clone(),
+        };
         Fits {
-            types: with(&self.types, types),
-            paths: with(&self.paths, paths),
-            tags: with(&self.tags, tags),
+            likely_types,
+            tags: with(&self.tags, found.tags),
+            types,
+            paths,
             correspondents,
         }
     }
@@ -195,22 +203,26 @@ pub async fn assign(st: &AppState, text: &str, from: Option<i64>) -> Result<Assi
     Ok(a)
 }
 
-/// What a document may be given, for somebody who looks at it.
+/// What a document may be given, for somebody who looks at it. `has` is what it has.
 pub async fn suggest(
     st: &AppState,
     u: &crate::auth::AuthUser,
     text: &str,
-    from: Option<i64>,
+    has: &Assigned,
 ) -> Result<Value> {
+    let from = has.correspondent;
     let filing = Filing::load(st, Some(u)).await?;
     let text = beginning(text).to_string();
-    let (mut fits, new, mut dates) = tokio::task::spawn_blocking(move || {
+    let (mut fits, new, mut days) = tokio::task::spawn_blocking(move || {
         let fits = filing.fits(&text, from);
         let new = (from.is_none() && fits.correspondents.is_empty())
             .then(|| sender::stranger(&text))
             .flatten();
-        let dates: Vec<String> = find_dates(&text).iter().map(|d| d.to_string()).collect();
-        (fits, new, dates)
+        let days: Vec<String> = dates::offered(&text)
+            .iter()
+            .map(|d| d.to_string())
+            .collect();
+        (fits, new, days)
     })
     .await?;
     for l in [
@@ -222,9 +234,14 @@ pub async fn suggest(
         l.sort_unstable();
         l.dedup();
     }
+    // who has chosen one does not need others to choose from
+    let types = match has.document_type {
+        None => fits.likely_types,
+        Some(_) => fits.types,
+    };
     let mut seen = HashSet::new();
-    dates.retain(|d| seen.insert(d.clone()));
-    dates.truncate(5);
+    days.retain(|d| seen.insert(d.clone()));
+    days.truncate(5);
     // one that is there already, but is not to be found by itself, is no new one
     let new = match new.filter(|_| u.can("add_correspondent")) {
         Some(name) => {
@@ -239,20 +256,33 @@ pub async fn suggest(
         None => None,
     };
     Ok(
-        json!({"correspondents": fits.correspondents, "tags": fits.tags, "document_types": fits.types, "storage_paths": fits.paths, "dates": dates, "new_correspondent": new}),
+        json!({"correspondents": fits.correspondents, "tags": fits.tags, "document_types": types, "storage_paths": fits.paths, "dates": days, "new_correspondent": new}),
     )
 }
 
 /// Gives documents what they do not have yet: a correspondent, type or storage path where there is none, and more tags.
-/// What somebody chose stays. Returns those that got something.
+/// What somebody chose stays, but a date that is a birthday is replaced. Returns those that got something.
 pub async fn fill_in(st: &AppState, u: &crate::auth::AuthUser, docs: &[i64]) -> Result<Vec<i64>> {
     let filing = Arc::new(Filing::load(st, Some(u)).await?);
     let mut changed = vec![];
     for some in docs.chunks(100) {
-        let rows = crate::sql::query(format!("SELECT id, content, correspondent_id, document_type_id, storage_path_id FROM documents WHERE id {IN_IDS}"))
+        let rows = crate::sql::query(format!("SELECT id, content, substr(created, 1, 10) AS day, substr(added, 1, 10) AS added, correspondent_id, document_type_id, storage_path_id FROM documents WHERE id {IN_IDS}"))
             .bind(id_list(some))
             .fetch_all(&st.pool)
             .await?;
+        // a birthday that was taken for the date
+        let mut redated = vec![];
+        for r in &rows {
+            let (text, day): (&str, &str) = (r.get("content"), r.get("day"));
+            let Ok(day) = day.parse::<chrono::NaiveDate>() else {
+                continue;
+            };
+            if dates::is_birthday(&st.pool, text, day).await? {
+                let new = dates::of_document(&st.pool, text).await?;
+                let new = new.map_or_else(|| r.get("added"), |d| d.to_string());
+                redated.push((r.get::<i64, _>("id"), day.to_string(), new));
+            }
+        }
         let filing = filing.clone();
         let found: Vec<(i64, Assigned)> = tokio::task::spawn_blocking(move || {
             rows.iter()
@@ -264,6 +294,19 @@ pub async fn fill_in(st: &AppState, u: &crate::auth::AuthUser, docs: &[i64]) -> 
         })
         .await?;
         let mut tx = st.pool.begin().await?;
+        let mut dated = HashSet::new();
+        for (id, old, new) in redated {
+            let n = crate::sql::query("UPDATE documents SET created = ? WHERE id = ? AND substr(created, 1, 10) = ? AND created <> ?1")
+                .bind(new)
+                .bind(id)
+                .bind(old)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            if n > 0 {
+                dated.insert(id);
+            }
+        }
         for (id, a) in found {
             // asked for again here: somebody may have been faster
             let mut n = crate::sql::query("UPDATE documents SET correspondent_id = coalesce(correspondent_id, ?1), document_type_id = coalesce(document_type_id, ?2), storage_path_id = coalesce(storage_path_id, ?3) WHERE id = ?4 AND (correspondent_id IS NULL AND ?1 IS NOT NULL OR document_type_id IS NULL AND ?2 IS NOT NULL OR storage_path_id IS NULL AND ?3 IS NOT NULL)")
@@ -280,7 +323,7 @@ pub async fn fill_in(st: &AppState, u: &crate::auth::AuthUser, docs: &[i64]) -> 
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            if n > 0 {
+            if n > 0 || dated.contains(&id) {
                 crate::sql::query("UPDATE documents SET modified = ? WHERE id = ?")
                     .bind(crate::sql::now())
                     .bind(id)
