@@ -383,11 +383,20 @@ pub async fn work_once(st: &AppState) -> Result<bool> {
     let Some((id, payload, task_name)) = claim(st).await? else {
         return Ok(false);
     };
-    let res = if task_name == "reprocess_document" {
-        reprocess(st, &payload).await
-    } else {
-        consume(st, &payload).await
+    // on its own: if it goes wrong in a way nobody thought of, this document fails, and the next one is still taken in
+    let work = {
+        let (st, payload) = (st.clone(), payload.clone());
+        async move {
+            if task_name == "reprocess_document" {
+                reprocess(&st, &payload).await
+            } else {
+                consume(&st, &payload).await
+            }
+        }
     };
+    let res = tokio::spawn(work)
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("this document could not be read: {e}")));
     let (status, result, doc, data) = match res {
         Ok(done) => {
             let mut data = json!({"document_id": done.id});
@@ -1400,7 +1409,8 @@ pub fn date_of(text: &str) -> Option<chrono::NaiveDate> {
     let mut end = 0;
     for (at, d) in dates_at(text) {
         // what is said on the same line, or on the one above if the date has its own, and not about the date before
-        let mut lines = text[end..at].rsplit('\n');
+        // two of them may stand together: "01.02.2024-29.02.2024"
+        let mut lines = text.get(end..at).unwrap_or("").rsplit('\n');
         let same = lines.next().unwrap_or("").trim();
         let before = if same.is_empty() {
             lines.next().unwrap_or("")
@@ -1949,6 +1959,10 @@ mod tests {
             (
                 "Datum 01.02.2024 zahlbar bis 15.02.2024",
                 Some("2024-02-01"),
+            ),
+            (
+                "Zeitraum 01.02.2024-29.02.2024 Rechnung vom 05.03.2024",
+                Some("2024-03-05"),
             ),
             ("fällig 15.02.2024", Some("2024-02-15")),
             ("Zahl 7\n03.02.2024\n04.02.2024", Some("2024-02-03")),
