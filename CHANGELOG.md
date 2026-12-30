@@ -2,6 +2,13 @@
 
 What changed for those who use whitepaper, newest first. Versions are the release tags. The details are in the commit messages.
 
+## Unreleased
+
+### Fixed
+
+- A text with two dates and no space between them, such as "01.02.2024-29.02.2024" on a bill, stopped 1.4.0 from taking in that document and all that came after it, until the server was restarted.
+  Such documents are read now, and whatever goes wrong with one document no longer holds up the others.
+
 ## 1.4.0 - 2026-12-29
 
 ### Added
